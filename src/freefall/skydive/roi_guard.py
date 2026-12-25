@@ -198,8 +198,8 @@ def _check_pixel_roi_mutation(
         im2 = im2.resize(im1.size, Image.Resampling.BILINEAR)
 
     w, h = im1.size
-    cx = int(round((max(0.0, min(1000.0, float(x_norm))) / 1000.0) * max(1, w - 1)))
-    cy = int(round((max(0.0, min(1000.0, float(y_norm))) / 1000.0) * max(1, h - 1)))
+    cx = max(0, min(max(0, w - 1), round(max(0.0, min(1000.0, float(x_norm))) * w / 1000.0)))
+    cy = max(0, min(max(0, h - 1), round(max(0.0, min(1000.0, float(y_norm))) * h / 1000.0)))
     box = (
         max(0, cx - radius_px),
         max(0, cy - radius_px),

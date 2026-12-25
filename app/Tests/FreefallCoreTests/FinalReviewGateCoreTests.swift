@@ -43,6 +43,22 @@ struct FinalReviewGateCoreTests {
         // Fresh turn with frame_ts >= 1.055 and epoch == 1 passes
         #expect(gate.evaluateAction(ActionReviewContext(frameTs: 1.060, capturedTs: 1.055, epoch: 1)) == .allow(remainingWaitMs: nil))
 
+        // frame_ts == nil STILL checks local capturedTs < lastInterruptTs -> stale_context
+        let nilFrameTsStaleCap = gate.evaluateAction(ActionReviewContext(frameTs: nil, capturedTs: 1.040, epoch: 1))
+        #expect(nilFrameTsStaleCap == .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "frame_ts_before_interrupt"))
+        // frame_ts == nil with fresh capturedTs passes
+        #expect(gate.evaluateAction(ActionReviewContext(frameTs: nil, capturedTs: 1.060, epoch: 1)) == .allow(remainingWaitMs: nil))
+
+        // Observing a higher server epoch (e.g. 3) raises minAcceptedEpoch so out-of-order epoch 2 is vetoed
+        #expect(gate.evaluateAction(ActionReviewContext(frameTs: 1.100, epoch: 3)) == .allow(remainingWaitMs: nil))
+        #expect(gate.minAcceptedEpoch == 3)
+        #expect(gate.evaluateAction(ActionReviewContext(frameTs: 1.150, epoch: 2)).errorCode == "stale_context")
+
+        // advanceEpochFloor bumps minAcceptedEpoch without double-counting interruptsRecorded
+        let interruptsBefore = gate.stats.interruptsRecorded
+        #expect(gate.advanceEpochFloor() == 4)
+        #expect(gate.stats.interruptsRecorded == interruptsBefore)
+
         // Starting a fresh Live run resets epoch to 0 while preserving monotonic lastInterruptTs
         gate.resetEpochForNewLiveRun()
         #expect(gate.minAcceptedEpoch == 0)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
@@ -507,6 +508,7 @@ class QwenDirectLiveAgent:
         idle_disconnect_s: float | None = 30.0,
         flywheel_dir: str | Path | None = None,
         record_replay: bool = False,
+        initial_epoch: int = 0,
     ) -> None:
         self.s = session
         self.spec = spec
@@ -665,7 +667,7 @@ class QwenDirectLiveAgent:
         self._starting_speech: int | None = None
         self._cancel_event = asyncio.Event()
         self._last_interrupt_ts: float = 0.0
-        self._interrupt_seq: int = 0
+        self._interrupt_seq: int = max(0, int(initial_epoch))
         self._interrupt_reason: str = "nack"
         self._speech_authority: _TurnAuthority | None = None
         self._latest_frame: Frame | None = None
@@ -1936,11 +1938,16 @@ class QwenDirectLiveAgent:
                         await self._frame_arrived.wait()
 
     @staticmethod
-    def _frame_wire_ts(frame: Frame, fallback_ts: float) -> float:
+    def _frame_wire_ts(frame: Frame, fallback_ts: float) -> float | None:
         client_ts = frame.meta.get("client_ts")
-        if type(client_ts) in (int, float) and client_ts >= 0:
+        if (
+            type(client_ts) in (int, float)
+            and not isinstance(client_ts, bool)
+            and math.isfinite(client_ts)
+            and client_ts >= 0
+        ):
             return float(client_ts)
-        return max(0.0, float(fallback_ts))
+        return None
 
     async def _draw_overlay(
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
@@ -1975,17 +1982,19 @@ class QwenDirectLiveAgent:
             else:
                 color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
                 if norm_ink:
-                    await self.s.emit(
-                        "ink.draw",
-                        shape=shape,
-                        params=params,
-                        frame_seq=frame.seq,
-                        coord_space="norm_1000",
-                        frame_ts=self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts),
-                        epoch=self._interrupt_seq,
-                        color=color,
-                        ttl_ms=8000,
-                    )
+                    wire_ts = self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts)
+                    ink_kwargs: dict[str, Any] = {
+                        "shape": shape,
+                        "params": params,
+                        "frame_seq": frame.seq,
+                        "coord_space": "norm_1000",
+                        "epoch": self._interrupt_seq,
+                        "color": color,
+                        "ttl_ms": 8000,
+                    }
+                    if wire_ts is not None:
+                        ink_kwargs["frame_ts"] = wire_ts
+                    await self.s.emit("ink.draw", **ink_kwargs)
                 else:
                     await self.s.emit(
                         "ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000
@@ -2574,7 +2583,7 @@ class QwenDirectLiveAgent:
                         elif control == "asked" and str(ev.command.args.get("text", "")).strip():
                             replied_this_step = True
                         elif control == "observe" and ev.command.verb == "click":
-                            if rcpt == "stale_target" or rcpt.startswith("skipped_roi_mutated"):
+                            if rcpt in ("stale_target", "stale_context") or rcpt.startswith("skipped_roi_mutated"):
                                 input_hint = (
                                     "目标区域在页面加载或渲染期间发生变化，未发送点击；"
                                     "请根据最新画面重新确认目标坐标后再操作。"
@@ -2711,11 +2720,16 @@ class QwenDirectLiveAgent:
                             if not self._unconfirmed.startswith(f"{ev.command.verb}->{rcpt}("):
                                 self._unconfirmed = f"{ev.command.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
-                            msg = (
-                                "同一区域连续点击无进展，已停止重复点击并准备重新核对画面。"
-                                if rcpt == "loop_blocked_same_zone"
-                                else "操作未确认，已停止。"
-                            )
+                            if rcpt == "loop_blocked_same_zone":
+                                msg = "同一区域连续点击无进展，已停止重复点击并准备重新核对画面。"
+                            elif rcpt == "local_ax_guard_timeout":
+                                msg = "敏感操作等待辅助功能核验超时，未执行操作。"
+                            elif rcpt == "local_ax_guard_cancelled":
+                                msg = "未通过本地安全确认，已取消操作。"
+                            elif rcpt == "stale_context":
+                                msg = "画面已因中断过期，已停止当前动作。"
+                            else:
+                                msg = "操作未确认，已停止。"
                             await self._emit_reply(msg, text_input=text_input)
                             replied_this_step = True
 
@@ -3479,8 +3493,9 @@ class QwenDirectLiveAgent:
                 if step.sent:
                     self._mark_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 # Cancellation can land during the ACK or subsequent frame
-                # wait. Neither proves that it is safe to send this line again.
-                if step.sent and parsed.verb in MUTATING:
+                # wait. Only unknown/delivered outcomes poison replay; an explicit
+                # client zero-delivery refusal (`via == "none"`) posted no OS input.
+                if step.sent and not step.not_executed and parsed.verb in MUTATING:
                     self._unknown_lines.add(key)
                     self._unconfirmed = f"{cmd.verb}->effect_unknown"
             acknowledged_at = step.acknowledged_at
@@ -3491,14 +3506,25 @@ class QwenDirectLiveAgent:
                     # Client explicitly confirmed no app was launched and no input was posted.
                     # Keep `key` in `_unknown_lines` so the same open is never retried, and let
                     # the model observe the refusal and fall back (e.g. open a browser).
+                    self._unknown_lines.add(key)
                     self._unconfirmed = ""
                     return step.error, "observe"
-                if not step.sent and step.error == "stale_target" and getattr(self, "_stale_observe_count", 0) < 2:
-                    # Pre-send pixel/focus verification blocked before any OS input was posted
-                    # (e.g., a newly opened app was still settling). Re-observe the fresh frame.
+                if (
+                    (not step.sent or step.not_executed)
+                    and step.error in ("stale_target", "stale_context")
+                    and getattr(self, "_stale_observe_count", 0) < 2
+                ):
+                    # Pre-send pixel/focus/gate verification blocked before any OS input was posted
+                    # (e.g., a newly opened app was settling or an inspect frame alternated with cruise).
+                    # Wait briefly for a newer frame so the re-observe step sees updated pixels instead
+                    # of planning again on the already-stale frame_seq.
                     self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
                     self._unconfirmed = ""
-                    return "stale_target", "observe"
+                    await self.s.ring.wait_for(
+                        lambda f: f.seq > raw_frame.seq and self.s.frame_hold(f) is None,
+                        min(self.heartbeat_s, 0.5),
+                    )
+                    return step.error, "observe"
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
                 return "dispatched", "continue"
@@ -3687,12 +3713,13 @@ class QwenDirectLiveAgent:
             "line": parsed.raw,
             "seq": raw_frame.seq,
             "frame_seq": raw_frame.seq,
-            "frame_ts": wire_ts,
             "epoch": self._interrupt_seq,
             "mode": mode,
         }
         if ro_decision.wire_readonly_mode is not None:
             item["readonly_mode"] = ro_decision.wire_readonly_mode
+        if wire_ts is not None:
+            item["frame_ts"] = wire_ts
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])
         self.stats["commands_dispatched"] += 1
         if reply and reply.get("ok") is True:

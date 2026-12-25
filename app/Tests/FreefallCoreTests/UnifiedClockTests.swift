@@ -79,8 +79,8 @@ struct UnifiedClockTests {
 
         // Synthetic event with timestamp 0 -> now()
         #expect(abs(clock.resolveEventTime(eventTimestampNanos: 0) - 0.200) < 1e-9)
-        // Event before session start -> falls back to now()
-        #expect(abs(clock.resolveEventTime(eventTimestampNanos: 4_900_000_000) - 0.200) < 1e-9)
+        // Event before session start -> clamped to 0.0 (never jumped forward to now())
+        #expect(clock.resolveEventTime(eventTimestampNanos: 4_900_000_000) == 0.0)
         // Delayed delivery: hardware event happened 15 ms ago -> keeps true 0.185 s timestamp
         #expect(abs(clock.resolveEventTime(eventTimestampNanos: 5_185_000_000) - 0.185) < 1e-9)
         // Bogus future timestamp -> clamped to now()
@@ -98,6 +98,13 @@ struct UnifiedClockTests {
         #expect(history.effectiveTs(for: 2) == 1.050)
         #expect(history.effectiveTs(for: 3) == 1.100)
         #expect(history.effectiveTs(for: 99) == nil)
+
+        // isStale uses effectiveTs (captured) rather than later encode finish ts
+        var staleHistory = FrameHistory(staleMs: 100)
+        staleHistory.record(seq: 1, ts: 1.080, changedRect: nil, captured: 1.000)
+        staleHistory.record(seq: 2, ts: 1.120, changedRect: [0, 0, 100, 100], captured: 1.110)
+        // At now=1.150: (1.150 - ts 1.080) = 70ms <= 100ms, but (1.150 - captured 1.000) = 150ms > 100ms -> stale!
+        #expect(staleHistory.isStale(seq: 1, now: 1.150))
     }
 }
 

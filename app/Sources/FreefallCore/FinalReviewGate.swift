@@ -128,9 +128,26 @@ public final class FinalReviewGate: @unchecked Sendable {
         lock.withLock { state.minAcceptedEpoch }
     }
 
+    /// True once at least one wire command or annotation carrying an `epoch` has been observed.
+    public var hasObservedEpoch: Bool {
+        lock.withLock { state.highestObservedEpoch != nil }
+    }
+
     /// Snapshot of pure-memory gate statistics (zero PII).
     public var stats: FinalReviewStats {
         lock.withLock { state.stats }
+    }
+
+    /// Record a veto produced by downstream Gate 2/3/4 checks (e.g. worker-thread ROI or AX guard).
+    public func recordVeto(_ gate: FinalReviewVetoGate) {
+        lock.withLock {
+            switch gate {
+            case .gate1TemporalEpoch: state.stats.vetoedGate1TemporalEpoch += 1
+            case .gate2ReadOnlyOrTarget: state.stats.vetoedGate2ReadOnlyOrTarget += 1
+            case .gate3SurfaceMutation: state.stats.vetoedGate3SurfaceMutation += 1
+            case .gate4HighRiskSemantic: state.stats.vetoedGate4HighRisk += 1
+            }
+        }
     }
 
     /// Record a physical takeover, Esc kill-switch, or server-side interruption
@@ -153,6 +170,20 @@ public final class FinalReviewGate: @unchecked Sendable {
             }
             state.stats.interruptsRecorded += 1
             return (state.lastInterruptTs, state.minAcceptedEpoch)
+        }
+    }
+
+    /// Advance the minimum accepted epoch floor after confirming an `input.nack`
+    /// is actually transmitted to a live server that will increment `_interrupt_seq`,
+    /// without double-counting `interruptsRecorded`.
+    @discardableResult
+    public func advanceEpochFloor() -> Int {
+        lock.withLock {
+            let nextEpoch = (state.highestObservedEpoch ?? 0) + 1
+            if nextEpoch > state.minAcceptedEpoch {
+                state.minAcceptedEpoch = nextEpoch
+            }
+            return state.minAcceptedEpoch
         }
     }
 
@@ -257,32 +288,40 @@ public final class FinalReviewGate: @unchecked Sendable {
         around point: (x: Int, y: Int),
         patchRadius: Int = defaultROIPatchRadius,
         lumaThreshold: Int = 16,
-        allowCaretBlink: Bool = true
+        allowCaretBlink: Bool = true,
+        allowScaledSameSurface: Bool = false
     ) -> Bool {
         source.targetChanged(
             comparedTo: latest,
             around: point,
             patchRadius: patchRadius,
             lumaThreshold: lumaThreshold,
-            allowCaretBlink: allowCaretBlink
+            allowCaretBlink: allowCaretBlink,
+            allowScaledSameSurface: allowScaledSameSurface
         )
     }
 
     private func evaluateGate1Locked(frameTs: Double?, capturedTs: Double?, epoch: Int?,
                                      recordEpoch: Bool) -> FinalReviewVerdict {
+        var effectiveTs: Double?
         if let ts = frameTs {
             guard ts.isFinite, ts >= 0 else {
                 return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "invalid_frame_ts")
             }
-            let effectiveTs: Double
-            if let cap = capturedTs, cap.isFinite, cap >= 0 {
-                effectiveTs = min(cap, ts)
-            } else {
-                effectiveTs = ts
+            effectiveTs = ts
+        }
+        if let cap = capturedTs {
+            guard cap.isFinite else {
+                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "invalid_captured_ts")
             }
-            if effectiveTs < state.lastInterruptTs {
-                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "frame_ts_before_interrupt")
+            if let existing = effectiveTs {
+                effectiveTs = cap >= 0 ? min(existing, cap) : existing
+            } else if state.lastInterruptTs > 0 {
+                effectiveTs = cap
             }
+        }
+        if let effectiveTs, effectiveTs < state.lastInterruptTs {
+            return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "frame_ts_before_interrupt")
         }
         if let e = epoch {
             guard e >= 0 else {
@@ -293,6 +332,9 @@ public final class FinalReviewGate: @unchecked Sendable {
             }
             if recordEpoch {
                 state.highestObservedEpoch = max(state.highestObservedEpoch ?? e, e)
+                if e > state.minAcceptedEpoch {
+                    state.minAcceptedEpoch = e
+                }
             }
         }
         return .allow(remainingWaitMs: nil)
