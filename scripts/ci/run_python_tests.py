@@ -138,7 +138,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: no test files found under {args.tests_dir}", file=sys.stderr)
         return NO_TESTS_COLLECTED
 
-    shards = partition_files(files, args.workers)
+    # The 2 ms event-loop assertion measures wall time. Run the complete
+    # suite containing it before other CPU-bound pytest workers compete
+    # for the same runner. It still has full coverage and failure handling.
+    timing = ROOT / "tests" / "test_lane_c_readonly_and_memory.py"
+    isolated = timing in files
+    shards = partition_files([p for p in files if p != timing], args.workers)
+    if isolated:
+        shards.insert(0, [timing])
     args.basetemp.mkdir(parents=True, exist_ok=True)
     cov_dir: Path | None = None
     if args.coverage:
@@ -149,16 +156,17 @@ def main(argv: list[str] | None = None) -> int:
                 stale.unlink()
 
     print(
-        f"run_python_tests: {len(files)} test file(s) across {len(shards)} worker(s)"
+        f"run_python_tests: {len(files)} test file(s) across {len(shards)} shard(s)"
         + (" (with coverage)" if args.coverage else ""),
         flush=True,
     )
     t0 = time.monotonic()
     failed: list[tuple[int, int, str]] = []
     empty = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as pool:
-        futures = [
-            pool.submit(
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(shards) - int(isolated))) as pool:
+        futures = []
+        for idx, shard in enumerate(shards, start=1):
+            future = pool.submit(
                 _run_shard,
                 idx,
                 shard,
@@ -166,8 +174,9 @@ def main(argv: list[str] | None = None) -> int:
                 basetemp_root=args.basetemp,
                 coverage_dir=cov_dir,
             )
-            for idx, shard in enumerate(shards, start=1)
-        ]
+            futures.append(future)
+            if isolated and idx == 1:
+                future.result()
         for fut in concurrent.futures.as_completed(futures):
             idx, elapsed, proc = fut.result()
             code = proc.returncode
