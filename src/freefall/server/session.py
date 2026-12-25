@@ -1798,20 +1798,23 @@ class Session:
             if had_memory:
                 self.guide_history.clear()
                 self._guide_history_times.clear()
-            revoked_live = False
+            revoked_disk = False
             if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
                 self.live.revoke_memory()
             elif self.live is not None and hasattr(self.live, "revoke_memory"):
+                if getattr(self.live, "_managed_disk_db", False):
+                    revoked_disk = True
                 self.live.revoke_memory()
-                revoked_live = True
             if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
+                if getattr(self._qwen_text_agent, "_managed_disk_db", False):
+                    revoked_disk = True
                 self._qwen_text_agent.revoke_memory()
-                revoked_live = True
             for retiring in list(self._retiring_live_agents):
                 if hasattr(retiring, "revoke_memory"):
+                    if getattr(retiring, "_managed_disk_db", False):
+                        revoked_disk = True
                     retiring.revoke_memory()
-                    revoked_live = True
-            if not revoked_live and (had_memory or self._pending_fastbrain_purge):
+            if not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex

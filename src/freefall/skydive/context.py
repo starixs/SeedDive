@@ -242,20 +242,26 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
 
 
 def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
-    out = bytearray()
-    ctr = 0
-    while len(out) < length:
-        out.extend(hmac.new(key, nonce + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
-        ctr += 1
-    return bytes(out[:length])
+    if length <= 0:
+        return b""
+    digest = hmac.digest
+    blocks = (length + 31) // 32
+    chunks = [digest(key, nonce + ctr.to_bytes(4, "big"), "sha256") for ctr in range(blocks)]
+    return b"".join(chunks)[:length]
+
+
+def _xor_bytes(data: bytes, mask: bytes) -> bytes:
+    if not data:
+        return b""
+    return (int.from_bytes(data, "little") ^ int.from_bytes(mask, "little")).to_bytes(len(data), "little")
 
 
 def seal_local_bytes(plain: bytes, key: bytes) -> bytes:
     """Authenticated local encryption-at-rest (HMAC-SHA256 CTR + EtM MAC, stdlib only)."""
     nonce = os.urandom(16)
     ks = _keystream(key, nonce, len(plain))
-    ct = bytes(a ^ b for a, b in zip(plain, ks))
-    tag = hmac.new(key, _ENC_MAGIC + nonce + ct, hashlib.sha256).digest()
+    ct = _xor_bytes(plain, ks)
+    tag = hmac.digest(key, _ENC_MAGIC + nonce + ct, "sha256")
     return _ENC_MAGIC + nonce + tag + ct
 
 
@@ -269,11 +275,11 @@ def open_local_bytes(blob: bytes, key: bytes) -> bytes:
     nonce = blob[off : off + 16]
     tag = blob[off + 16 : off + 48]
     ct = blob[off + 48 :]
-    expected = hmac.new(key, _ENC_MAGIC + nonce + ct, hashlib.sha256).digest()
+    expected = hmac.digest(key, _ENC_MAGIC + nonce + ct, "sha256")
     if not hmac.compare_digest(tag, expected):
         raise ValueError("MAC verification failed on encrypted memory blob")
     ks = _keystream(key, nonce, len(ct))
-    return bytes(a ^ b for a, b in zip(ct, ks))
+    return _xor_bytes(ct, ks)
 
 
 def _keychain_service() -> str:
@@ -1265,10 +1271,14 @@ class ColdMemoryStore:
             n = len(prefix)
             return {
                 "tasks": int(
-                    self.db.execute("SELECT COUNT(*) FROM tasks WHERE substr(task_id, 1, ?) = ?", (n, prefix)).fetchone()[0]
+                    self.db.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE substr(task_id, 1, ?) = ?", (n, prefix)
+                    ).fetchone()[0]
                 ),
                 "files": int(
-                    self.db.execute("SELECT COUNT(*) FROM files WHERE substr(path, 1, ?) = ?", (n, prefix)).fetchone()[0]
+                    self.db.execute("SELECT COUNT(*) FROM files WHERE substr(path, 1, ?) = ?", (n, prefix)).fetchone()[
+                        0
+                    ]
                 ),
                 "history_items": int(
                     self.db.execute("SELECT COUNT(*) FROM history_items WHERE scope_key = ?", (prefix,)).fetchone()[0]
@@ -1332,9 +1342,7 @@ class ColdMemoryStore:
         with self._lock, self.db:
             if self.ttl_seconds > 0:
                 cutoff = ts_now - self.ttl_seconds
-                cur = self.db.execute(
-                    "DELETE FROM history_items WHERE archived_at > 0 AND archived_at < ?", (cutoff,)
-                )
+                cur = self.db.execute("DELETE FROM history_items WHERE archived_at > 0 AND archived_at < ?", (cutoff,))
                 expired_items += max(0, cur.rowcount or 0)
                 cur_tasks = self.db.execute("DELETE FROM tasks WHERE updated_at > 0 AND updated_at < ?", (cutoff,))
                 expired_items += max(0, cur_tasks.rowcount or 0)
@@ -1381,7 +1389,9 @@ class ColdMemoryStore:
                 self._prune_frame_refs()
         vacuumed = False
         if self.path != ":memory:":
-            need_vacuum = vacuum or quota_items > 0 or (self.max_db_bytes > 0 and self.db_size_bytes() > self.max_db_bytes)
+            need_vacuum = (
+                vacuum or quota_items > 0 or (self.max_db_bytes > 0 and self.db_size_bytes() > self.max_db_bytes)
+            )
             if need_vacuum:
                 vacuumed = self._checkpoint_and_vacuum(force=vacuum or quota_items > 0)
         return {

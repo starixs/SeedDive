@@ -68,8 +68,10 @@ from ..skydive.dsl import (
 )
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
+from ..skydive.memory_policy import resolve_managed_memory_policy, upgrade_context_to_managed_disk
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import ClickZoneState, TaskProgress
+from ..skydive.readonly_guard import evaluate_readonly_dispatch
 from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
@@ -342,14 +344,18 @@ class _LiveContext(ContextManager):
         target_prefix = "" if purge_entire_db else self._prefix
         if not writer_active or self.store.path == ":memory:":
             try:
-                self.store.purge_scope(target_prefix, vacuum=False, archive_ids=archive_ids)
+                self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
             except Exception:
                 self._purge_on_exit_prefix = target_prefix
                 raise
         else:
             self._purge_on_exit_prefix = target_prefix
             self.writes.put_nowait(
-                (self._rev, None, partial(self.store.purge_scope, target_prefix, vacuum=False, archive_ids=archive_ids))
+                (
+                    self._rev,
+                    None,
+                    partial(self.store.purge_scope, target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids),
+                )
             )
         if disable_disk:
             self._persistence_enabled = False
@@ -556,23 +562,15 @@ class QwenDirectLiveAgent:
         )
         self._explicit_scope_key = scope_key
         self._encrypt_memory_flag = encrypt_memory
-        data_dir = getattr(session.cfg, "data_dir", "") or ""
-        user_authorized_disk = (
-            self._explicit_db is None
-            and bool(getattr(session, "owner", False))
-            and bool(getattr(session, "memory_on", False))
-            and bool(data_dir)
+        mem_policy = resolve_managed_memory_policy(
+            session,
+            explicit_db=self._explicit_db,
+            encrypt_memory=encrypt_memory,
         )
-        if self._explicit_db is not None:
-            resolved_db: str | Path = self._explicit_db
-        elif user_authorized_disk:
-            resolved_db = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
-        else:
-            resolved_db = ":memory:"
-        self._managed_disk_db = user_authorized_disk
-        should_encrypt = encrypt_memory or (str(resolved_db) != ":memory:")
-        store = ColdMemoryStore(resolved_db, encrypt=should_encrypt, reuse_frames=True)
-        if user_authorized_disk and getattr(session, "_pending_fastbrain_purge", False):
+        resolved_db = mem_policy.db_path
+        self._managed_disk_db = mem_policy.managed_disk
+        store = ColdMemoryStore(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+        if mem_policy.managed_disk and getattr(session, "_pending_fastbrain_purge", False):
             with suppress(Exception):
                 store.purge_scope("", vacuum=False)
                 session._pending_fastbrain_purge = False
@@ -691,6 +689,7 @@ class QwenDirectLiveAgent:
             "stream_deltas_emitted": 0,
             "stream_cancels_emitted": 0,
             "roi_blocks": 0,
+            "readonly_blocks": 0,
             "history_recalls": 0,
             "screen_wakes": 0,
             "live_audio_chunks_sent": 0,
@@ -730,30 +729,25 @@ class QwenDirectLiveAgent:
         return workspace_scope_key(profile_id)
 
     def _maybe_upgrade_to_managed_disk(self) -> None:
-        if (
-            self._explicit_db is not None
-            or self._hosted
-            or self.context.store.path != ":memory:"
-            or not getattr(self.s, "owner", False)
-            or not getattr(self.s, "memory_on", False)
-        ):
+        if self.context.store.path != ":memory:":
             return
-        data_dir = getattr(self.s.cfg, "data_dir", "") or ""
-        if not data_dir:
+        mem_policy = resolve_managed_memory_policy(
+            self.s,
+            explicit_db=self._explicit_db,
+            encrypt_memory=self._encrypt_memory_flag,
+        )
+        if not mem_policy.managed_disk or not isinstance(mem_policy.db_path, Path):
             return
-        disk_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
+        disk_path = mem_policy.db_path
         scope = self._explicit_scope_key or self._compute_scope_key(disk_path)
-        old_store = self.context.store
-        new_store = ColdMemoryStore(disk_path, encrypt=True, reuse_frames=True)
-        if getattr(self.s, "_pending_fastbrain_purge", False):
-            with suppress(Exception):
-                new_store.purge_scope("", vacuum=False)
-                self.s._pending_fastbrain_purge = False
-        self.context.store = new_store
-        self.context._prefix = scope if scope.endswith("/") else scope + "/"
-        self.context._stable_scope = True
-        self.context._persistence_enabled = True
-        self.context._hydration_error = ""
+        old_store, purged = upgrade_context_to_managed_disk(
+            self.context,
+            disk_path=disk_path,
+            scope_key=scope,
+            pending_purge=bool(getattr(self.s, "_pending_fastbrain_purge", False)),
+        )
+        if purged:
+            self.s._pending_fastbrain_purge = False
         self._managed_disk_db = True
         with suppress(Exception):
             old_store.close()
@@ -2272,7 +2266,14 @@ class QwenDirectLiveAgent:
                     deferred=deferred,
                     executed=executed,
                 ):
-                    nonlocal control, blocked_reason, next_tier, next_inspect_src, recalled_frame, blocked_by, last_action
+                    nonlocal \
+                        control, \
+                        blocked_reason, \
+                        next_tier, \
+                        next_inspect_src, \
+                        recalled_frame, \
+                        blocked_by, \
+                        last_action
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
                     nonlocal turn_model_inspect
                     for ev in events:
@@ -3212,10 +3213,11 @@ class QwenDirectLiveAgent:
             return "invalid_line", "failed"
 
         mode = self.s.mode
-        if mode in ("guide", "dry-run"):
-            return f"blocked_mode:{mode}", "blocked" if mode == "guide" else "failed"
-        if readonly:
-            return "blocked_readonly", "blocked"
+        ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly, mode=mode)
+        if ro_decision.blocked:
+            if ro_decision.receipt == "blocked_readonly":
+                self.stats["readonly_blocks"] += 1
+            return ro_decision.receipt, ro_decision.control
 
         if cmd.verb == "open" and not self._target_valid():
             return "open_unavailable", "failed"
@@ -3232,7 +3234,7 @@ class QwenDirectLiveAgent:
                 after_click=self._clicked_field if parsed.verb == "type" else None,
                 frame_ts=wire_ts,
                 epoch=self._interrupt_seq,
-                readonly_mode=True if readonly else None,
+                readonly_mode=ro_decision.wire_readonly_mode,
                 sensitive_intent=True if sensitive_intent and not readonly else None,
             )
             if authority is not None or cmd.verb == "open" or self._opened:
@@ -3476,6 +3478,8 @@ class QwenDirectLiveAgent:
             "epoch": self._interrupt_seq,
             "mode": mode,
         }
+        if ro_decision.wire_readonly_mode is not None:
+            item["readonly_mode"] = ro_decision.wire_readonly_mode
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])
         self.stats["commands_dispatched"] += 1
         if reply and reply.get("ok") is True:
