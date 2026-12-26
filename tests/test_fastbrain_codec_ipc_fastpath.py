@@ -1,7 +1,9 @@
 """Offline checks at the Mac cruise, media ingress and live dispatch boundaries."""
 
 import asyncio
+import json
 import threading
+import time
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
@@ -12,6 +14,7 @@ from PIL import Image
 from freefall import server
 from freefall.capture import encode_jpeg
 from freefall.config import Config
+from freefall.elements import ElementTable
 from freefall.live import qwen_direct
 from freefall.server import session
 from freefall.server.dispatch import LiveStep
@@ -59,6 +62,57 @@ def test_aligned_cruise_after_inspect_preserves_the_same_surface_only(mac):
     mac.media(packet(3, (1088, 736)))
     mac.ring.newest().meta.update(meta_received=True, scale=2)
     assert not step.valid(mac)
+
+
+def test_live_step_skips_ax_wait_and_planner_setup(mac, monkeypatch, tmp_path):
+    mac.capture_mode = "app"
+    mac.target_app = "FixtureApp"
+    mac.elements.put(ElementTable("old", 1, 1088, 704, {}))
+    mac.media(packet(2))
+    mac.ring.newest().meta.update(meta_received=True, windows=1, scale=2)
+    wait = AsyncMock(wraps=mac.elements.wait_for)
+    monkeypatch.setattr(mac.elements, "wait_for", wait)
+    loads = Mock(wraps=session.load_instructions)
+    provider = Mock(wraps=session.get_provider)
+    decider = Mock(wraps=session.get_decider)
+    monkeypatch.setattr(session, "load_instructions", loads)
+    monkeypatch.setattr(session, "get_provider", provider)
+    monkeypatch.setattr(session, "get_decider", decider)
+
+    async def reply(raw):
+        msg = json.loads(raw)
+        if msg["type"] == "computer.commands":
+            for cmd in msg["data"]["cmds"]:
+                mac.resolve(cmd["cmd_id"], {"ok": True, "at": mac.clock.now()})
+
+    mac.ws.send.side_effect = reply
+
+    async def run():
+        for _ in range(2):
+            step = LiveStep(mac.ring.newest(), mac.mode)
+            start = time.perf_counter()
+            await mac.live_act(["click 120 100"], step=step)
+            elapsed = time.perf_counter() - start
+            assert step.sent, step.error
+            assert elapsed < 0.05
+
+    asyncio.run(run())
+    wait.assert_not_awaited()
+    loads.assert_not_called()
+    provider.assert_not_called()
+    decider.assert_not_called()
+    for text in ("First", "Updated"):
+        (tmp_path / "instructions.md").write_text(text)
+        assert mac.brain(planning=True).instructions.lines == (text,)
+
+
+def test_live_step_without_owner_proof_keeps_risk_checks(mac):
+    mac.owner = False
+    mac.media(packet(1))
+    brain = mac.brain(direct=True, live_step=LiveStep(mac.ring.newest(), mac.mode))
+    assert not brain.gate.direct
+    assert brain.gate.mode == "mutating"
+    assert brain.gate.decider is not None
 
 
 def test_local_ws_disables_deflate(monkeypatch):

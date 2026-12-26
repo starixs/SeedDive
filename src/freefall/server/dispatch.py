@@ -3121,7 +3121,7 @@ class SessionBrain(Brain):
         table = None
         commands = parse()
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
-        direct = self.executor.live_action is not None
+        direct = self.executor.live_action is not None or self.executor.live_step is not None
         if self.elements and not direct and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
             if table is not None:
@@ -3141,7 +3141,7 @@ class SessionBrain(Brain):
                         self.elements
                         and not self.gate.direct
                         and (
-                            not direct
+                            self.executor.live_action is None
                             or (
                                 self.executor.s.mode in ("drive", "background")
                                 and cmd.verb in ("click", "double", "drag")
@@ -3160,8 +3160,10 @@ class SessionBrain(Brain):
                         # On timeout wait_for may return the previous table.
                         # Never clear a potential Send click using an old label.
                         # A canvas that never provided tables still uses pixels.
+                        # LiveStep has its own target checks, including the Windows
+                        # private-click refusal when the latest table is missing.
                         if (
-                            direct
+                            self.executor.live_action is not None
                             and self.elements.received
                             and (self.table is None or self.table.frame_seq < newest.seq)
                         ):

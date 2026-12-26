@@ -1639,7 +1639,13 @@ class Session:
         model: a provider object to use instead of building one (instant commands).
         direct: these lines are already provided and will only go through raw()."""
         cfg = self.cfg
-        if model is None:
+        gate_direct = self.direct_live_client and (current_action.get() is not None or live_step is not None)
+        if direct and live_step is not None and not planning and gate_direct:
+            # The authorized live gate runs local rules only. Each step still
+            # owns its own mutable gate, sink and command bookkeeping.
+            decision = None
+            model = NoModel()
+        elif model is None:
             decision = get_decider(decider or cfg.decider, cfg)
         else:
             try:
@@ -1657,12 +1663,7 @@ class Session:
             model = NoModel()
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.sync_held()
-        gate = WireGate(
-            self,
-            decision,
-            direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
-            live_step=live_step,
-        )
+        gate = WireGate(self, decision, direct=gate_direct, live_step=live_step)
         sink.gate = gate
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
@@ -1677,7 +1678,7 @@ class Session:
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             instructions=load_instructions(cfg.data_dir)
-            if self.instructions and getattr(cfg, "data_dir", "")
+            if not direct and self.instructions and getattr(cfg, "data_dir", "")
             else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
