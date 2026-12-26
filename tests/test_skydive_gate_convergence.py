@@ -125,7 +125,8 @@ def _make_mac_session(ws, *, platform="macos"):
     return s
 
 
-def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(monkeypatch):
+@pytest.mark.parametrize("verb", ["click", "move"])
+def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(verb):
     """Reproduces the 2048 inspect->cruise kill (sid=cc8f1b11 step=124): a 2048x1330 inspect frame
     followed by a 1280x831 cruise frame must dispatch cleanly without server Pillow JPEG decoding."""
 
@@ -138,18 +139,21 @@ def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(monke
                 cmd["cmd_id"], {"cmd_id": cmd["cmd_id"], "ok": True, "at": now, "observed": {"via": "hid-events"}}
             )
             ws.seq += 1
-            _push_frame(s, ws.seq, 1280, 831, _jpeg(1280, 831, (140, 140, 140)), ts=now + 0.02)
+            # A nonblocking move may be followed immediately by a key. Do not
+            # future-date its frame past the next command's dispatch time.
+            shade = 140 if cmd["line"].startswith(verb) else 200
+            _push_frame(s, ws.seq, 1280, 831, _jpeg(1280, 831, (shade, shade, shade)))
 
         ws = _FakeMacWS(holder, on_command=on_cmd)
         s = _make_mac_session(ws)
         holder[0] = s
 
         def on_turn(idx):
-            if idx == 0:
+            if idx == 1:
                 # Cruise 1280x831 frame arrives while model thinks on 2048x1330 inspect frame
                 _push_frame(s, 3, 1280, 831, _jpeg(1280, 831, (22, 22, 22)))
 
-        adapter = _ScriptedAdapter(["click 900 900", "key right", "done ok"], on_turn=on_turn)
+        adapter = _ScriptedAdapter(["inspect 250 750", f"{verb} 900 900", "key right", "done ok"], on_turn=on_turn)
         agent = s.live = QwenDirectLiveAgent(
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
@@ -169,10 +173,8 @@ def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(monke
                     _push_frame(s, 2, 2048, 1330, _jpeg(2048, 1330, (20, 20, 20)))
 
             s.emit = intercept_emit
-            agent._inspect_next_turn = True
-            agent._inspect_next_reason = "click_loop"
             await agent._run_utterance(bytes(640))
-            assert [c["line"] for c in ws.commands] == ["click 1843 1197", "press right"]
+            assert [c["line"] for c in ws.commands] == [f"{verb} 1843 1197", "press right"]
             assert ws.commands[0]["frame_seq"] == 2
             assert agent.stats["last_error"] == ""
             assert [a["text"] for a in ws.answers] == ["ok"]
@@ -181,6 +183,28 @@ def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(monke
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_realtime_key_watchdog_does_not_request_fullscreen_inspect(capsys):
+    from test_progress_driven_autonomy import _distinct_jpeg, _new_session, _SteppingWS
+
+    async def run():
+        ws = _SteppingWS(lambda step, _line: _distinct_jpeg(step % 2))
+        s = _new_session(ws)
+        s.capabilities.add("frame.inspect")
+        adapter = _ScriptedAdapter(["key right", "key left", "key right", "done ok"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=8, stall_limit=6, db_path=":memory:")
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "移动方块", text_input=True)
+            assert agent.stats["watchdog_fires"] >= 1
+            assert not any(msg.get("type") == "frame.request" for msg in ws.messages)
+            assert agent.stats["auto_inspect_steps"] == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+    assert "inspect_src=click_loop" not in capsys.readouterr().err
 
 
 def test_macos_pre_click_roi_mutated_reobserves_then_completes():
