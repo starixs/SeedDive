@@ -2843,13 +2843,20 @@ class QwenDirectLiveAgent:
             return True
 
         if cmd.verb == "draw_ink":
+            windows = getattr(self.s, "platform", None) == "windows"
             points = args["points"]
             start = len(self._ink_preview.args["points"]) if self._ink_preview else 1
             for i in range(start, len(points)):
                 x1, y1 = xy(*points[i - 1])
                 x2, y2 = xy(*points[i])
+                # The Windows overlay rejects zero-length lines after pixel rounding.
+                if windows and (x1, y1) == (x2, y2):
+                    continue
                 if not await emit("line", x1=x1, y1=y1, x2=x2, y2=y2):
                     return False
+            if windows and not preview:
+                # A preview may still grow. A completed stroke needs a visible segment.
+                return self._streaming_ink_active
         elif cmd.verb in ("draw_arrow", "draw_line"):
             x1, y1 = xy(args["x1"], args["y1"])
             x2, y2 = xy(args["x2"], args["y2"])
