@@ -280,6 +280,8 @@ _SPEAKER_REASONS = frozenset(
         "borderline_deferred",
         "local_stop",
         "cancelled",
+        "buffer_limit",
+        "invalid_pcm",
     }
 )
 

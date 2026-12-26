@@ -412,17 +412,20 @@ def test_fast_lane_click_never_uses_ai_contaminated_pointer(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("error", "observed", "expected"),
+    ("error", "observed", "expected", "unknown"),
     [
-        ("skipped:readonly_mode", None, "readonly_mode"),
-        ("readonly_mode", {"via": "none"}, "readonly_mode"),
-        ("stale_context", {"via": "none"}, "stale_context"),
-        ("local_ax_guard_cancelled", {"via": "none"}, "local_ax_guard_cancelled"),
-        ("local_ax_guard_timeout", {"via": "none"}, "local_ax_guard_timeout"),
-        ("stale_context", {"via": "none", "posted": "1"}, "stale_context"),
+        ("skipped:readonly_mode", None, "readonly_mode", False),
+        ("readonly_mode", {"via": "none"}, "readonly_mode", False),
+        ("stale_context", {"via": "none"}, "stale_context", False),
+        ("stale_context", None, "stale_context", False),
+        ("local_ax_guard_cancelled", {"via": "none"}, "local_ax_guard_cancelled", False),
+        ("local_ax_guard_timeout", {"via": "none"}, "local_ax_guard_timeout", False),
+        ("stale_context", {"via": "none", "posted": "1"}, "stale_context", True),
+        ("stale_context", {}, "stale_context", True),
+        ("stale_context", {"via": "hid-events"}, "stale_context", True),
     ],
 )
-def test_fast_lane_never_remembers_a_refused_scroll(monkeypatch, error, observed, expected):
+def test_fast_lane_never_remembers_a_refused_scroll(monkeypatch, error, observed, expected, unknown):
     from unittest.mock import AsyncMock
 
     import brain_host
@@ -445,7 +448,7 @@ def test_fast_lane_never_remembers_a_refused_scroll(monkeypatch, error, observed
             assert agent.stats["last_error"] == expected
             assert not agent.stats["local_fast_lane_hits"]
             assert agent._last_fast_lane_scroll is None
-            assert bool(agent._unknown_lines) == (observed != {"via": "none"})
+            assert bool(agent._unknown_lines) == unknown
         finally:
             await agent.close()
 
@@ -493,7 +496,7 @@ def test_repeat_only_uses_the_latest_acknowledged_fast_scroll(monkeypatch, case)
                 await s.live_act(["press tab"])
             elif case in ("refused", "partial", "unknown"):
                 observed = {"via": "none"} if case == "refused" else {"via": "hid-events", "posted": "1"}
-                reply = {"ok": False, "error": "stale_context", "observed": None if case == "unknown" else observed}
+                reply = {"ok": False, "error": "stale_context", "observed": {} if case == "unknown" else observed}
                 with monkeypatch.context() as m:
                     m.setattr(s, "request", AsyncMock(return_value=reply))
                     await agent.run_text_once("往上滑")

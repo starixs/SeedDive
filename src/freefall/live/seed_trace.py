@@ -26,7 +26,7 @@ ERRORS = frozenset(
     selection_unverified replacement_unverified press_unverified element_disabled ax_focus_failed
     post_permission_denied event_creation_failed bad_command off_target_element invalid_arguments invalid_cua_program invalid_pixel_target
     target_unverified read_only_display display_answer_changed local_ax_guard_cancelled local_ax_guard_timeout
-    readonly_mode stale_context
+    local_ax_guard_confirm readonly_mode stale_context
 """.split()
 )
 CHANNELS = frozenset(
@@ -141,12 +141,14 @@ _SEND_CLAIM = re.compile(
 
 def error_code(error: object) -> str:
     if isinstance(error, str):
-        if error == "skipped:readonly_mode":  # Older Windows clients used this exact spelling.
-            return "readonly_mode"
         if error == "no permission to post events (Accessibility)":
             return "post_permission_denied"
         if error.startswith("could not create ") and error.endswith(" event"):
             return "event_creation_failed"
+        # Legacy Windows clients returned `skipped:readonly_mode` before aligning
+        # with the canonical `readonly_mode` wire error code.
+        if error == "skipped:readonly_mode":
+            return "readonly_mode"
         code = error.partition(":")[0]
         if code in ERRORS:
             return code

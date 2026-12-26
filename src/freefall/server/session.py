@@ -3797,6 +3797,8 @@ class Session:
                 return ["denied: " + step.error]
             if self.frames_held is not None:
                 # The last frame may be stale: nothing acts on it.
+                if step is not None:
+                    step.error = "frame_held"
                 return [self.held_message()]
             await self.fresh()
             try:
@@ -3819,6 +3821,8 @@ class Session:
                         and lines[0].startswith(("type ", "press ", "hotkey ", "scroll ")),
                     )
                 ):
+                    if not self.local and len(lines) == 1:
+                        step.error = "stale_target"
                     return ["denied: stale_view"]
                 brain = self.brain(direct=True, live_step=step) if step else self.brain(direct=True)
                 brain.executor.live_step = step
@@ -3828,7 +3832,7 @@ class Session:
                     line_action = replace(action)
                     brain.executor.live_action = line_action
                     brain.gate.confirm = partial(line_action.confirm, brain.gate.ask)
-                if windows_step:
+                if step is not None:
                     return await brain.raw(lines, frame=step.source)
                 return await brain.raw(lines)
             finally:

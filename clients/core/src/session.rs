@@ -1055,12 +1055,17 @@ impl<T: Transport> Client<T> {
                     return Ok(());
                 }
                 let captured_ts = self.captured_ts_for(ink.frame_seq);
+                let prior_epoch = self.final_gate.min_accepted_epoch();
                 if !self
                     .final_gate
                     .evaluate_annotation(ink.frame_ts, captured_ts, ink.epoch)
                     .is_allowed()
                 {
                     return Ok(());
+                }
+                if let Some(ep) = ink.epoch {
+                    self.preempt_stale_queue_for_epoch(ep, prior_epoch);
+                    self.send_results()?;
                 }
                 let mapped = ink
                     .frame_seq
@@ -1076,6 +1081,10 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if let Some(incoming_epoch) = c.cmds.iter().filter_map(|cmd| cmd.epoch).max() {
+                    let prior_epoch = self.final_gate.min_accepted_epoch();
+                    self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
+                }
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
@@ -1226,6 +1235,51 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// When a newer turn/epoch arrives (either via `computer.commands` or `ink.draw`),
+    /// preempt any queued commands belonging to older epochs, cancel any active `wait`
+    /// belonging to an older epoch, and unconditionally release held keys/buttons so
+    /// a vetoed `release` can never leave a stuck modifier (e.g. `Shift`).
+    fn preempt_stale_queue_for_epoch(&mut self, incoming_epoch: u64, prior_min_epoch: u64) {
+        if incoming_epoch == u64::MAX {
+            return;
+        }
+        let has_stale_queued = self
+            .queue
+            .iter()
+            .any(|cmd| cmd.epoch.is_some_and(|e| e < incoming_epoch));
+        let epoch_advanced = incoming_epoch > prior_min_epoch && prior_min_epoch > 0;
+        if !has_stale_queued && !epoch_advanced {
+            return;
+        }
+        if has_stale_queued {
+            self.wake = None;
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            self.release_input();
+        }
+        if !has_stale_queued {
+            return;
+        }
+        let at = self.now();
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(cmd) = self.queue.pop_front() {
+            if cmd.epoch.is_some_and(|e| e < incoming_epoch) {
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+                self.lose_bound_text();
+                self.finished.push(CommandResult {
+                    cmd_id: cmd.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("stale_context".into()),
+                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                });
+            } else {
+                kept.push_back(cmd);
+            }
+        }
+        self.queue = kept;
+    }
+
     fn send_results(&mut self) -> Result<(), String> {
         if self.finished.is_empty() {
             return Ok(());
@@ -1288,13 +1342,23 @@ impl<T: Transport> Client<T> {
                     observed: Some(observed),
                 }
             }
-            Err(error) => CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: false,
-                at,
-                error: Some(error),
-                observed: None,
-            },
+            Err(error) => {
+                // Report explicit zero-delivery receipt on FinalReviewGate vetoes
+                // so the brain distinguishes guaranteed non-delivery from unknown outcomes.
+                let zero_delivery = input_posted.is_none()
+                    && ax_posted.is_none()
+                    && matches!(
+                        error.as_str(),
+                        "readonly_mode" | "stale_context" | "local_ax_guard_cancelled" | "local_ax_guard_timeout"
+                    );
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: false,
+                    at,
+                    error: Some(error),
+                    observed: zero_delivery.then(|| json!({ "via": "none", "posted": "0" })),
+                }
+            }
         }
     }
 
@@ -1399,6 +1463,8 @@ impl<T: Transport> Client<T> {
             || c.element.is_some()
             || c.target.is_some()
             || c.open_folder.is_some()
+            || c.confirm_handoff.is_some()
+            || c.confirm_token.is_some()
             || self.guard.tripped().is_some()
             || !self.b.input.held().is_empty()
             || !self.unreported_buttons.is_empty()
@@ -1406,6 +1472,7 @@ impl<T: Transport> Client<T> {
             return (Err("focus_unverified".into()), None);
         }
         if c.readonly_mode == Some(true) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
             return (Err("readonly_mode".into()), None);
         }
@@ -1505,6 +1572,8 @@ impl<T: Transport> Client<T> {
             || c.target.is_some()
             || c.open_folder.is_some()
             || c.after_click.is_some()
+            || c.confirm_handoff.is_some()
+            || c.confirm_token.is_some()
             || !self.private_click_active()
             || c.mode != Some(Mode::Background)
             || self.guard.tripped().is_some()
@@ -1514,6 +1583,7 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         if c.readonly_mode == Some(true) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
             return Err("readonly_mode".into());
         }
@@ -1659,6 +1729,8 @@ impl<T: Transport> Client<T> {
                     || c.target.is_some()
                     || c.element.is_some()
                     || c.after_click.is_some()
+                    || c.confirm_handoff.is_some()
+                    || c.confirm_token.is_some()
                     || !self.b.input.held().is_empty()))
         {
             self.lose_bound_text();
@@ -1680,6 +1752,11 @@ impl<T: Transport> Client<T> {
         if let Some(err) = gate1.error_code() {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
             self.lose_bound_text();
+            // Never leave a held modifier or mouse button stuck if a stale release
+            // or superseded turn command is vetoed by Gate 1.
+            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+                self.release_input();
+            }
             return Err(err.into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
@@ -3007,6 +3084,8 @@ mod tests {
             json!({"cmd_id":"m3","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","target":{"x":640,"y":400,"display":1}}),
             json!({"cmd_id":"m4","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","open_folder":{"table":"t1","n":1}}),
             json!({"cmd_id":"m5","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","after_click":"c0"}),
+            json!({"cmd_id":"m6","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_handoff":true}),
+            json!({"cmd_id":"m7","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_token":"cfm_test"}),
             json!({"cmd_id":"s1","line":"click 640 400","frame_seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"s2","line":"click 640 400","seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"s3","line":"click 640 400","seq":0,"frame_seq":0,"private_click_seq":3,"mode":"background"}),
@@ -4241,5 +4320,80 @@ mod tests {
         assert_eq!(frames[2]["type"], ev::INPUT_TEXT_APPEND);
         assert_eq!(frames[2]["data"]["text"], "blank spec");
         assert!(frames[2]["data"].get("live_provider").is_none());
+    }
+
+    #[test]
+    fn single_window_rejects_confirm_handoff_and_confirm_token() {
+        struct GuardedArrowInput(Box<dyn crate::backend::Input>, std::rc::Rc<std::cell::Cell<usize>>);
+        impl crate::backend::Input for GuardedArrowInput {
+            fn supports_guarded_keys(&self) -> bool {
+                true
+            }
+            fn guarded_arrow(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _target: TargetBinding,
+            ) -> Result<&'static str, String> {
+                self.1.set(self.1.get() + 1);
+                Ok("guarded-arrow")
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[plan::PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+        }
+
+        let (mut backends, handles) = fakes::backends(Some(APP));
+        handles.tree.borrow_mut().push(save(Some(0xA0)));
+        let arrows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        backends.input = Box::new(GuardedArrowInput(backends.input, arrows.clone()));
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Positive control: plain single_window arrow succeeds
+        let ok = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{"cmd_id":"sw_ok","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true}]),
+        );
+        assert_eq!(ok[0]["ok"], true);
+        assert_eq!(arrows.get(), 1);
+
+        // With confirm_handoff or confirm_token, single_window must reject with stale_target and post 0 events
+        let bad = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([
+                {"cmd_id":"sw_h","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_handoff":true},
+                {"cmd_id":"sw_t","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_token":"cfm_test"}
+            ]),
+        );
+        assert_eq!(bad[0]["ok"], false);
+        assert_eq!(bad[0]["error"], "stale_target");
+        assert_eq!(bad[1]["ok"], false);
+        assert_eq!(bad[1]["error"], "stale_target");
+        assert_eq!(arrows.get(), 1);
     }
 }

@@ -380,11 +380,16 @@ def test_qwen_direct_pre_click_roi_guard_uses_zero_decode_grid_and_blocks_20x20_
         cmd = ActionCommand(verb="click", args={"x": xn, "y": yn}, raw=f"click {xn} {yn}")
         receipt, control = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
         assert receipt.startswith("skipped_roi_mutated("), receipt
-        assert control == "failed"
+        assert control == "observe"
         assert agent.stats["roi_blocks"] == 1
         assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
         # Receipt must never leak physical pixel dimensions
         assert not PIXEL_DIM_RE.search(receipt)
+        # After 2 re-observations on mutated frames, the 3rd consecutive mutation fails closed.
+        _, ctrl2 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
+        _, ctrl3 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
+        assert ctrl2 == "observe" and ctrl3 == "failed"
+        assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
         await agent.close()
 
     asyncio.run(run())

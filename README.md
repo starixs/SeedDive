@@ -285,7 +285,7 @@ Starixs 在本仓库新增的 StarDive 原创代码与改动采用 [PolyForm Non
 
 <blockquote>
 
-- **[main](https://github.com/starixs/StarDive/tree/main)** 为 StarDive 0.0.23；参见 [设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md) 和 [实现核对表](docs/design/implementation.md)。
+- **[main](https://github.com/starixs/StarDive/tree/main)** 为 StarDive 0.0.24；参见 [设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md) 和 [实现核对表](docs/design/implementation.md)。
 - **[base](https://github.com/starixs/StarDive/tree/base)** 保留界面重构前的 `0.6.0` 基线；**[0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)** 保留早期实验记录（[原始基准报告](BENCHMARKS.md) 与 [整合记录](docs/base/upstream.md) 仅对应其历史环境）。
 - 感谢早期上游社区及所有贡献者；StarDive 由 [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) 发起并由 Starixs 团队与社区独立持续演进。品牌名称仅作兼容性说明。
 

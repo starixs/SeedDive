@@ -10,6 +10,7 @@ from typing import Awaitable, Callable
 from freefall.redact import error_text, redact_provider_text
 from freefall.skydive.adapters.base import TurnTelemetry
 from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.skydive.audio import CHUNK_BYTES
 from freefall.skydive.context import ContextManager
 from freefall.skydive.vision import ScaledFrame
 
@@ -34,6 +35,7 @@ class _Turn:
     size: int = 0
     pending_bytes: int = 0
     committing: bool = False
+    preserve_socket: bool = False
     failure: Exception | None = None
     task: asyncio.Task = field(init=False)
 
@@ -149,15 +151,19 @@ class LazyTransport:
             if asyncio.get_running_loop().time() >= t.deadline:
                 raise TimeoutError("handshake expired")
             self._check(t)
+            step = CHUNK_BYTES * 10
             while isinstance(packet := await t.queue.get(), bytes):
-                self._check(t)
-                if not await self._adapter.push_live_audio(packet):
-                    raise ConnectionError("audio socket retired")
-                t.pending_bytes -= len(packet)
+                for off in range(0, len(packet), step):
+                    self._check(t)
+                    part = packet[off : off + step]
+                    if not await self._adapter.push_live_audio(part):
+                        raise ConnectionError("audio socket retired")
+                    t.pending_bytes -= len(part)
             return await self._finish(t, packet)
         except asyncio.CancelledError:
             _log.info("lazy_transport_pump_cancelled key=%s", t.key)
-            await self._retire_turn_socket(t)
+            if not t.preserve_socket:
+                await self._retire_turn_socket(t)
             raise
         except Exception as exc:
             t.failure = exc
@@ -234,6 +240,25 @@ class LazyTransport:
         await asyncio.sleep(self._tail)
         if self._last == key and self._turn is None:
             await self._adapter.disconnect_idle()
+
+    async def clear_uncommitted_audio(self, epoch: int):
+        """Discard uncommitted pre-streamed audio on `epoch` while keeping the warm WS open."""
+        async with self._lock:
+            self._cancelled = max(epoch, self._cancelled)
+            t = self._turn
+            if not t or t.key[0] > epoch:
+                return
+            if t.committing:
+                self._turn = None
+                t.task.cancel("clear_audio")
+                await self._retire_turn_socket(t)
+                await asyncio.gather(t.task, return_exceptions=True)
+                return
+            self._turn = None
+            t.preserve_socket = True
+            t.task.cancel("clear_audio")
+            await asyncio.gather(t.task, return_exceptions=True)
+            await self._adapter.clear_live_audio()
 
     async def cancel(self, epoch: int, reason: str):
         async with self._lock:
