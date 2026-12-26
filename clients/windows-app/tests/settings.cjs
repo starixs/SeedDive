@@ -109,7 +109,16 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
-  assert.equal(await page.isChecked("#drive"),true);
+  // The two-mode UI has one selector. A saved legacy checkbox must not override it.
+  assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
+  assert.equal(await page.locator("#drive").count(),0);
+  for(const mode of ["background","drive"]){
+    await page.click('#modes [data-mode="'+mode+'"]');
+    assert.equal(await page.locator("#modes button.active").getAttribute("data-mode"),mode);
+    const prefs=await page.evaluate(()=>JSON.parse(localStorage.prefs));
+    assert.equal(prefs.mode,mode);
+    assert.equal("drive" in prefs,false);
+  }
   assert.equal(await page.isChecked("#confirmRisky"),false);
   assert.equal(await page.inputValue("#tolerance"),"standard");
   assert.equal(await page.textContent("#countdownValue"),"5 秒");
