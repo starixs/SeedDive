@@ -27,21 +27,21 @@ def _replace_once(path: Path, pattern: str, replacement: str, *, flags: int = 0)
     path.write_text(updated, encoding="utf-8")
 
 
-def _update_cargo_lock(path: Path, package_prefix: str, version: str, *, exact_name: str | None = None) -> int:
+def _release_crate(package: dict) -> bool:
+    name = package["name"]
+    return "source" not in package and (name.startswith("freefall-") or name == "stardive-desktop")
+
+
+def _update_cargo_lock(path: Path, version: str) -> int:
     text = path.read_text(encoding="utf-8")
     blocks = text.split("\n[[package]]\n")
     changed = 0
     for idx in range(1, len(blocks)):
         block = blocks[idx]
-        m = re.search(r'^name = "([^"]+)"', block, re.M)
-        if not m:
+        package = tomllib.loads(block)
+        if not _release_crate(package):
             continue
-        name = m.group(1)
-        if exact_name is not None:
-            if name != exact_name:
-                continue
-        elif not name.startswith(package_prefix) or "\nsource = " in block:
-            continue
+        name = package["name"]
         new_block, count = re.subn(r'^version = "[^"]+"', f'version = "{version}"', block, count=1, flags=re.M)
         if count != 1:
             raise SystemExit(f"bump_version: failed to update {name} in {path.relative_to(ROOT)}")
@@ -86,7 +86,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
         rf'\g<1>"{version}"',
         flags=re.M,
     )
-    _update_cargo_lock(track("clients/Cargo.lock"), "freefall-", version)
+    _update_cargo_lock(track("clients/Cargo.lock"), version)
 
     plist_path = root / "app/Resources/StarDive-Info.plist"
     if plist_path.is_file():
@@ -130,7 +130,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
 
     tauri_lock = root / "clients/windows-app/src-tauri/Cargo.lock"
     if tauri_lock.is_file():
-        _update_cargo_lock(tauri_lock, "", version, exact_name="stardive-desktop")
+        _update_cargo_lock(tauri_lock, version)
         touched.append("clients/windows-app/src-tauri/Cargo.lock")
 
     nsi = root / "windows-ui/Setup.nsi"
@@ -170,6 +170,11 @@ def main(argv: list[str] | None = None) -> int:
             problems.append("clients/windows-app/src-tauri/tauri.conf.json")
         if tauri_cargo["package"]["version"] != ver:
             problems.append("clients/windows-app/src-tauri/Cargo.toml")
+        for lock_rel in ("clients/Cargo.lock", "clients/windows-app/src-tauri/Cargo.lock"):
+            packages = tomllib.loads((ROOT / lock_rel).read_text(encoding="utf-8"))["package"]
+            local = [p for p in packages if _release_crate(p)]
+            if not local or any(p["version"] != ver for p in local):
+                problems.append(lock_rel)
         if f'!define CAPTION_VERSION "{ver}.0"' not in nsi:
             problems.append("windows-ui/Setup.nsi")
         for doc_rel in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
