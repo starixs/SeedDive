@@ -20,7 +20,9 @@ The StarDive additions and modifications licensable by Starixs and their respect
 
 ## Starixs 对 Anthropic 的立场
 
-Starixs 响应开发者社区的 [No Claude 倡议](https://github.com/the-shop/mitnc)。我们反对 Anthropic 及其关联方自行或委托第三方抓取我们为 StarDive 编写的原创代码和文档，或将这些内容用于模型训练、微调、蒸馏或评测。我们也呼吁开发者不要为上述目的向 Anthropic 提供这些内容。
+我们坚定支持「[No Claude](https://github.com/the-shop/mitnc)」倡议，坚决反对 Anthropic 的技术封锁与双重标准，明确禁止 Anthropic 及其关联机构将 Starixs 的原创代码和文档用于任何形式的模型训练、微调或评测。
+
+我们强烈谴责 Anthropic 一边享受全球开源社区的技术成果，一边以安全为名构筑技术壁垒、压制公平竞争、限制他人创新的行为！我们拒绝为其技术垄断提供任何形式的支持，并呼吁全球开发者共同抵制此类行为！
 
 本声明仅代表 Starixs，不增加许可条件，也不限制用户选择开发工具。StarDive 未采用 MITNC 许可证，原有的 PolyForm Noncommercial 1.0.0 和 MIT 授权保持不变。
 
@@ -28,6 +30,8 @@ Starixs 响应开发者社区的 [No Claude 倡议](https://github.com/the-shop/
 
 ## Our position on Anthropic
 
-Starixs supports the developer community’s [No Claude initiative](https://github.com/the-shop/mitnc). We ask Anthropic, its affiliates and anyone acting on their behalf to refrain from scraping our original StarDive code and documentation or using them to train, fine-tune, distill or evaluate models. We also ask developers not to provide this material to Anthropic for those purposes.
+We firmly support the “[No Claude](https://github.com/the-shop/mitnc)” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
+
+We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technological barriers, stifle fair competition, and restrict others’ freedom to innovate. We refuse to support its technological monopoly in any way and call on developers worldwide to join us in resisting these practices.
 
 This statement expresses Starixs’s position alone. It adds no license conditions and leaves users free to choose their development tools. StarDive has not adopted the MITNC license. The existing PolyForm Noncommercial 1.0.0 and MIT grants remain unchanged.
