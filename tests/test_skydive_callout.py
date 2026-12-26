@@ -28,7 +28,7 @@ VALIDATOR = jsonschema.Draft202012Validator(
         (Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text(encoding="utf-8")
     )
 )
-# Shapes accepted by clients/windows-app/ui/ink.js.
+# Shapes accepted by the legacy Windows desktop ink handler (pre-DComp WS ink.norm1000).
 WINDOWS_INK_SHAPES = {
     "clear",
     "erase",
@@ -598,3 +598,39 @@ def test_frame_hold_rejects_new_overlay_but_keeps_clear(monkeypatch, case):
 
     for platform in ("mac", "windows"):
         asyncio.run(run(platform))
+
+
+def test_windows_norm1000_streams_ws_ink_draw_and_clear_without_desktop():
+    async def run():
+        s, ws = _mac_session("drive")
+        s.platform = "windows"
+        s.owner = True
+        s.desktop = None
+        s.capabilities.update({"draw", "ink.norm1000"})
+        chunks = [
+            'callout 420 280 tone=warn "正在',
+            '确认"\n',
+            'box 100 200 300 100 tone=ok "目标"\n',
+            "clear\n",
+            "done ok\n",
+        ]
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_ChunkedAdapter(chunks), stream_dsl_deltas=True)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
+            await agent._run_utterance(bytes(640))
+            inks = _valid_inks(ws.messages)
+            shapes = [m["data"]["shape"] for m in inks]
+            assert shapes == ["text", "text", "rect", "clear"]
+            for msg in inks[:-1]:
+                assert msg["data"]["coord_space"] == "norm_1000"
+                assert msg["data"]["frame_seq"] == 1
+            assert inks[0]["data"]["params"]["x"] == 420 and inks[0]["data"]["params"]["y"] == 280
+            assert inks[0]["data"]["params"]["id"] == inks[1]["data"]["params"]["id"]
+            assert inks[1]["data"]["params"]["text"] == "⚠ 正在确认"
+            assert inks[2]["data"]["params"] == {"x": 100, "y": 200, "w": 300, "h": 100, "label": "目标"}
+            assert inks[3]["data"] == {"shape": "clear", "params": {}}
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

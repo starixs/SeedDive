@@ -439,4 +439,85 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false},{stream,active:true}]));
   }
   console.log("PASS disambiguation options & live audio mute/unmute decoupling");
+
+  // Island sensitive-action confirmation bar: isTrusted guard, single-use reply, dismiss, cancel, and fail-closed timeout.
+  {
+    const makeEl=()=>{
+      const classes=new Set();
+      const children=[];
+      return {
+        value:"",hidden:false,textContent:"",title:"",type:"",children,
+        firstElementChild:{textContent:"",append(){}},lastElementChild:{textContent:""},
+        focus(){},blur(){},dataset:{},setAttribute(){},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        replaceChildren(...nodes){children.length=0;children.push(...nodes);},
+        append(...nodes){children.push(...nodes);}
+      };
+    };
+    const events={}, ids={}, replies=[], intervals=[];
+    const pill=makeEl();
+    const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
+    vm.runInNewContext(src,{
+      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      setInterval(fn){const h={fn,cleared:false};intervals.push(h);return h;},
+      clearInterval(h){if(h)h.cleared=true;},
+      window:{__TAURI__:{
+        core:{invoke(name,payload){
+          if(name==="official_build")return {then(fn){fn(true);}};
+          if(name==="journal_ui")return Promise.resolve(true);
+          if(name==="island_focus")return Promise.resolve();
+          if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(true);}};
+          if(name==="confirm_reply"){replies.push(payload);return Promise.resolve();}
+          if(name==="panel")return Promise.resolve();
+        }},
+        event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
+      }},
+      document:{getElementById,createElement:()=>makeEl()},
+      addEventListener(name,fn){events[name]=fn;},
+      localStorage:{getItem:()=>null,setItem(){}},
+      navigator:{mediaDevices:{}},
+      btoa
+    });
+
+    // 1. Show confirm, reject untrusted click, accept single trusted allow.
+    events.confirm_request({payload:{confirmId:"c-1",summary:"点击删除按钮",scope:"仅 Notepad",countdownS:3}});
+    assert.equal(ids.confirmBar.hidden,false);
+    assert.equal(pill.classList.contains("has-confirm"),true);
+    const [textEl, actionsEl] = ids.confirmBar.children;
+    assert.match(textEl.textContent,/点击删除按钮.*3s/);
+    const [allowBtn, denyBtn] = actionsEl.children;
+    await allowBtn.onclick({isTrusted:false});
+    assert.equal(replies.length,0,"untrusted confirm click must be ignored");
+    await allowBtn.onclick({isTrusted:true});
+    await denyBtn.onclick({isTrusted:true});
+    assert.equal(JSON.stringify(replies),JSON.stringify([{confirmId:"c-1",approved:true}]));
+    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(pill.classList.contains("has-confirm"),false);
+
+    // 2. Countdown timeout fails closed with approved=false.
+    events.confirm_request({payload:{confirmId:"c-2",summary:"发送邮件",countdownS:2}});
+    assert.equal(ids.confirmBar.hidden,false);
+    const tick=intervals.at(-1);
+    tick.fn();
+    assert.equal(replies.length,1);
+    tick.fn();
+    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"c-2",approved:false}));
+    assert.equal(ids.confirmBar.hidden,true);
+
+    // 3. Backend dismiss and Stop/cancel immediately hide confirm bar without sending stale replies.
+    events.confirm_request({payload:{confirmId:"c-3",summary:"高风险命令",countdownS:10}});
+    events.confirm_dismiss({payload:{confirmId:"other"}});
+    assert.equal(ids.confirmBar.hidden,false,"mismatched dismiss id must not clear active prompt");
+    events.confirm_dismiss({payload:{confirmId:"c-3"}});
+    assert.equal(ids.confirmBar.hidden,true);
+    events.confirm_request({payload:{confirmId:"c-4",summary:"另一高风险命令",countdownS:10}});
+    events.cancel();
+    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(pill.classList.contains("has-confirm"),false);
+  }
+  console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
 })().catch(error=>{console.error(error);process.exitCode=1});

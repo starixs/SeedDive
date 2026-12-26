@@ -133,7 +133,7 @@ pub(super) fn scan_apps_folder() -> Vec<CatalogEntry> {
 }
 
 /// Cached `shell:AppsFolder` catalog (60s TTL, single-flight coalesced).
-pub(super) fn apps_folder_cached() -> Vec<CatalogEntry> {
+pub fn apps_folder_cached() -> Vec<CatalogEntry> {
     apps_folder_cache().get_or_load_if(scan_apps_folder, |entries| !entries.is_empty())
 }
 
@@ -142,7 +142,8 @@ pub(super) fn apps_folder_cached() -> Vec<CatalogEntry> {
 /// warm in-memory state instead of paying cold Shell enumeration latency.
 /// Safe to call repeatedly: skips spawning when both caches are already fresh
 /// or loading, and coalesces with any overlapping foreground lookup.
-pub(crate) fn prewarm_async() {
+#[cfg(feature = "client-core")]
+pub fn prewarm_async() {
     if apps_folder_cache().is_fresh_or_loading() && default_browser_cache().is_fresh_or_loading() {
         return;
     }
@@ -200,7 +201,7 @@ fn reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value:
 
 /// Read the system default HTTP browser from Windows Registry (`http\UserChoice`),
 /// cached 60s with single-flight coalescing.
-pub(super) fn default_browser_cached() -> Option<DefaultBrowser> {
+pub(crate) fn default_browser_cached() -> Option<DefaultBrowser> {
     default_browser_cache().get_or_load(read_default_browser)
 }
 
@@ -279,7 +280,7 @@ fn read_version_names(image_path: &str) -> VersionNames {
 }
 
 /// Cached `.exe` `FileDescription` / `ProductName` lookup per image path.
-pub(super) fn version_names_cached(image_path: &str) -> VersionNames {
+pub fn version_names_cached(image_path: &str) -> VersionNames {
     static CACHE: OnceLock<Mutex<HashMap<String, VersionNames>>> = OnceLock::new();
     let key = image_path.to_ascii_lowercase();
     let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -295,7 +296,7 @@ pub(super) fn version_names_cached(image_path: &str) -> VersionNames {
     names
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client-core"))]
 mod tests {
     use super::*;
 

@@ -1746,6 +1746,70 @@ function island(){
     pill.classList?.toggle("has-choices",true);
     return true;
   }
+  let activeConfirmId="", confirmTick=null;
+  function clearConfirm(matchId=""){
+    if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
+    activeConfirmId="";
+    if(confirmTick){clearInterval(confirmTick);confirmTick=null;}
+    const bar=$("confirmBar");
+    if(bar){bar.hidden=true;bar.replaceChildren?.();}
+    pill.classList?.toggle("has-confirm",false);
+  }
+  function showConfirm(m){
+    const id=String(m?.confirmId||"").trim();
+    const summary=String(m?.summary||"敏感操作").trim();
+    const scope=String(m?.scope||"").trim();
+    let left=Math.max(1,Math.min(60,Math.round(Number(m?.countdownS)||15)));
+    const bar=$("confirmBar");
+    if(!id||!bar||!bar.replaceChildren||typeof document.createElement!=="function")return;
+    clearChoices();
+    clearConfirm();
+    activeConfirmId=id;
+    let settled=false;
+    const textEl=document.createElement("span");
+    textEl.className="confirm-text";
+    const renderText=()=>{
+      const head=summary.length>42?summary.slice(0,42)+"…":summary;
+      textEl.textContent=`${head}（${left}s · 默认拒绝）`;
+      textEl.title=scope?`${scope}\n${summary}`:summary;
+    };
+    renderText();
+    const actions=document.createElement("span");
+    actions.className="confirm-actions";
+    const sendDecision=approved=>async event=>{
+      if(!event?.isTrusted||settled||activeConfirmId!==id)return;
+      settled=true;
+      clearConfirm(id);
+      say(approved?"已允许本步":"已拒绝操作",summary);
+      try{await invoke("confirm_reply",{confirmId:id,approved});}catch{}
+    };
+    const allowBtn=document.createElement("button");
+    allowBtn.type="button";allowBtn.className="allow";allowBtn.textContent="允许本次";
+    allowBtn.onclick=sendDecision(true);
+    const denyBtn=document.createElement("button");
+    denyBtn.type="button";denyBtn.className="deny";denyBtn.textContent="拒绝";
+    denyBtn.onclick=sendDecision(false);
+    actions.append(allowBtn,denyBtn);
+    bar.append(textEl,actions);
+    bar.hidden=false;
+    clearTimeout(collapse);
+    pill.dataset.reply="true";
+    pill.classList?.toggle("has-confirm",true);
+    say("确认敏感操作",summary);
+    confirmTick=setInterval(()=>{
+      left-=1;
+      if(left<=0){
+        if(!settled&&activeConfirmId===id){
+          settled=true;
+          clearConfirm(id);
+          say("确认已超时","默认拒绝本次敏感操作");
+          Promise.resolve(invoke("confirm_reply",{confirmId:id,approved:false})).catch(()=>{});
+        }
+        return;
+      }
+      renderText();
+    },1000);
+  }
   const destination=p=>{
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
@@ -2199,8 +2263,10 @@ function island(){
       :(cur.provider==="raixis"?{...cur,speech:cur.speech==="local"?"local-live":"raixis-live"}:cur);
     await liveCall(livePrefs);
   });
+  listen("confirm_request",({payload:m})=>showConfirm(m));
+  listen("confirm_dismiss",({payload:m})=>clearConfirm(String(m?.confirmId||"")));
   listen("cancel",()=>{
-    generation++;clearChoices();stopSpeech();
+    generation++;clearChoices();clearConfirm();stopSpeech();
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);

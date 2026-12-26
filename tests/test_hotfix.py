@@ -459,6 +459,55 @@ def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_pa
     assert recorded["failures"] == 1
 
 
+def test_brain_boot_dispatches_stardive_console_entry_with_hotfix(tmp_path):
+    from freefall import __version__ as bundled_ver
+
+    patch_ver = f"{bundled_ver}.1"
+    brain_dir = tmp_path / "brain"
+    brain_dir.mkdir()
+    boot = brain_dir / "boot.py"
+    boot.write_text((ROOT / "scripts" / "brain_boot.py").read_text(encoding="utf-8"), encoding="utf-8")
+    deps_sha = "2" * 64
+    (brain_dir / "manifest.json").write_text(
+        json.dumps({"freefall": {"version": bundled_ver}, "deps_sha256": deps_sha}),
+        encoding="utf-8",
+    )
+
+    patch_root = tmp_path / "patches"
+    overlay = patch_root / "versions" / patch_ver / "freefall"
+    overlay.mkdir(parents=True)
+    (overlay / "__init__.py").write_text(f'__version__ = "{patch_ver}"\n', encoding="utf-8")
+    (overlay / "cli.py").write_text(
+        "import os, sys\n"
+        "def main(argv=None):\n"
+        "    print('stardive-entry', sys.argv[0], *sys.argv[1:], os.environ.get('STARDIVE_PATCH_VERSION', ''))\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (patch_root / "active.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "patch_version": patch_ver,
+                "base_version": bundled_ver,
+                "deps_sha256": deps_sha,
+                "path": f"versions/{patch_ver}",
+                "failures": 0,
+                "healthy": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out = subprocess.run(
+        [sys.executable, "-I", "-B", str(boot), "--patch-root", str(patch_root), "stardive", "serve", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == f"stardive-entry stardive serve --help {patch_ver}"
+
+
 def test_upload_oss_hotfix_publishes_archive_before_manifest_and_verifies_public(tmp_path):
     signer = _load_module("sign_update_manifest", "scripts/sign_update_manifest.py")
     upload_oss = _load_module("upload_oss", "scripts/upload_oss.py")

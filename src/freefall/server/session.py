@@ -392,6 +392,19 @@ def _mac_speaker_encoder(store):
     return profile, speaker.SpeakerEncoder(root)
 
 
+def _windows_speaker_encoder(store):
+    """Load an optional ERes2NetV2 owner profile for Windows WS SpeakerExecutionLock."""
+    from ..audio import speaker_embedding as speaker
+
+    if store is None:
+        return None
+    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    if profile is None or not profile.enabled:
+        return None
+    root = speaker.default_speaker_models_root()
+    return profile, speaker.SpeakerEncoder(root)
+
+
 class Session:
     private_click_negotiated = False
     private_table_span = None
@@ -404,6 +417,7 @@ class Session:
         self.voice_session_id = self.id
         # Optional gateway-owned store. No Keychain access for unconfigured sessions.
         self.mac_speaker_store = None
+        self.windows_speaker_store = None
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
         self.clock = SessionClock()
@@ -576,8 +590,13 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, /, **data):
-        if kind == "ink.draw" and self.platform == "windows" and data.get("shape") == "clear":
-            # Streaming cancellation can clear ink outside the drawing loop.
+        if (
+            kind == "ink.draw"
+            and self.platform == "windows"
+            and data.get("shape") == "clear"
+            and "ink.norm1000" not in self.capabilities
+        ):
+            # Legacy desktop-pipe cancellation clears ink outside the drawing loop.
             return bool(self.desktop and await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest()))
         if self.desktop:
             if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
@@ -734,16 +753,17 @@ class Session:
                 self.capabilities.add("draw")
                 if os.environ.get("STARDIVE_LIVE") == "1" and self.cfg.provider.startswith("ark:"):
                     self.capabilities.add("seed.direct")
-                if (
-                    self.private_capture
-                    and capture == "app"
-                    and "input.private_click" in self.capabilities
-                    and self.ring.newest() is None
-                ):
-                    from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+            if (
+                (self.desktop is not None or bool(self.owner_proof))
+                and self.private_capture
+                and capture == "app"
+                and "input.private_click" in self.capabilities
+                and self.ring.newest() is None
+            ):
+                from .windows_click import PRIVATE_CLICK_MAX_FRAMES
 
-                    self.private_click_negotiated = True
-                    self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
+                self.private_click_negotiated = True
+                self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -1603,6 +1623,26 @@ class Session:
     @property
     def direct_live_client(self):
         return self.owner and self.platform != "windows" and "seed.direct" in self.capabilities
+
+    @property
+    def stream_audio_live_client(self):
+        """Whether fast-brain live sessions may stream 20 ms speech frames directly.
+
+        Decoupled from `direct_live_client` (which controls skipping per-step
+        `WireGate` risk scoring): owner-proof-verified Windows WS live sessions
+        covering `raixis:` and `ark:` enable `stream_audio_live=True` while
+        retaining server-side `WireGate` risk checks and deny rules.
+        """
+        if self.direct_live_client:
+            return True
+        return bool(
+            self.owner
+            and self.owner_proof
+            and self.platform == "windows"
+            and "live" in self.capabilities
+            and self.desktop is None
+            and split_spec(self.cfg.provider)[0] in ("raixis", "ark")
+        )
 
     def brain(self, provider=None, decider=None, planning=False, model=None, *, direct=False, live_step=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
@@ -3188,6 +3228,14 @@ class Session:
             )
         return AudioGate(detector=detector, profile=settings, allow_fallback=False)
 
+    def _make_windows_audio_gate(self, settings):
+        """Construct shared #476 20 ms AudioGate for Windows WS fast-brain live sessions."""
+        from ..audio.silero import SileroDetector
+        from ..skydive.audio_gate import AudioGate
+
+        detector = SileroDetector(require_firered=False)
+        return AudioGate(detector=detector, profile=settings, allow_fallback=True)
+
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
@@ -3339,7 +3387,11 @@ class Session:
                 if skydive:
                     from ..live.qwen_direct import QwenDirectLiveAgent
 
-                    filtered = await self._windows_live_input(microphone, candidate == RAIXIS_SKYDIVE)
+                    filtered = (
+                        await self._windows_live_input(microphone, candidate == RAIXIS_SKYDIVE)
+                        if self.desktop is not None
+                        else None
+                    )
                     if self._live_writes:
                         await self._drain_retiring_writes()
                     if self._skydive_start != opening:
@@ -3349,7 +3401,8 @@ class Session:
                         return
                     audio_options = {}
                     speaker_lock = None
-                    if self.owner and resolve_platform(self.platform) == "macos":
+                    resolved_plat = resolve_platform(self.platform)
+                    if self.owner and resolved_plat == "macos":
                         from ..live.speaker_lock import SpeakerExecutionLock
 
                         try:
@@ -3382,11 +3435,50 @@ class Session:
                         audio_options = dict(
                             audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
                         )
+                    elif (
+                        self.owner
+                        and resolved_plat == "windows"
+                        and self.desktop is None
+                        and "live" in self.capabilities
+                    ):
+                        from pathlib import Path
+
+                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from ..live.speaker_lock import SpeakerExecutionLock
+
+                        try:
+                            loaded = await asyncio.to_thread(_windows_speaker_encoder, self.windows_speaker_store)
+                        except Exception:
+                            raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
+                        if self._skydive_start != opening:
+                            return
+                        if loaded:
+                            profile, encoder = loaded
+                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
+                        else:
+                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, None)
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = MicProfileStore(root).resolve_gate_profile()
+                        gate = self._make_windows_audio_gate(settings)
+                        meta = dict(
+                            mic_uid=mic.mic_uid,
+                            device_name=mic.device_name,
+                            calibrated=mic.calibrated,
+                            sensitivity_mode=mic.sensitivity_mode,
+                            vad_backend=gate.detector.backend,
+                            profile_snr_db=mic.snr_db,
+                            effective_min_rms=settings.min_rms,
+                            effective_vad_threshold=settings.vad_threshold,
+                            speaker_lock_enabled=bool(loaded),
+                        )
+                        audio_options = dict(
+                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                        )
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
                         speak=False,
-                        stream_audio_live=self.direct_live_client,
+                        stream_audio_live=self.stream_audio_live_client,
                         speaker_lock=speaker_lock,
                         record_replay=record_replay,
                         **audio_options,

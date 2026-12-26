@@ -332,8 +332,12 @@ class AudioEvalLog:
         try:
             line = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode()
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with open(self.path, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as f:
-                os.fchmod(f.fileno(), 0o600)
+            if self.path.is_symlink():
+                return
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            with open(self.path, "ab", opener=lambda p, f: os.open(p, f | nofollow, 0o600)) as f:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), 0o600)
                 f.write(line)
                 size = f.tell()
             if size > 2 * 1024**2:

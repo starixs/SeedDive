@@ -160,17 +160,36 @@ def _clear_freefall_modules() -> None:
         sys.modules.pop(name, None)
 
 
-def _dispatch(mode: str, target: str, rest: list[str]) -> None:
+def _load_console_entry(name: str):
+    import importlib.metadata
+
+    eps = importlib.metadata.entry_points(group="console_scripts", name=name)
+    for ep in eps:
+        return ep.load()
+    if name in ("stardive", "seeddive", "freefall"):
+        from freefall.cli import main as cli_main
+
+        return cli_main
+    raise ImportError(f"console script entry point {name!r} not found")
+
+
+def _dispatch(mode: str, target: str, rest: list[str]) -> int:
     if mode == "-m":
         sys.argv = [target, *rest]
         runpy.run_module(target, run_name="__main__", alter_sys=True)
-    else:
-        script_path = str(Path(target).resolve())
-        script_dir = str(Path(script_path).parent)
-        if script_dir not in sys.path:
-            sys.path.append(script_dir)
-        sys.argv = [script_path, *rest]
-        runpy.run_path(script_path, run_name="__main__")
+        return 0
+    if mode == "entry":
+        fn = _load_console_entry(target)
+        sys.argv = [target, *rest]
+        code = fn()
+        return int(code or 0)
+    script_path = str(Path(target).resolve())
+    script_dir = str(Path(script_path).parent)
+    if script_dir not in sys.path:
+        sys.path.append(script_dir)
+    sys.argv = [script_path, *rest]
+    runpy.run_path(script_path, run_name="__main__")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -189,13 +208,15 @@ def main(argv: list[str] | None = None) -> int:
             break
     remaining = args[idx:]
     if not remaining:
-        sys.stderr.write("usage: boot.py [--patch-root DIR] [--no-patch] (-m MODULE | SCRIPT) [ARGS...]\n")
+        sys.stderr.write("usage: boot.py [--patch-root DIR] [--no-patch] (-m MODULE | stardive | SCRIPT) [ARGS...]\n")
         return 2
     if remaining[0] == "-m":
         if len(remaining) < 2:
             sys.stderr.write("error: -m requires a module name\n")
             return 2
         mode, target, rest = "-m", remaining[1], remaining[2:]
+    elif remaining[0] == "stardive" and not Path(remaining[0]).is_file():
+        mode, target, rest = "entry", "stardive", remaining[1:]
     else:
         mode, target, rest = "script", remaining[0], remaining[1:]
 
@@ -226,8 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, overlay_str)
         os.environ["STARDIVE_PATCH_VERSION"] = str(active["patch_version"])
         try:
-            _dispatch(mode, target, rest)
-            return 0
+            return _dispatch(mode, target, rest)
         except (ImportError, SyntaxError) as exc:
             # Immediate safe fallback if a newly applied hotfix cannot even import.
             _record_patch_failure(root, active)
@@ -240,12 +260,10 @@ def main(argv: list[str] | None = None) -> int:
                 "falling back to bundled brain\n"
             )
             sys.stderr.flush()
-            _dispatch(mode, target, rest)
-            return 0
+            return _dispatch(mode, target, rest)
 
     os.environ.pop("STARDIVE_PATCH_VERSION", None)
-    _dispatch(mode, target, rest)
-    return 0
+    return _dispatch(mode, target, rest)
 
 
 if __name__ == "__main__":
