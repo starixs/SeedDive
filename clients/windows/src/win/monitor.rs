@@ -5,9 +5,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use freefall_client_core::final_gate::FinalReviewGate;
 use freefall_client_core::safety::UserEvent;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -19,10 +20,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hooks::{self, Pumped};
 
+type FinalGateHook = (Arc<FinalReviewGate>, Instant);
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+/// Optional synchronous Gate 1 fence updated directly on the low-level hook thread.
+static FINAL_GATE: OnceLock<Mutex<Option<FinalGateHook>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
+
+pub fn attach_final_gate(gate: Arc<FinalReviewGate>, started: Instant) {
+    let slot = FINAL_GATE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = Some((gate, started));
+    }
+}
+
+pub fn detach_final_gate() {
+    if let Some(slot) = FINAL_GATE.get()
+        && let Ok(mut g) = slot.lock()
+    {
+        *g = None;
+    }
+}
 
 fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -60,6 +79,12 @@ fn forward(e: Option<UserEvent>) {
         && hooks::counts_as_user_input(e)
     {
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
+        if let Some(slot) = FINAL_GATE.get()
+            && let Ok(guard) = slot.try_lock()
+            && let Some((gate, started)) = guard.as_ref()
+        {
+            gate.record_interrupt(started.elapsed().as_secs_f64(), true);
+        }
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()
@@ -187,6 +212,7 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
+        detach_final_gate();
         if let Some(sink) = SINK.get()
             && let Ok(mut g) = sink.lock()
         {

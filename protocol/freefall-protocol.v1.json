@@ -27,7 +27,7 @@
   "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "frame.inspect", "vision.tile_grid", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "audio.fallback_id"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
-  "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "local_ax_guard_cancelled", "local_ax_guard_timeout", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
+  "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "local_ax_guard_cancelled", "local_ax_guard_timeout", "local_ax_guard_confirm", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "noop", "overlay"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in both drive and background modes. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
@@ -492,12 +492,12 @@
                  "then": {"required": ["seq", "frame_seq", "mode"],
                           "properties": {"mode": {"const": "background"}, "line": {"pattern": "^click [0-9]+ [0-9]+$"},
                                          "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false, "single_window": false,
-                                         "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false, "sensitive_intent": false}}}],
+                                         "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false, "sensitive_intent": false, "confirm_handoff": false, "confirm_token": false}}}],
       "if": {"required": ["single_window"]},
       "then": {"required": ["mode", "frame_seq"],
                "properties": {"mode": {"const": "background"}, "line": {"enum": ["press left", "press right", "press up", "press down"]},
                               "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false,
-                              "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false, "sensitive_intent": false}},
+                              "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false, "sensitive_intent": false, "confirm_handoff": false, "confirm_token": false}},
       "properties": {
         "cmd_id": {"type": "string"},
         "line": {"type": "string"},
@@ -510,6 +510,8 @@
         "elapsed_credit_ms": {"type": "number", "minimum": 0, "description": "Elapsed milliseconds already credited since frame capture toward a wait command."},
         "readonly_mode": {"type": "boolean", "description": "True when the command originates from a read-only turn; clients must refuse mutating desktop input."},
         "sensitive_intent": {"type": "boolean", "description": "True when the active user instruction involves spending/payment or deletion; clients may require manual confirmation for icon-only or generic targets."},
+        "confirm_handoff": {"type": "boolean", "description": "True when the live orchestrator supports Codex-style pause-and-ask confirmation (voice or click) so clients may return local_ax_guard_confirm with a single-use confirm_token instead of blocking computer.commands on a short modal timer."},
+        "confirm_token": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Single-use client-issued confirmation token proving the user explicitly approved this exact paused high-risk command (via voice or click). Clients verify and consume it once alongside process/surface/AX TOCTOU checks."},
         "mode": {"enum": ["drive", "background"]},
         "target": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
                    "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "display": {"$ref": "#/$defs/DisplayId"}}},
@@ -534,7 +536,8 @@
                    {"cmd_id": "c_5", "line": "type \"test\"", "frame_seq": 19, "mode": "background", "after_click": "c_4"},
                    {"cmd_id": "c_9", "line": "wait 500", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "elapsed_credit_ms": 140.5},
                    {"cmd_id": "c_10", "line": "click 120 80", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "readonly_mode": true},
-                   {"cmd_id": "c_11", "line": "click 120 80", "seq": 27, "frame_seq": 27, "mode": "drive", "frame_ts": 13.0, "epoch": 3, "sensitive_intent": true}]
+                   {"cmd_id": "c_11", "line": "click 120 80", "seq": 27, "frame_seq": 27, "mode": "drive", "frame_ts": 13.0, "epoch": 3, "sensitive_intent": true},
+                   {"cmd_id": "c_12", "line": "click 120 80", "seq": 28, "frame_seq": 28, "mode": "drive", "frame_ts": 13.5, "epoch": 3, "confirm_handoff": true, "confirm_token": "cfm_123456"}]
     },
     "SafetyEvent": {
       "x-events": ["computer.safety.started", "computer.safety.finished"], "x-direction": "brain-to-client", "x-swift": "SafetyEvent",

@@ -285,10 +285,16 @@ Starixs 在本仓库新增的 StarDive 原创代码与改动采用 [PolyForm Non
 
 <blockquote>
 
-- **[main](https://github.com/starixs/StarDive/tree/main)** 为 StarDive 0.0.23；参见 [设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md) 和 [实现核对表](docs/design/implementation.md)。
+- **[main](https://github.com/starixs/StarDive/tree/main)** 为 StarDive 0.0.24；参见 [设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md) 和 [实现核对表](docs/design/implementation.md)。
 - **[base](https://github.com/starixs/StarDive/tree/base)** 保留界面重构前的 `0.6.0` 基线；**[0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)** 保留早期实验记录（[原始基准报告](BENCHMARKS.md) 与 [整合记录](docs/base/upstream.md) 仅对应其历史环境）。
 - 感谢早期上游社区及所有贡献者；StarDive 由 [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) 发起并由 Starixs 团队与社区独立持续演进。品牌名称仅作兼容性说明。
 
 </blockquote>
 
 </details>
+
+## [Starixs 对 Anthropic 的立场](NOTICE.md#anthropic-zh)
+
+我们坚定支持「No Claude」倡议，坚决反对 Anthropic 的技术封锁与双重标准，明确禁止 Anthropic 及其关联机构将 Starixs 的原创代码和文档用于任何形式的模型训练、微调或评测。
+
+我们强烈谴责 Anthropic 一边享受全球开源社区的技术成果，一边以安全为名构筑技术壁垒、压制公平竞争、限制他人创新的行为！我们拒绝为其技术垄断提供任何形式的支持，并呼吁全球开发者共同抵制此类行为！

@@ -424,9 +424,10 @@ pub(super) fn activate(name: &str) -> Result<Option<Activation>, String> {
                     return Err("open_not_found".into());
                 }
                 check(epoch)?;
-                // Start an installed executable directly with no shell or arguments.
-                let _child = std::process::Command::new(path)
-                    .current_dir(Path::new(path).parent().ok_or("unsupported_app")?)
+                // Start an installed executable directly with no shell or arguments,
+                // breaking away from StarDive's ChildJob so exiting StarDive never kills it.
+                let mut cmd = std::process::Command::new(path);
+                cmd.current_dir(Path::new(path).parent().ok_or("unsupported_app")?)
                     .env_clear()
                     .envs(std::env::vars_os().filter(|(k, _)| {
                         matches!(
@@ -449,9 +450,8 @@ pub(super) fn activate(name: &str) -> Result<Option<Activation>, String> {
                     }))
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|_| "open_failed")?;
+                    .stderr(std::process::Stdio::null());
+                let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
                 mark("open_spawned");
             }
         }

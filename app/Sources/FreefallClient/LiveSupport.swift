@@ -239,16 +239,155 @@ extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
-/// Plays the live agent's voice (PCM16 24 kHz mono chunks) as it streams in.
-public final class VoicePlayer {
-    let engine = AVAudioEngine()
-    let node = AVAudioPlayerNode()
-    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
-    var attached = false
-    var started = false
-    public var onLevel: ((Double) -> Void)?
+/// Abstraction over `AVAudioEngine` playback so `VoicePlayer` route-change
+/// recovery and error logging can be tested offline without audio hardware.
+protocol VoicePlaybackBackend: AnyObject {
+    var isRunning: Bool { get }
+    var onConfigurationChange: (() -> Void)? { get set }
+    func startObservingConfigurationChanges()
+    func stopObservingConfigurationChanges()
+    func reconnectAndStart(format: AVAudioFormat) throws
+    func schedule(_ buffer: AVAudioPCMBuffer) throws
+    func flush() throws
+    func stop() throws
+}
 
-    public init() {}
+final class AVAudioEngineVoiceBackend: VoicePlaybackBackend {
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    private var attached = false
+    private let configQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.starixs.StarDive.voice-player-config"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private let observerLock = NSLock()
+    private var configObserver: NSObjectProtocol?
+    private var _onConfigurationChange: (() -> Void)?
+
+    var isRunning: Bool { engine.isRunning }
+
+    var onConfigurationChange: (() -> Void)? {
+        get { observerLock.withLock { _onConfigurationChange } }
+        set { observerLock.withLock { _onConfigurationChange = newValue } }
+    }
+
+    func startObservingConfigurationChanges() {
+        observerLock.withLock {
+            guard configObserver == nil else { return }
+            configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: configQueue
+            ) { [weak self] _ in
+                self?.onConfigurationChange?()
+            }
+        }
+    }
+
+    func stopObservingConfigurationChanges() {
+        let observer: NSObjectProtocol? = observerLock.withLock {
+            defer { configObserver = nil }
+            return configObserver
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        configQueue.cancelAllOperations()
+    }
+
+    func reconnectAndStart(format: AVAudioFormat) throws {
+        var swiftError: Error?
+        try tryObjC {
+            if self.attached {
+                self.node.stop()
+                self.engine.stop()
+            } else {
+                self.engine.attach(self.node)
+                self.attached = true
+            }
+            self.engine.connect(self.node, to: self.engine.mainMixerNode, format: format)
+            do {
+                try self.engine.start()
+            } catch {
+                swiftError = error
+                return
+            }
+            self.node.play()
+        }
+        if let swiftError { throw swiftError }
+    }
+
+    func schedule(_ buffer: AVAudioPCMBuffer) throws {
+        try tryObjC {
+            self.node.scheduleBuffer(buffer)
+        }
+    }
+
+    func flush() throws {
+        try tryObjC {
+            self.node.stop()
+            self.node.play()
+        }
+    }
+
+    func stop() throws {
+        try tryObjC {
+            self.node.stop()
+            self.engine.stop()
+        }
+        stopObservingConfigurationChanges()
+    }
+
+    deinit {
+        stopObservingConfigurationChanges()
+    }
+}
+
+/// Plays the live agent's voice (PCM16 24 kHz mono chunks) as it streams in.
+/// Observes `.AVAudioEngineConfigurationChange` on a dedicated serial queue and
+/// reconnects/restarts the engine automatically after output route changes.
+public final class VoicePlayer {
+    private let backend: any VoicePlaybackBackend
+    private let lock = NSLock()
+    private let logger: ClientLogStore
+    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+    private var _started = false
+    var started: Bool {
+        get { lock.withLock { _started } }
+        set { lock.withLock { _started = newValue } }
+    }
+    private var _onLevel: ((Double) -> Void)?
+    public var onLevel: ((Double) -> Void)? {
+        get { lock.withLock { _onLevel } }
+        set { lock.withLock { _onLevel = newValue } }
+    }
+
+    public convenience init() {
+        self.init(backend: AVAudioEngineVoiceBackend(), logger: .shared)
+    }
+
+    init(backend: any VoicePlaybackBackend, logger: ClientLogStore = .shared) {
+        self.backend = backend
+        self.logger = logger
+        self.backend.onConfigurationChange = { [weak self] in
+            self?.handleConfigurationChange()
+        }
+    }
+
+    deinit {
+        backend.onConfigurationChange = nil
+        backend.stopObservingConfigurationChanges()
+    }
+
+    func handleConfigurationChange() {
+        lock.withLock {
+            _started = false
+        }
+        logger.log(.audio, "voice player audio configuration changed; resetting playback engine")
+    }
 
     public func play(_ pcm: Data) {
         let n = pcm.count / 2
@@ -259,42 +398,59 @@ public final class VoicePlayer {
         let dst = buf.floatChannelData![0]
         for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
         onLevel?(AudioLevel.level(samples))
-        if !started {
-            var startFailed = false
+
+        lock.lock()
+        defer { lock.unlock() }
+        if !_started || !backend.isRunning {
+            if _started && !backend.isRunning {
+                logger.log(.audio, level: .warning, "voice player engine not running; reconnecting")
+            }
+            _started = false
+            backend.startObservingConfigurationChanges()
             do {
-                try tryObjC {
-                    if !self.attached {
-                        self.engine.attach(self.node)
-                        self.attached = true
-                    }
-                    self.engine.connect(self.node, to: self.engine.mainMixerNode, format: self.format)
-                    do { try self.engine.start() } catch { startFailed = true }
-                    if !startFailed { self.node.play() }
-                }
+                try backend.reconnectAndStart(format: format)
+                _started = true
             } catch {
+                _started = false
+                logger.log(.audio, level: .error, "voice player start failed: \(error.localizedDescription)")
                 return
             }
-            if startFailed { return }
-            started = true
         }
-        _ = try? tryObjC { self.node.scheduleBuffer(buf) }
+        do {
+            try backend.schedule(buf)
+        } catch {
+            _started = false
+            logger.log(.audio, level: .error, "voice player scheduleBuffer failed: \(error.localizedDescription)")
+        }
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
-        guard started else { return }
-        _ = try? tryObjC {
-            self.node.stop()
-            self.node.play()
+        lock.lock()
+        defer { lock.unlock() }
+        guard _started else { return }
+        do {
+            try backend.flush()
+        } catch {
+            _started = false
+            logger.log(.audio, level: .error, "voice player flush failed: \(error.localizedDescription)")
         }
     }
 
     public func stop() {
-        guard started else { return }
-        _ = try? tryObjC {
-            self.node.stop()
-            self.engine.stop()
+        lock.lock()
+        defer { lock.unlock() }
+        let shouldStop = _started || backend.isRunning
+        _started = false
+        guard shouldStop else {
+            backend.stopObservingConfigurationChanges()
+            return
         }
-        started = false
+        do {
+            try backend.stop()
+        } catch {
+            backend.stopObservingConfigurationChanges()
+            logger.log(.audio, level: .error, "voice player stop failed: \(error.localizedDescription)")
+        }
     }
 }

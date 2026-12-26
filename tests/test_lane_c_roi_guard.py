@@ -110,6 +110,28 @@ def test_small_repaint_evidence_excludes_screen_edges(with_grid):
         assert detector.post_click_change(first, frame) == (False, interior)
 
 
+@pytest.mark.parametrize("x, y, interior", [(620, 0, False), (220, 90, True)])
+def test_post_click_reuses_only_the_current_pair_of_jpeg_grids(monkeypatch, x, y, interior):
+    base = Image.new("RGB", (640, 400), "white")
+    first = _make_frame(base, with_grid=False)
+    ImageDraw.Draw(base).rectangle((x, y, x + 18, y + 18), fill="black")
+    second = _make_frame(base, seq=2, with_grid=False)
+    detector = TileDiffDetector()
+    reads = []
+    rgb_grid = detector._rgb_grid
+
+    def read_grid(frame):
+        reads.append(frame.seq)
+        return rgb_grid(frame)
+
+    monkeypatch.setattr(detector, "_rgb_grid", read_grid)
+    for _ in range(2):
+        reads.clear()
+        assert detector.post_click_change(first, second) == (False, interior)
+        assert reads == [1, 2]
+        assert all("tile_grid_rgb" not in f.meta for f in (first, second))
+
+
 def test_post_click_ratio_shortcuts_do_not_need_images(monkeypatch):
     detector = TileDiffDetector()
     first = _make_frame(Image.new("RGB", (64, 64)), with_grid=False)
@@ -391,11 +413,16 @@ def test_qwen_direct_pre_click_roi_guard_uses_zero_decode_grid_and_blocks_20x20_
         cmd = ActionCommand(verb="click", args={"x": xn, "y": yn}, raw=f"click {xn} {yn}")
         receipt, control = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
         assert receipt.startswith("skipped_roi_mutated("), receipt
-        assert control == "failed"
+        assert control == "observe"
         assert agent.stats["roi_blocks"] == 1
         assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
         # Receipt must never leak physical pixel dimensions
         assert not PIXEL_DIM_RE.search(receipt)
+        # After 2 re-observations on mutated frames, the 3rd consecutive mutation fails closed.
+        _, ctrl2 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
+        _, ctrl3 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
+        assert ctrl2 == "observe" and ctrl3 == "failed"
+        assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
         await agent.close()
 
     asyncio.run(run())

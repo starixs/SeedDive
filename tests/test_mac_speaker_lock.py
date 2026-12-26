@@ -378,4 +378,76 @@ def test_revoke_in_flight(event):
         assert not lock.can_dispatch_action(*KEY)
         assert not lock.take_buffered_audio(*KEY)
 
+
+def test_env_threshold_below_default_defer_floor_never_crashes(monkeypatch):
+    """SKYDIVE_SPEAKER_THRESHOLD in [0.25, 0.30) must not crash lock init (on or off)."""
+    for raw in ("0.25", "0.28", "0.29"):
+        monkeypatch.setenv("SKYDIVE_SPEAKER_THRESHOLD", raw)
+        disabled = SpeakerExecutionLock("s", None, encoder=SpeakerEncoder(extractor=lambda _: OWNER))
+        assert disabled.state.status == "disabled"
+        enabled = make_lock(lambda _: OWNER)
+        assert enabled._threshold == pytest.approx(float(raw))
+        assert enabled._defer_floor == pytest.approx(float(raw))
+    # Explicit invalid defer_floor > threshold still raises.
+    with pytest.raises(ValueError, match="Invalid speaker verification settings"):
+        make_lock(lambda _: OWNER, threshold=0.30, defer_floor=0.40)
+
+
+def test_long_borderline_utterance_preserves_head_and_drops_trailing_silence():
+    """4–6s borderline utterances keep their spoken head intact while dropping trailing EOU silence."""
+    captured_lengths: list[int] = []
+    scores = [0.40, 0.62]
+
+    def extract(samples):
+        captured_lengths.append(len(samples))
+        s = scores.pop(0)
+        return OWNER * s + OTHER * np.sqrt(1 - s**2)
+
+    async def run():
+        lock = make_lock(extract)
+        lock.begin_utterance(*KEY)
+        # 1.0s voiced -> borderline deferred (0.40)
+        assert await lock.feed_16k(*KEY, SECOND, voiced=True) == "pending"
+        assert lock.state.reason == "borderline_deferred"
+        # 0.2s natural inter-word pause + 4.0s more voiced speech (5.2s total spoken span)
+        assert await lock.feed_16k(*KEY, FRAME * 10, voiced=False) == "pending"
+        for _ in range(4):
+            assert await lock.feed_16k(*KEY, SECOND, voiced=True) == "pending"
+        # 1.2s trailing EOU silence must NOT enter _speech or evict the head
+        for _ in range(60):
+            assert await lock.feed_16k(*KEY, FRAME, voiced=False) == "pending"
+        assert await lock.feed_16k(*KEY, b"", voiced=False, final=True) == "verified"
+        assert captured_lengths == [16000, 16000 * 5 + 3200]  # 5.0s voiced + 0.2s inter-word pause, 0s tail silence
+
+    asyncio.run(run())
+
+
+def test_concurrent_final_calls_converge_to_verified():
+    """Concurrent final=True calls during final verification must await and converge to verified."""
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def slow_owner(_samples):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return OWNER
+
+        lock = make_lock(slow_owner)
+        lock.begin_utterance(*KEY)
+        for _ in range(30):
+            assert await lock.feed_16k(*KEY, FRAME, voiced=True) == "pending"
+        fin1 = asyncio.create_task(lock.feed_16k(*KEY, b"", voiced=False, final=True))
+        await asyncio.wait_for(entered.wait(), 5)
+        fin2 = asyncio.create_task(lock.feed_16k(*KEY, b"", voiced=False, final=True))
+        await asyncio.sleep(0.02)
+        assert not fin2.done()
+        release.set()
+        assert await fin1 == "verified"
+        assert await fin2 == "verified"
+        assert lock.can_dispatch_action(*KEY)
+
+    asyncio.run(run())
+
     asyncio.run(run())

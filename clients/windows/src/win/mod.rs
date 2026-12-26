@@ -3,9 +3,11 @@
 
 pub mod audio;
 pub mod ax;
+pub mod ax_guard;
 mod bound_text;
 pub mod capture;
 pub(crate) mod catalog;
+pub mod d3d_tile_diff;
 mod explorer;
 pub mod input;
 pub mod jpeg;
@@ -17,6 +19,7 @@ mod private_click;
 pub mod probe;
 mod receiver;
 
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{marker::PhantomData, rc::Rc};
@@ -160,6 +163,13 @@ fn is_hidden_main_window(w: &winlist::RawWindow) -> bool {
     unsafe { GetAncestor(h, GA_ROOTOWNER) == h && (GetWindowLongPtrW(h, GWL_STYLE) as u32 & required) == required }
 }
 
+pub(super) fn spawn_breakaway(
+    cmd: &mut std::process::Command,
+    base_flags: u32,
+) -> std::io::Result<std::process::Child> {
+    crate::spawn_breakaway_with(base_flags, |flags| cmd.creation_flags(flags).spawn())
+}
+
 fn wake_single_instance_catalog(target: &app_catalog::ResolvedTarget) -> bool {
     match target {
         app_catalog::ResolvedTarget::Packaged(aumid) => {
@@ -187,8 +197,8 @@ fn wake_single_instance_catalog(target: &app_catalog::ResolvedTarget) -> bool {
             let Some(parent) = Path::new(path).parent() else {
                 return false;
             };
-            std::process::Command::new(path)
-                .current_dir(parent)
+            let mut cmd = std::process::Command::new(path);
+            cmd.current_dir(parent)
                 .env_clear()
                 .envs(std::env::vars_os().filter(|(k, _)| {
                     matches!(
@@ -211,9 +221,8 @@ fn wake_single_instance_catalog(target: &app_catalog::ResolvedTarget) -> bool {
                 }))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
+                .stderr(std::process::Stdio::null());
+            spawn_breakaway(&mut cmd, 0).is_ok()
         }
     }
 }
@@ -402,7 +411,9 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
 
     // Tray-hidden without a hidden root window, or not-yet-started single-instance app:
     // wake/launch via verified catalog AUMID or zero-arg local `.exe`, then bind strictly.
-    if let Some(resolved) = app_catalog::resolve_catalog(name, entries, browser.as_ref()) {
+    // ADR 0003: background mode must never call ActivateApplication(AO_NONE) or re-spawn
+    // an executable, both of which steal foreground focus.
+    if !background && let Some(resolved) = app_catalog::resolve_catalog(name, entries, browser.as_ref()) {
         // When pinned to a specific running process, only wake if that exact process is still alive
         // AND matches the resolved executable/package so we never start an unrelated application.
         let allowed = match expected {
@@ -446,11 +457,13 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
+        overlay: Some(Box::new(overlay::WinOverlay::new(exclude_capture))),
     })
 }
 
