@@ -21,11 +21,11 @@ from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _
         ("quiet", "dispatched_no_visual_change", 0.28, 0.60),
         ("late_paint", "dispatched_check_new_frame", 0.24, 0.42),
         ("digit", "dispatched_check_new_frame", 0.25, 0.50),
-        ("unproven", "effect_unknown", 0.95, 1.25),
+        ("unproven", "dispatched_no_visual_change", 0.95, 1.25),
         ("no_meta_change", "dispatched_check_new_frame", 0.19, 0.42),
         ("no_meta_change_coarse_clock", "dispatched_check_new_frame", 0.19, 0.30),
-        ("stale_meta_change", "effect_unknown", 0.95, 1.25),
-        ("flash", "effect_unknown", 0.95, 1.25),
+        ("stale_meta_change", "dispatched_no_visual_change", 0.95, 1.25),
+        ("flash", "dispatched_no_visual_change", 0.95, 1.25),
         ("flash_then_paint", "dispatched_check_new_frame", 0.44, 0.70),
     ],
 )
@@ -91,7 +91,7 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             start = time.monotonic()
             result = await agent._dispatch_dsl(cmd, raw, start)
             elapsed = time.monotonic() - start
-            assert result == (receipt, "failed" if receipt == "effect_unknown" else "observe")
+            assert result == (receipt, "observe")
             assert earliest <= elapsed < latest
             assert len(ws.commands) == 1
         finally:

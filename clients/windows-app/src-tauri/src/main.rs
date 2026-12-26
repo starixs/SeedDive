@@ -745,11 +745,13 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             }
             app.state::<island::FocusTracker>().restore_external_focus(None);
         }
+        "dismiss-latest" => app.state::<session_host::SessionHost>().dismiss_ink(true),
         "clear" | "dismiss-ink" | "fade" => {
             if action != "fade" {
                 clear_overlay(&app);
             }
             if action == "dismiss-ink" {
+                app.state::<session_host::SessionHost>().dismiss_ink(false);
                 notify(&app, json!({"action":"clear"}));
             }
         }

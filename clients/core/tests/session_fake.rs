@@ -2070,6 +2070,9 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
         cleared: Rc<RefCell<u32>>,
     }
     impl Overlay for TestOverlay {
+        fn supports_draw(&self) -> bool {
+            true
+        }
         fn supports_norm1000(&self) -> bool {
             true
         }
@@ -2196,7 +2199,7 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     let caps = create["capabilities"].as_array().unwrap();
     assert!(caps.contains(&json!("vision.tile_grid")));
     assert!(caps.contains(&json!("ink.norm1000")));
-    assert!(!caps.contains(&json!("draw")));
+    assert!(caps.contains(&json!("draw")));
     assert!(!caps.contains(&json!("input.open_app")));
 
     // Capture populates FrameMeta.tile_grid (4096 base64 chars = 3072 RGB bytes), ratios & changed_rect.

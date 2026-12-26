@@ -404,7 +404,13 @@ final class AppState: ObservableObject {
     private var inFlightFunnelStages = Set<String>()
 
     var showsStarterCards: Bool {
-        onboarded && !firstLook && usesRaixis && !starterCardsDismissed && completedUserTaskCount < 3
+        guard onboarded, !firstLook, usesRaixis, !starterCardsDismissed,
+              completedUserTaskCount < 3,
+              case .signedIn(let profile) = raixisStatus,
+              profile.onboardingUnlock?.isActive == true || profile.timedCredits > 0,
+              (profile.onboardingUnlock?.totalValidCalls ?? 0) < 3
+        else { return false }
+        return true
     }
 
     func dismissStarterCards() {
@@ -3708,8 +3714,8 @@ final class AppState: ObservableObject {
             "模型不可用", "模型不存在", "请求过于频繁", "并发超限",
             "api_key", "api key", "invalidapikey", "invalid_api_key", "unauthorized", "forbidden",
             "not signed in", "insufficient", "arrearage", "throttling", "rate_limit", "ratelimit",
-            "datainspection", "content_filter", "modelnotfound", "invalid_model", "invalidparameter",
-            "4400", "4401", "4402", "4403", "4429", "4510",
+            "data_inspection", "datainspection", "content_filter", "modelnotfound", "invalid_model", "invalidparameter",
+            "4400", "4401", "4402", "4403", "4422", "4429", "4510",
         ]
         if nonRetryable.contains(where: { lower.contains($0) }) { return false }
         if let code = CompanionNotice.extractHTTPStatus(from: trimmed) {
@@ -3828,8 +3834,8 @@ final class AppState: ObservableObject {
         if lower.contains("modelnotfound") || lower.contains("model_not_found") || lower.contains("invalid_model") {
             return "所选千问实时模型不可用，请检查模型配置。"
         }
-        if lower.contains("datainspection") || lower.contains("content_filter") {
-            return "当前内容未通过安全审核，请换一种说法重试。"
+        if lower.contains("data_inspection") || lower.contains("datainspection") || lower.contains("content_filter") || lower.contains("4422") {
+            return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
         }
         if lower == "realtime_timeout" {
             return "千问实时响应超时，请稍后重试。"

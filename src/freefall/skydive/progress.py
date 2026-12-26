@@ -15,10 +15,9 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from .context import FailureRecord
 from .dsl import ActionCommand
 from .vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
 
@@ -96,6 +95,18 @@ def _norm_to_px(x_norm: int, y_norm: int, width: int, height: int) -> tuple[int,
     px = max(0, min(max(0, width - 1), round(x_norm * width / 1000.0)))
     py = max(0, min(max(0, height - 1), round(y_norm * height / 1000.0)))
     return px, py
+
+
+def _within_click_radius(a: tuple[int, int], b: tuple[int, int], size: tuple[int, int] | None) -> bool:
+    if size is None:
+        return a == b
+    ax, ay = _norm_to_px(*a, *size)
+    bx, by = _norm_to_px(*b, *size)
+    return (ax - bx) ** 2 + (ay - by) ** 2 <= AVOID_RADIUS_SQ
+
+
+def _receipt_status(receipt: str) -> str:
+    return receipt.rsplit("->", 1)[-1]
 
 
 def _frame_stalled(
@@ -293,9 +304,7 @@ class TaskProgress:
     wait_source: bytes | None = None
     wait_source_luma: bytes | None = None
     _pending_inspect: tuple[str, tuple[int, int] | None] | None = None
-    _click_focus: tuple[int, int] | None = None
     click_zones: list[ClickZoneState] = field(default_factory=list)
-    _blocked_zone_hits: int = 0
 
     # Progress-driven stall budget & anti-pseudo-progress knobs
     stall_limit: float = DEFAULT_STALL_LIMIT
@@ -317,6 +326,7 @@ class TaskProgress:
     _watchdog_fired: bool = False
     _pending_watchdog_hint: str = ""
     _state_ring: deque[StateFingerprint] = field(default_factory=lambda: deque(maxlen=_STATE_RING_LIMIT))
+    _last_click_point: tuple[int, int] | None = None
     _small_click_trail: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=_CLICK_TRAIL_LIMIT))
     _page_visits: dict[str, list[int]] = field(default_factory=dict)
     _recent_note_tokens: deque[frozenset[str]] = field(default_factory=lambda: deque(maxlen=_NOTE_HISTORY_LIMIT))
@@ -463,7 +473,7 @@ class TaskProgress:
         return same_rev_count >= self.max_revisits_without_artifact
 
     def _record_small_click_and_check_cycle(self, click_points: Sequence[tuple[int, int]]) -> bool:
-        """Detect short repeating click coordinate loops (k=1..4) across small local UI updates.
+        """Detect short repeating click coordinate loops (k=2..4) across small local UI updates.
 
         Full-screen JPEG hashes vary on every live desktop frame due to cursor position,
         clock ticks, or overlay animations; tracking the normalized click trajectory catches
@@ -475,9 +485,6 @@ class TaskProgress:
             self._small_click_trail.append((int(pt[0]), int(pt[1])))
         trail = list(self._small_click_trail)
         n = len(trail)
-        # Period k=1: 4+ consecutive clicks at the same button (allows 11, 100, 1000).
-        if n >= 4 and all(_click_pts_near(trail[-1], trail[-1 - i]) for i in range(1, 4)):
-            return True
         # Period k=2..4: a multi-button sequence repeated twice back-to-back.
         for period in (2, 3, 4):
             if n < period * 2:
@@ -505,6 +512,7 @@ class TaskProgress:
         verified_write: bool = False,
         verified_pixel_change: bool = False,
         click_points: Sequence[tuple[int, int]] = (),
+        click_frame_size: tuple[int, int] | None = None,
         had_failure: bool = False,
         is_pure_observe: bool = False,
     ) -> StepOutcomeVerdict:
@@ -513,12 +521,17 @@ class TaskProgress:
         pkey = _normalize_page_key(page_key)
         self._ring_step_seq += 1
 
-        # Treat pure observation compensations (`inspect`, `load_history`, pre-send re-observe)
-        # separately from action steps so they never steal the task's execution ceiling.
-        pure_obs = is_pure_observe or (bool(norm_verbs) and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs))
-        if pure_obs:
+        # Replanning a zero-delivery veto consumes the observation budget,
+        # but it is not a model-initiated inspect loop.
+        statuses = tuple(_receipt_status(r) for r in receipts)
+        replan = (
+            not had_failure
+            and bool(statuses)
+            and all(s in ("stale_target", "stale_context") or s.startswith("skipped_roi_mutated(") for s in statuses)
+        )
+        if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
             self.observe_steps += 1
-            self.consecutive_obs += 1
+            self.consecutive_obs = 0 if replan else self.consecutive_obs + 1
             stall_delta = 0.0
             if self.consecutive_obs > self.max_consecutive_obs:
                 stall_delta = 1.5
@@ -559,6 +572,8 @@ class TaskProgress:
                 progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
             )
 
+        no_visual_change = "dispatched_no_visual_change" in statuses
+
         # Case 3: Pure wait step.
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
             changed = _screen_changed(
@@ -570,7 +585,7 @@ class TaskProgress:
                 after_rgb=after_rgb,
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
-            if changed or page_changed:
+            if (changed and not no_visual_change) or page_changed:
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 self.consecutive_internal = 0
@@ -588,6 +603,9 @@ class TaskProgress:
         # Case 4: External acting step (click/type/key/scroll/drag/open/move/overlay).
         self.consecutive_internal = 0
         self.had_external_since_note = True
+        previous_click = self._last_click_point
+        self._last_click_point = click_points[-1] if click_points else None
+        zone = self._find_zone(self._last_click_point, click_frame_size) if self._last_click_point else None
         resolved_after_luma = _resolve_luma(after_jpeg, after_luma)
         if verified_write:
             self.record_artifact_progress()
@@ -610,13 +628,17 @@ class TaskProgress:
                 before_rgb=before_rgb,
                 after_rgb=after_rgb,
             )
-            changed = verified_pixel_change or coarse_changed
+            # An unrelated repaint can precede dispatch. Only independent evidence can
+            # establish progress when the client acknowledged delivery without an effect.
+            background_animation = coarse_changed and no_visual_change
+            changed = verified_pixel_change or (coarse_changed and not no_visual_change)
             small_local_change = bool(verified_pixel_change and not coarse_changed)
             fine_hash = _fine_frame_hash(after_jpeg)
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
+            no_progress = not changed and not page_changed and not novel_note_written
             if coarse_changed or page_changed or novel_note_written or not any(v in _CLICK_VERBS for v in norm_verbs):
                 self._small_click_trail.clear()
-            if norm_verbs == ("scroll",) and not changed and not page_changed and not novel_note_written:
+            if norm_verbs == ("scroll",) and no_progress:
                 # Zero-displacement scrolling (bottom of page or wheel-ignoring control):
                 # fail fast instead of burning full scroll budget.
                 stall_delta = 1.5
@@ -627,10 +649,22 @@ class TaskProgress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "scroll_no_progress"
-            elif not changed and not page_changed and not novel_note_written:
+            elif no_progress and zone is not None and zone.hits >= 2:
+                # observe_click already requested a full-screen inspection for this button.
+                self.stall_reason = "same_zone_click"
+                self.stall_score = 0.0
+            elif (
+                no_progress
+                and background_animation
+                and click_points
+                and (previous_click is None or _within_click_radius(previous_click, click_points[-1], click_frame_size))
+            ):
+                # Ignore animation on an initial or nearby click, but charge distant clicks below.
+                self.stall_reason = ""
+            elif no_progress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
-                self.stall_reason = "same_zone_click" if any(v in _CLICK_VERBS for v in norm_verbs) else "no_progress"
+                self.stall_reason = "no_progress"
             else:
                 if small_local_change and self._record_small_click_and_check_cycle(click_points):
                     stall_delta = 2.0
@@ -697,6 +731,8 @@ class TaskProgress:
 
         if progressed:
             self._watchdog_fired = False
+            # Animated zones lack a static anchor for next_hint to invalidate.
+            self.click_zones = [zone for zone in self.click_zones if zone.anchor_jpeg is not None]
         if is_cycle:
             # A click can open a different page even if most tiles are unchanged.
             self._pending_inspect = None
@@ -719,8 +755,7 @@ class TaskProgress:
                         self.watchdog_fires += 1
                         self._watchdog_fired = True
                         if self._pending_inspect is None:
-                            focus = self._click_focus if self.stall_reason == "same_zone_click" else None
-                            self._pending_inspect = ("watchdog", focus)
+                            self._pending_inspect = ("watchdog", None)
                         self._pending_watchdog_hint = msg
                         watchdog_hint = msg
 
@@ -736,82 +771,24 @@ class TaskProgress:
             is_observe_only=is_observe_only,
         )
 
-    def hydrate_failures(
-        self,
-        failures: Iterable[FailureRecord],
-        *,
-        frame_w: int = 1000,
-        frame_h: int = 1000,
-        frame_jpeg: bytes | None = None,
-        anchor_jpegs: dict[str, bytes] | None = None,
-        frame_luma: bytes | None = None,
-        anchor_lumas: dict[str, bytes] | None = None,
-    ) -> None:
-        """Seed active 16px avoid zones only when source geometry and screen still match."""
-        cur_hash = hashlib.sha256(frame_jpeg).hexdigest()[:16] if frame_jpeg else ""
-        for fail in failures:
-            if fail.verb not in _CLICK_VERBS or fail.x_norm is None or fail.y_norm is None:
-                continue
-            # Never reuse stale pixel coords across a changed capture resolution.
-            if fail.frame_w > 0 and fail.frame_h > 0 and (fail.frame_w != frame_w or fail.frame_h != frame_h):
-                continue
-            saved_anchor = (anchor_jpegs or {}).get(fail.frame_hash) if fail.frame_hash else None
-            saved_luma = (anchor_lumas or {}).get(fail.frame_hash) if fail.frame_hash else None
-            if saved_anchor is not None and frame_jpeg is not None:
-                if not _frame_stalled(saved_anchor, frame_jpeg, before_luma=saved_luma, after_luma=frame_luma):
-                    continue
-                anchor_jpeg = saved_anchor
-                anchor_luma = saved_luma
-            elif fail.frame_hash and cur_hash and fail.frame_hash != cur_hash:
-                # Without the saved original JPEG, only trust exact frame-hash match to avoid false blocks.
-                continue
-            else:
-                anchor_jpeg = frame_jpeg
-                anchor_luma = frame_luma
-
-            if fail.x_px is not None and fail.y_px is not None and (fail.frame_w == 0 or fail.frame_w == frame_w):
-                x_px, y_px = fail.x_px, fail.y_px
-            else:
-                x_px, y_px = _norm_to_px(fail.x_norm, fail.y_norm, frame_w, frame_h)
-            existing = self._find_zone(x_px, y_px, frame_w, frame_h)
-            if existing is not None:
-                existing.hits = max(existing.hits + 1, fail.hits)
-                existing.failed_hits += 1
-                existing.last_reason = fail.reason or existing.last_reason
-            else:
-                self.click_zones.append(
-                    ClickZoneState(
-                        x_px=x_px,
-                        y_px=y_px,
-                        x_norm=fail.x_norm,
-                        y_norm=fail.y_norm,
-                        frame_w=frame_w,
-                        frame_h=frame_h,
-                        hits=max(1, fail.hits),
-                        failed_hits=1,
-                        last_reason=fail.reason,
-                        anchor_jpeg=anchor_jpeg,
-                        anchor_luma=anchor_luma,
-                        anchor_hash=fail.frame_hash or cur_hash,
-                    )
-                )
-        if len(self.click_zones) > 8:
-            del self.click_zones[:-8]
-
-    def _find_zone(self, x_px: int, y_px: int, frame_w: int = 0, frame_h: int = 0) -> ClickZoneState | None:
+    def _find_zone(self, point: tuple[int, int], frame_size: tuple[int, int] | None) -> ClickZoneState | None:
         for zone in self.click_zones:
-            if zone.frame_w > 0 and frame_w > 0 and (zone.frame_w != frame_w or zone.frame_h != frame_h):
-                continue
-            dx = zone.x_px - x_px
-            dy = zone.y_px - y_px
-            if dx * dx + dy * dy <= AVOID_RADIUS_SQ:
+            size = (zone.frame_w, zone.frame_h)
+            if frame_size is not None and frame_size != size:
+                # Cruise frames are tile-aligned. Allow 10% aspect drift and
+                # compare both normalized points on the smaller shared surface.
+                w, h = frame_size
+                if min(w, h, zone.frame_w, zone.frame_h) <= 0:
+                    continue
+                aspect_ratio = (w * zone.frame_h) / (h * zone.frame_w)
+                if not 1 / 1.1 <= aspect_ratio <= 1.1:
+                    continue
+                size = (min(w, zone.frame_w), min(h, zone.frame_h))
+            if _within_click_radius((zone.x_norm, zone.y_norm), point, size):
                 return zone
         return None
 
     def observe(self, action: ActionCommand | None, jpeg: bytes, *, frame_luma: bytes | None = None) -> None:
-        self._click_focus = (
-            (int(action.args["x"]), int(action.args["y"])) if action and action.verb in _CLICK_VERBS else None
-        )
         self.wait_source = jpeg if action and action.verb == "wait" else None
         self.wait_source_luma = frame_luma if self.wait_source is not None else None
         if self.wait_source is None:
@@ -846,22 +823,30 @@ class TaskProgress:
 
         x_norm = int(action.args["x"])
         y_norm = int(action.args["y"])
-        x_px, y_px = _norm_to_px(x_norm, y_norm, frame_w, frame_h)
 
-        # If a non-failed click genuinely moved the screen forward, drop stale dead zones.
-        if not failed and (
-            verified_pixel_change
-            or (
-                after_jpeg is not None
-                and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
-            )
-        ):
+        receipt = _receipt_status(receipt)
+        if not failed and verified_pixel_change:
             self.click_zones.clear()
             return None
 
-        zone = self._find_zone(x_px, y_px, frame_w, frame_h)
+        frame_changed = (
+            not failed
+            and after_jpeg is not None
+            and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
+        )
+        if frame_changed and receipt != "dispatched_no_visual_change":
+            self.click_zones.clear()
+            return None
+
+        # A moving background cannot serve as a stable reference for this button.
+        anchor_jpeg = None if frame_changed else frame_jpeg
+        anchor_luma = None if frame_changed else frame_luma
+
+        zone = self._find_zone((x_norm, y_norm), (frame_w, frame_h))
         if zone is not None:
-            if zone.anchor_jpeg is not None and not _frame_stalled(
+            if frame_changed:
+                zone.anchor_jpeg = zone.anchor_luma = None
+            elif zone.anchor_jpeg is not None and not _frame_stalled(
                 zone.anchor_jpeg, frame_jpeg, before_luma=zone.anchor_luma, after_luma=frame_luma
             ):
                 # Screen had already changed since the earlier failure: start a fresh zone.
@@ -881,19 +866,20 @@ class TaskProgress:
                 zone.hits = 1
                 zone.failed_hits = 0
                 zone.last_reason = receipt or ""
-                zone.anchor_jpeg = frame_jpeg
+                zone.anchor_jpeg = anchor_jpeg
                 zone.anchor_hash = hashlib.sha256(frame_jpeg).hexdigest()[:16]
-                zone.anchor_luma = frame_luma
+                zone.anchor_luma = anchor_luma
                 return zone
             zone.hits += 1
             if failed:
                 zone.failed_hits += 1
             zone.last_reason = receipt or zone.last_reason
             if zone.hits >= 2:
-                self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
+                self._pending_inspect = ("click_loop", None)
                 zone.prompted = False
             return zone
 
+        x_px, y_px = _norm_to_px(x_norm, y_norm, frame_w, frame_h)
         new_zone = ClickZoneState(
             x_px=x_px,
             y_px=y_px,
@@ -904,41 +890,14 @@ class TaskProgress:
             hits=1,
             failed_hits=1 if failed else 0,
             last_reason=receipt,
-            anchor_jpeg=frame_jpeg,
-            anchor_luma=frame_luma,
+            anchor_jpeg=anchor_jpeg,
+            anchor_luma=anchor_luma,
             anchor_hash=hashlib.sha256(frame_jpeg).hexdigest()[:16],
         )
         self.click_zones.append(new_zone)
         if len(self.click_zones) > 8:
             del self.click_zones[:-8]
         return new_zone
-
-    def should_block_click(
-        self,
-        action: ActionCommand,
-        *,
-        frame_jpeg: bytes,
-        frame_w: int,
-        frame_h: int,
-        frame_luma: bytes | None = None,
-    ) -> ClickZoneState | None:
-        """Prevent a 3rd blind click into an unchanged 16px zone that already failed/stalled twice."""
-        if action.verb not in _CLICK_VERBS or not self.click_zones:
-            return None
-        x_norm = int(action.args["x"])
-        y_norm = int(action.args["y"])
-        x_px, y_px = _norm_to_px(x_norm, y_norm, frame_w, frame_h)
-        zone = self._find_zone(x_px, y_px, frame_w, frame_h)
-        if zone is None or zone.hits < 2:
-            return None
-        if zone.anchor_jpeg is not None and not _frame_stalled(
-            zone.anchor_jpeg, frame_jpeg, before_luma=zone.anchor_luma, after_luma=frame_luma
-        ):
-            self.click_zones.remove(zone)
-            return None
-        self._blocked_zone_hits += 1
-        self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
-        return zone
 
     def consume_inspect_flag(self) -> tuple[str, tuple[int, int] | None] | None:
         request, self._pending_inspect = self._pending_inspect, None
@@ -987,7 +946,7 @@ class TaskProgress:
             detail = "，最后在等待画面更新"
         elif self.scrolls:
             detail = f"，最后连续滚动了 {self.scrolls} 次"
-        elif any(z.hits >= 2 for z in self.click_zones):
+        elif self.stall_reason == "same_zone_click":
             detail = "，最后连续点击同一区域未见进展"
         return f"本轮已到步数上限{detail}{steps_note}，尚未确认任务完成。当前进度与笔记已保存，说「继续」或告诉我接下来要做哪一步。"
 
@@ -1031,12 +990,10 @@ class TaskProgress:
                 continue
             if zone.hits >= 2 and not zone.prompted:
                 zone.prompted = True
-                if self.stall_reason not in ("oscillation", "page_revisit"):
-                    self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
                 reason = f"（原因：{zone.last_reason}）" if zone.last_reason else ""
                 hints.append(
-                    f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击无进展或失败{reason}。"
-                    "禁止继续重复点击该区域或原地打转；请核对当前界面或弹窗后换路、改用快捷键或询问用户。"
+                    f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击，未见明显变化{reason}。"
+                    "请在全屏高清图上核对目标和状态。若任务需要可继续点击，否则重新定位或换用快捷键。"
                 )
         if self._pending_watchdog_hint:
             hints.append(self._pending_watchdog_hint)

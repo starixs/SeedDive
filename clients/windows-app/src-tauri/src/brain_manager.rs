@@ -280,6 +280,9 @@ type CommandHook = Arc<
 
 struct RunningBrain {
     child: Child,
+    // The app-wide job stays alive across restarts. Keep a separate lifetime
+    // for descendants of this Brain that inherited its stdout/stderr handles.
+    process_tree: Option<crate::ChildJob>,
     /// Kept open for the entire lifetime of the Brain. Dropping this write end
     /// triggers EOF on the child's stdin (`FREEFALL_EXIT_WITH_APP=1`).
     stdin: Option<ChildStdin>,
@@ -519,6 +522,7 @@ impl BrainManager {
         if let Some(assign) = &self.child_assign {
             assign(&child);
         }
+        let process_tree = crate::ChildJob::create().filter(|job| job.assign(&child).is_ok());
 
         let pid = child.id();
         let stdin = child.stdin.take();
@@ -558,6 +562,7 @@ impl BrainManager {
 
         let mut running = RunningBrain {
             child,
+            process_tree,
             stdin,
             endpoint: endpoint.clone(),
             addr: selected.addr,
@@ -633,8 +638,17 @@ fn stop_running(mut running: RunningBrain, grace: Duration) {
         let _ = running.child.kill();
         let _ = running.child.wait();
     }
+    // Close this generation's job before waiting for EOF. A descendant may
+    // have escaped assignment or inherited a pipe before the job was attached.
+    drop(running.process_tree.take());
+    let drain_until = Instant::now() + Duration::from_millis(250);
     for reader in running.readers.drain(..) {
-        let _ = reader.join();
+        while !reader.is_finished() && Instant::now() < drain_until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
     }
 }
 

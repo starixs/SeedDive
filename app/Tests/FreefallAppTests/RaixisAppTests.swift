@@ -718,6 +718,31 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     state.applyBrainSettings = {}
     state.onboarded = true
     state.status = .connected
+    // Legacy accounts (no onboarding unlock plan and no timed credits) must never see starter cards.
+    state.raixisStatus = .signedIn(.init(email: "legacy@example.com", displayName: "Legacy", credits: 100))
+    #expect(!state.showsStarterCards)
+
+    // New user who already made >=3 valid calls elsewhere also does not see starter cards.
+    state.raixisStatus = .signedIn(.init(
+        email: "active@example.com",
+        displayName: "ActiveNew",
+        credits: 50,
+        timedCredits: 20,
+        onboardingUnlock: .init(
+            status: "active",
+            totalUnlockable: 70,
+            unlockedCredits: 20,
+            remainingCredits: 50,
+            unlockedStage: 1,
+            totalStages: 4,
+            activeDays: 1,
+            totalValidCalls: 3,
+            nextStage: 2,
+            nextRewardCredits: 15
+        )
+    ))
+    #expect(!state.showsStarterCards)
+
     state.raixisStatus = .signedIn(.init(
         email: "new@example.com",
         displayName: "NewUser",

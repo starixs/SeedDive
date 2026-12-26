@@ -579,7 +579,7 @@ class SeedRealtimeAgent(LiveAgent):
             not self.hosted
             or self.confirmation
             or not s.owner
-            or "ax.controls" not in s.capabilities
+            or ("ax.controls" not in s.capabilities and not key.startswith("local-"))
             or s.current not in s.user_tasks
             or s.live is not self
             or self.closed
@@ -607,7 +607,10 @@ class SeedRealtimeAgent(LiveAgent):
         if text.strip().rstrip("。.!！").lower() in {"拒绝", "取消", "不允许", "reject"}:
             s.resolve(key, False)
             return
-        if not start or not (match := re.fullmatch(r"(允许本次|allow once)[。.!！]?", text.strip().lower())):
+        pattern = (
+            r"(允许本次|allow once|确认)[。.!！]?" if key.startswith("local-") else r"(允许本次|allow once)[。.!！]?"
+        )
+        if not start or not (match := re.fullmatch(pattern, text.strip().lower())):
             return
         item, seq = start
         if (

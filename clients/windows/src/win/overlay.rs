@@ -1294,6 +1294,7 @@ pub fn foreground_hwnd_raw() -> isize {
 /// Command sent to the persistent background DirectComposition overlay thread.
 enum OverlayMsg {
     Draw(crate::draw::RawDrawEvent, mpsc::SyncSender<bool>),
+    DismissLatest(mpsc::SyncSender<Option<Vec<String>>>),
     PointerStart(PointerSpec),
     PointerFinish {
         serial: u64,
@@ -1415,7 +1416,64 @@ impl WinOverlay {
 }
 
 #[cfg(feature = "client-core")]
+fn command_event(
+    shape: &str,
+    args: &serde_json::Value,
+    m: freefall_client_core::plan::Mapping,
+) -> Result<crate::draw::RawDrawEvent, String> {
+    crate::draw::RawDrawEvent::from_desktop(&serde_json::json!({
+        "shape":shape,"args":args,"region":m.region,"width":m.frame[0],"height":m.frame[1]
+    }))
+}
+
+#[cfg(feature = "client-core")]
+fn protect(ev: &crate::draw::RawDrawEvent) -> Result<(), String> {
+    if matches!(ev.shape.as_str(), "clear" | "erase") {
+        return Ok(());
+    }
+    let area = ev.protected_bounds().ok_or("drawing_unavailable")?;
+    if super::review::safe_area(area) {
+        Ok(())
+    } else {
+        Err("draw_secure_field".into())
+    }
+}
+
+#[cfg(feature = "client-core")]
 impl freefall_client_core::backend::Overlay for WinOverlay {
+    fn dismiss_latest(&mut self) -> Option<Vec<String>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.service.tx.send(OverlayMsg::DismissLatest(tx)).ok()?;
+        rx.recv_timeout(Duration::from_millis(500)).ok()?
+    }
+
+    fn check_area(
+        &mut self,
+        shape: &str,
+        args: &serde_json::Value,
+        m: freefall_client_core::plan::Mapping,
+    ) -> Result<(), String> {
+        protect(&command_event(shape, args, m)?)
+    }
+
+    fn annotate(
+        &mut self,
+        shape: &str,
+        args: serde_json::Value,
+        m: freefall_client_core::plan::Mapping,
+    ) -> Result<(), String> {
+        let ev = command_event(shape, &args, m)?;
+        protect(&ev)?;
+        self.service
+            .draw(ev)
+            .then_some(())
+            .ok_or_else(|| "drawing_unavailable".into())
+    }
+
+    fn supports_draw(&self) -> bool {
+        true
+    }
+
     fn supports_norm1000(&self) -> bool {
         true
     }
@@ -1435,7 +1493,9 @@ impl freefall_client_core::backend::Overlay for WinOverlay {
         {
             return;
         }
-        if let Ok(ev) = crate::draw::RawDrawEvent::from_ink_draw(ink, region, frame) {
+        if let Ok(ev) = crate::draw::RawDrawEvent::from_ink_draw(ink, region, frame)
+            && protect(&ev).is_ok()
+        {
             let _ = self.service.draw(ev);
         }
     }
@@ -1531,6 +1591,7 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
     let mut overlay: Option<NativeOverlay> = None;
     let mut pending = PendingFrame::default();
     let mut backoff = OverlayBackoff::default();
+    let mut secure_watch = super::review::SecureWatch::default();
 
     loop {
         let now_inst = Instant::now();
@@ -1569,6 +1630,11 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
         for msg in msgs {
             let msg_now = t0.elapsed().as_secs_f64();
             match msg {
+                OverlayMsg::DismissLatest(reply) => {
+                    let result = board.items.pop().map(|item| item.name.into_iter().collect());
+                    dirty |= result.is_some();
+                    let _ = reply.send(result);
+                }
                 OverlayMsg::Draw(ev, ack) => {
                     pending.draw(&mut board, ev, ack, t0.elapsed());
                     dirty = true;
@@ -1633,6 +1699,7 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
         if pointer_frame.is_some() {
             dirty = true;
         }
+        dirty |= secure_watch.refresh(&mut board);
         if board.expire(t_now) {
             dirty = true;
         }
@@ -1756,6 +1823,44 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
 mod tests {
     use super::*;
 
+    #[cfg(feature = "client-core")]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DirectComposition and UIA"]
+    fn command_overlay_commits_all_shapes_without_activating() {
+        use freefall_client_core::{backend::Overlay, plan::Mapping};
+        let front = foreground_hwnd_raw();
+        let mut overlay = WinOverlay::new(true);
+        let m = Mapping {
+            region: [40., 40., 480., 320.],
+            frame: [480, 320],
+        };
+        for shape in [
+            "box",
+            "circle",
+            "ellipse",
+            "line",
+            "arrow",
+            "stroke",
+            "pen",
+            "step",
+            "label",
+            "card",
+            "text",
+            "marker",
+            "highlight",
+            "answer",
+            "erase",
+            "clear",
+        ] {
+            let args = serde_json::json!({"id":"demo","x":50,"y":50,"r":20,"w":80,"h":35,
+                "x1":10,"y1":10,"x2":65,"y2":60,"pts":[[10,20],[40,50],[80,45]],"n":1,"text":"StarDive"});
+            overlay
+                .annotate(shape, args, m)
+                .unwrap_or_else(|e| panic!("{shape}: {e}"));
+        }
+        overlay.clear();
+        assert_eq!(foreground_hwnd_raw(), front);
+    }
     fn submit(frame: &mut PendingFrame, board: &mut DrawBoard, shape: &str) -> mpsc::Receiver<bool> {
         let (tx, rx) = mpsc::sync_channel(1);
         let ev = crate::draw::RawDrawEvent::from_value(&serde_json::json!({

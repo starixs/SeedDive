@@ -108,6 +108,8 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
   transition:opacity .17s .12s,translate .22s .12s,visibility 0s .12s;
 }
 .island-tools button{border-radius:12px}
+#island .pill #clearInk{padding:4px 5px;font-size:18px}
+#island .pill:not(.has-confirm,.has-choices) .island-tools button:not(#stop){padding-inline:6px}
 .island-tools button:hover:enabled{scale:1.05}
 .island-tools button:active:enabled{scale:.95}
 .pill:has(.orbit:not([data-phase="idle"])) #mic:disabled{visibility:hidden}
