@@ -360,6 +360,37 @@ public final class ClientSession {
         guard config.linkedDisplays == nil else { return }
         capturer?.setSkydiveSampling(skydiveSamplingActive)
     }
+    private struct DragReview: Equatable, Sendable {
+        let source: AXReadOutcome
+        let destination: AXReadOutcome
+        let receiver: ProcessIdentity?
+
+        var sourceRisk: String? {
+            source.snapshot.flatMap { LocalAXGuard.matchRiskKeyword(in: $0, forReturnSubmit: false) }
+        }
+
+        var destinationRisk: String? {
+            destination.snapshot.flatMap { LocalAXGuard.matchRiskKeyword(in: $0, forReturnSubmit: false) }
+        }
+
+        /// An unavailable endpoint must never hide a known risk at the other end.
+        var reviewOutcome: AXReadOutcome {
+            if sourceRisk != nil { return source }
+            if destinationRisk != nil { return destination }
+            if source.isFailure { return source }
+            if destination.isFailure || LocalAXGuard.isGenericOrEmpty(destination.snapshot) { return destination }
+            return source
+        }
+
+        var riskSummary: String? {
+            let risks = [sourceRisk, destinationRisk].compactMap { $0 }
+            guard !risks.isEmpty else { return nil }
+            let labels = risks.joined(separator: " / ")
+            return tr("拖拽起点或终点涉及「\(labels)」，确认拖拽吗？",
+                      "The drag source or destination involves “\(labels)”. Confirm this drag?")
+        }
+    }
+
     private struct PendingConfirmApproval: Sendable {
         let token: String
         let command: Command
@@ -371,6 +402,7 @@ public final class ClientSession {
         let surface: UUID
         let recipient: ProcessIdentity?
         let snapshot: AXTargetSnapshot?
+        let drag: DragReview?
         let isClick: Bool
         let createdAt: Double
 
@@ -3240,26 +3272,34 @@ public final class ClientSession {
                 ? backend.targetPID(at: nil, waitForLaunch: false) : backend.frontmostPID()
             return pid.flatMap(backend.processIdentity)
         }
-        enum LocalReviewState { case unchecked, approved(AXTargetSnapshot?), tokenApproved(AXTargetSnapshot?) }
+        enum LocalReviewState {
+            case unchecked
+            case approved(AXTargetSnapshot?, DragReview?)
+            case tokenApproved(AXTargetSnapshot?, DragReview?)
+        }
         // Keep the original ticket and frame across the prompt. No command
         // has entered Executor yet, and neither queue waits for the user.
         @Sendable func dispatch(_ reviewState: LocalReviewState, process: ProcessIdentity? = nil) {
             guard self.generation == ticket else { return }
             let approvedSnapshot: AXTargetSnapshot?
+            let approvedDrag: DragReview?
             let wasApproved: Bool
             let isTokenApproval: Bool
             switch reviewState {
             case .unchecked:
                 wasApproved = false
                 approvedSnapshot = nil
+                approvedDrag = nil
                 isTokenApproval = false
-            case .approved(let snap):
+            case .approved(let snap, let drag):
                 wasApproved = true
                 approvedSnapshot = snap
+                approvedDrag = drag
                 isTokenApproval = false
-            case .tokenApproved(let snap):
+            case .tokenApproved(let snap, let drag):
                 wasApproved = true
                 approvedSnapshot = snap
+                approvedDrag = drag
                 isTokenApproval = true
             }
             let scopedClick = backend.mode == .background || self.config.isPrivate
@@ -3275,35 +3315,27 @@ public final class ClientSession {
                 return self.readClickOutcome(targetPt)
             }
             let axOutcome: AXReadOutcome
-            // A legacy modal approval with no AX evidence need not repeat the timeout.
-            // Token approvals (where user may have paused for seconds/minutes) always re-verify AX so
-            // recovered controls (e.g. timeout -> "永久删除") or same-process focus switches cannot slip through.
-            if wasApproved && !isTokenApproval && approvedSnapshot == nil {
+            let dragReview: DragReview?
+            if reviewClick, let point, let dropPoint = dragDropPoint {
+                let receiver = backend.clickProcess(at: dropPoint)
+                let source = inspectPointer(point)
+                let destination: AXReadOutcome
+                if scopedClick {
+                    destination = receiver.map { self.readAppClickOutcome($0.pid, dropPoint) } ?? .empty
+                } else {
+                    destination = self.readClickOutcome(dropPoint)
+                }
+                dragReview = DragReview(source: source, destination: destination, receiver: receiver)
+            } else {
+                dragReview = nil
+            }
+            if let dragReview {
+                axOutcome = dragReview.reviewOutcome
+            } else if wasApproved && !isTokenApproval && approvedSnapshot == nil {
+                // A legacy modal approval with no AX evidence need not repeat the timeout.
                 axOutcome = .empty
             } else if reviewClick, let point {
-                let primaryOutcome = inspectPointer(point)
-                if let dropPoint = dragDropPoint {
-                    let primaryIsRisky: Bool = {
-                        if primaryOutcome.isFailure { return true }
-                        if let snap = primaryOutcome.snapshot,
-                           LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) != nil { return true }
-                        return false
-                    }()
-                    if primaryIsRisky {
-                        axOutcome = primaryOutcome
-                    } else {
-                        let dropOutcome = inspectPointer(dropPoint)
-                        let dropIsRisky: Bool = {
-                            if dropOutcome.isFailure { return true }
-                            if let snap = dropOutcome.snapshot,
-                               LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) != nil { return true }
-                            return false
-                        }()
-                        axOutcome = dropIsRisky ? dropOutcome : primaryOutcome
-                    }
-                } else {
-                    axOutcome = primaryOutcome
-                }
+                axOutcome = inspectPointer(point)
             } else if reviewFocusKey || sendChordRisk != nil || keyChordRisk != nil {
                 if self.config.isPrivate, let bound = backend.boundTarget() {
                     axOutcome = self.readAppFocusedOutcome(bound.pid)
@@ -3341,6 +3373,7 @@ public final class ClientSession {
             }
             func requireConfirm(summary: String, refusalError: String = "local_ax_guard_cancelled",
                                 snapshot: AXTargetSnapshot?) {
+                let summary = dragReview?.riskSummary ?? summary
                 if cmd.confirm_handoff == true {
                     let token = "cfm_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
                     self.pendingConfirmApproval = PendingConfirmApproval(
@@ -3354,6 +3387,7 @@ public final class ClientSession {
                         surface: surface,
                         recipient: recipient,
                         snapshot: snapshot,
+                        drag: dragReview,
                         isClick: reviewClick,
                         createdAt: self.clock.now()
                     )
@@ -3375,7 +3409,7 @@ public final class ClientSession {
                 self.onMainIfCurrent(ticket) { session in
                     session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket,
                                               refusalError: refusalError) {
-                        session.work.async { dispatch(.approved(snapshot), process: recipient) }
+                        session.work.async { dispatch(.approved(snapshot, dragReview), process: recipient) }
                     }
                 }
             }
@@ -3387,7 +3421,8 @@ public final class ClientSession {
                 return LocalAXGuard.matchRiskKeyword(in: target, forReturnSubmit: isReturnSubmit) != nil
             }()
             let out: ExecOutcome
-            if wasApproved && (process == nil || process != recipient) {
+            if wasApproved && (process == nil || process != recipient || approvedDrag != dragReview ||
+                (dragReview != nil && dragReview?.receiver == nil)) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if resolvedToUnseenHighRisk {
@@ -3497,6 +3532,8 @@ public final class ClientSession {
                         ) { return "stale_target" }
                         // Discovery itself can outlive the original receiver.
                         if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
+                        if let approvedDrag, let dropPoint = dragDropPoint,
+                           backend.clickProcess(at: dropPoint) != approvedDrag.receiver { return "stale_target" }
                         let afterMove = movesBeforePress && backend.postedCount == postedBefore + 1
                         if !patchIsCurrent(afterMove: afterMove) {
                             self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
@@ -3528,7 +3565,7 @@ public final class ClientSession {
             }
         }
         if let preApproved {
-            work.async { dispatch(.tokenApproved(preApproved.snapshot), process: preApproved.recipient) }
+            work.async { dispatch(.tokenApproved(preApproved.snapshot, preApproved.drag), process: preApproved.recipient) }
         } else {
             work.async { dispatch(.unchecked) }
         }

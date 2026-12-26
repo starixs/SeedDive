@@ -347,6 +347,66 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(poster.sent.filter { $0 == .mouseDown }.isEmpty)
     }
 
+    @Test("An approval must cover the same source and destination of a drag",
+          arguments: ["source", "destination", "receiver", "unavailable", "unchanged"])
+    func dragApprovalChecksBothEnds(change: String) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        let original = ProcessIdentity(pid: 2111111111, startSec: 1, startUsec: 0)
+        let replacement = ProcessIdentity(pid: original.pid, startSec: 2, startUsec: 0)
+        var moved = false
+        s.executor.screenClickProcess = { point in
+            moved && point.x > 700 && change == "receiver" ? replacement : original
+        }
+        s.executor.targetAlive = { $0 == original || $0 == replacement }
+        s.readClickOutcome = { point in
+            if point.x < 700 {
+                if change == "source" {
+                    return .resolved(AXTargetSnapshot(role: "AXRow", title: moved ? "Row B" : "Row A"))
+                }
+                return .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除"))
+            }
+            if change == "unavailable" && moved { return .timedOut }
+            let label = change == "destination" && moved ? "立即支付" : "发送"
+            return .resolved(AXTargetSnapshot(role: "AXButton", title: label))
+        }
+        let first = try await send([
+            "cmd_id": "drag1", "line": "drag 200 300 960 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(first.error == "local_ax_guard_confirm" && poster.log.isEmpty)
+        let token = try #require(first.observed["confirm_token"])
+        moved = true
+        let outcome = try await send([
+            "cmd_id": "drag2", "line": "drag 200 300 960 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 1, "confirm_token": .string(token),
+        ], to: s)
+        if change == "unchanged" {
+            #expect(outcome.ok)
+            #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
+            #expect(poster.log.filter { $0.0.kind == .mouseUp }.count == 1)
+        } else {
+            #expect(!outcome.ok && outcome.error == "stale_target")
+            #expect(poster.log.isEmpty)
+        }
+    }
+
+    @Test("An AX timeout at the start of a drag cannot hide a high-risk destination")
+    func dragDestinationRiskSurvivesSourceTimeout() async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.readClickOutcome = { point in
+            point.x < 700 ? .timedOut : .resolved(AXTargetSnapshot(role: "AXButton", title: "立即支付"))
+        }
+        let out = try await send([
+            "cmd_id": "drag", "line": "drag 200 300 960 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(!out.ok && out.error == "local_ax_guard_confirm")
+        #expect(out.observed["confirm_summary"]?.contains("支付") == true)
+        #expect(poster.log.isEmpty)
+    }
+
     @Test("AX timeout recovery revealing a high-risk control refuses confirm_token")
     func timeoutRecoveryRevealingHighRiskControlRefusesToken() async throws {
         let poster = RecordingPoster()
