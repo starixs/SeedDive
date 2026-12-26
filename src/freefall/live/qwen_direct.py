@@ -202,8 +202,11 @@ _CONFIRM_APPROVE_RE = re.compile(
     re.I,
 )
 _CONFIRM_CANCEL_RE = re.compile(
-    r"^(?:取消|拒绝|不要|不用了?|别发了?|不发了?|算了|停止|终止|不执行|不允许|"
-    r"cancel|decline|deny|reject|no|nope|stop|abort|don'?t(?:\s+send)?)[。！!.,，\s]*$",
+    r"^(?:(?:请)?(?:先|暂时)?(?:取消|拒绝|不要|不用|别|不|停止|终止)"
+    r"(?:发(?:送)?|执行|允许|提交|删除|支付|付款|继续|确认|这次操作|该操作)?了?|算了|"
+    r"cancel|decline|deny|reject|no|nope|stop|abort|"
+    r"(?:please\s+)?(?:do\s+not|don['’]?t)(?:\s+(?:send|submit|delete|remove|pay|proceed|do)(?:\s+it)?)?)"
+    r"[。！!.,，\s]*$",
     re.I,
 )
 
@@ -319,7 +322,10 @@ def _ambiguous_confirmation(
 ) -> bool:
     decisions = [e.verb for e in events if e.kind == "ready" and e.verb in ("confirm_allow", "confirm_deny")]
     if not decisions:
-        return False  # A new, unrelated instruction uses the ordinary review path.
+        # A clear answer to the displayed question never authorizes the
+        # model to substitute an ordinary action. A genuinely new user
+        # instruction still goes through ordinary review without a token.
+        return _is_confirm_cancel_phrase(transcript) or _is_confirm_approve_phrase(transcript)
     if len(decisions) != 1 or response.strip().casefold() != decisions[0]:
         return True
     # Native audio providers may omit ASR. If a transcript is present, a

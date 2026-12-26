@@ -284,3 +284,67 @@ def test_confirm_request_expires_while_awaiting_dispatch_or_delivery(phase, monk
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "source,reply",
+    [
+        ("typed", "请不要删除"),
+        ("typed", "不用支付了"),
+        ("typed", "don't send it"),
+        ("local", "先别发了"),
+        ("local", "不要提交。"),
+        ("remote", "取消"),
+        ("remote", "请不要删除"),
+        ("remote", "do not delete"),
+        ("remote", "允许本次"),
+        ("remote", "确认支付"),
+    ],
+)
+def test_a_decision_is_not_a_new_desktop_command(source, reply):
+    """A provider's ordinary action must not override the response to a question."""
+
+    async def run():
+        class WrongAction(_ScriptedAdapter):
+            async def stream_turn(self, **kwargs):
+                async for delta in super().stream_turn(**kwargs):
+                    if self.idx == 2 and source == "remote":
+                        self.last_telemetry.transcript = reply
+                    yield delta
+
+        agent, client = _scenario(WrongAction(["click 500 500", "click 300 200", "done ok"]))
+        try:
+            await _ask(agent, client)
+            if source == "typed":
+                await agent._run_utterance(None, reply, text_input=True)
+            else:
+                await agent._run_utterance(bytes(640), local_transcript=reply if source == "local" else "")
+            assert len(client.commands) == 1
+            assert not agent._pending_confirm and not agent._busy
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_new_spoken_instruction_can_retire_the_old_prompt_without_replaying_it():
+    async def run():
+        class NewTask(_ScriptedAdapter):
+            async def stream_turn(self, **kwargs):
+                async for delta in super().stream_turn(**kwargs):
+                    if self.idx == 2:
+                        self.last_telemetry.transcript = "改为打开另一个项目"
+                    yield delta
+
+        agent, client = _scenario(NewTask(["click 500 500", "click 300 200", "done ok"]))
+        try:
+            old = await _ask(agent, client)
+            await agent._run_utterance(bytes(640))
+            assert len(client.commands) == 2
+            assert client.commands[0]["line"] != client.commands[1]["line"]
+            assert not any(c.get("confirm_token") for c in client.commands)
+            assert agent._pending_confirm and agent._pending_confirm.marker is not old.marker
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
