@@ -53,6 +53,33 @@ pub const ESCAPE: u32 = 0xff1b;
 /// Modifier keysyms: drive input must not start while the user holds one.
 pub const MODIFIERS: [u32; 8] = [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xffea, 0xffeb, 0xffec];
 
+/// Modifier keysyms currently held by the agent itself, excluded from the
+/// "user holds a modifier" guard so `hold ctrl` does not self-lock.
+pub fn held_modifier_syms(held: &freefall_client_core::plan::Held) -> Vec<u32> {
+    held.keys()
+        .iter()
+        .filter_map(|k| keysym(k).ok())
+        .filter(|sym| MODIFIERS.contains(sym))
+        .collect()
+}
+
+/// True when any modifier keysym is physically down that the agent is not holding.
+pub fn other_modifier_held(
+    held: &freefall_client_core::plan::Held,
+    mut is_down: impl FnMut(u32) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let ours = held_modifier_syms(held);
+    for sym in MODIFIERS {
+        if ours.contains(&sym) {
+            continue;
+        }
+        if is_down(sym)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A keysym for one character: Latin-1 maps to itself, the rest of Unicode
 /// to 0x0100_0000 + code point (the X convention).
 pub fn char_keysym(c: char) -> Option<u32> {
@@ -147,5 +174,26 @@ mod tests {
         assert_eq!(x_button(Button::Right), 3);
         assert_eq!(evdev_button(Button::Left), 0x110);
         assert!(MODIFIERS.contains(&keysym("ctrl").unwrap()));
+    }
+
+    #[test]
+    fn held_modifier_is_excluded_from_user_modifier_guard() {
+        use freefall_client_core::plan::{Held, PlannedEvent};
+
+        let mut held = Held::default();
+        held.apply(&PlannedEvent::KeyDown { key: "ctrl".into() });
+        let ctrl = keysym("ctrl").unwrap();
+        let shift = keysym("shift").unwrap();
+
+        // Only the agent's own held Ctrl is down -> must not self-lock.
+        assert_eq!(other_modifier_held(&held, |sym| Ok(sym == ctrl)), Ok(false));
+        // User holds Shift while agent holds Ctrl -> must still refuse.
+        assert_eq!(
+            other_modifier_held(&held, |sym| Ok(sym == ctrl || sym == shift)),
+            Ok(true)
+        );
+        // After releasing Ctrl, physical Ctrl held by the user is refused again.
+        held.apply(&PlannedEvent::KeyUp { key: "ctrl".into() });
+        assert_eq!(other_modifier_held(&held, |sym| Ok(sym == ctrl)), Ok(true));
     }
 }

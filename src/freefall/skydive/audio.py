@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import AsyncIterator, Callable, Protocol
 
 import certifi
-from websockets.asyncio.client import connect as ws_connect
+
+from freefall.providers._http import (
+    WS_CLOSE_TIMEOUT_S,
+    WS_SEND_TIMEOUT_S,
+    no_redirect_ws_connect as ws_connect,
+    ws_send_bounded,
+)
 
 SAMPLE_RATE = 16_000
 CHUNK_MS = 20
@@ -554,6 +560,8 @@ class QwenRealtimeASR:
         *,
         on_partial: Callable[[str], None] | None = None,
         chunk_bytes: int = 6400,
+        total_timeout_s: float = 60.0,
+        send_timeout_s: float = WS_SEND_TIMEOUT_S,
     ) -> ASRResult:
         url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"
         ssl_ctx = ssl.create_default_context(cafile=certifi.where())
@@ -561,53 +569,65 @@ class QwenRealtimeASR:
         first_partial_ms: float | None = None
         transcript = ""
 
-        async with ws_connect(
-            url,
-            additional_headers={"Authorization": f"Bearer {self.api_key}"},
-            ssl=ssl_ctx,
-            open_timeout=10,
-        ) as ws:
-            await wait_for_qwen_session(ws, "session.created")
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {
-                            "input_audio_format": "pcm",
-                            "sample_rate": SAMPLE_RATE,
-                            "input_audio_transcription": {"language": self.language},
-                            "turn_detection": None,
-                        },
-                    }
+        async with asyncio.timeout(total_timeout_s):
+            async with ws_connect(
+                url,
+                additional_headers={"Authorization": f"Bearer {self.api_key}"},
+                ssl=ssl_ctx,
+                open_timeout=10,
+                close_timeout=WS_CLOSE_TIMEOUT_S,
+            ) as ws:
+                await wait_for_qwen_session(ws, "session.created")
+                await ws_send_bounded(
+                    ws,
+                    json.dumps(
+                        {
+                            "type": "session.update",
+                            "session": {
+                                "input_audio_format": "pcm",
+                                "sample_rate": SAMPLE_RATE,
+                                "input_audio_transcription": {"language": self.language},
+                                "turn_detection": None,
+                            },
+                        }
+                    ),
+                    timeout_s=send_timeout_s,
                 )
-            )
-            await wait_for_qwen_session(ws, "session.updated")
+                await wait_for_qwen_session(ws, "session.updated")
 
-            t0 = time.monotonic()
-            for off in range(0, len(pcm), chunk_bytes):
-                b64 = base64.b64encode(pcm[off : off + chunk_bytes]).decode("ascii")
-                await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": b64}))
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                t0 = time.monotonic()
+                for off in range(0, len(pcm), chunk_bytes):
+                    b64 = base64.b64encode(pcm[off : off + chunk_bytes]).decode("ascii")
+                    await ws_send_bounded(
+                        ws,
+                        json.dumps({"type": "input_audio_buffer.append", "audio": b64}),
+                        timeout_s=send_timeout_s,
+                    )
+                await ws_send_bounded(
+                    ws,
+                    json.dumps({"type": "input_audio_buffer.commit"}),
+                    timeout_s=send_timeout_s,
+                )
 
-            while True:
-                async with asyncio.timeout(15):
-                    ev = json.loads(await ws.recv())
-                et = ev.get("type", "")
-                if et == "conversation.item.input_audio_transcription.text":
-                    stash = (ev.get("text") or "") + (ev.get("stash") or "")
-                    if stash:
-                        if first_partial_ms is None:
-                            first_partial_ms = (time.monotonic() - t0) * 1000.0
-                        partials.append(stash)
-                        if on_partial:
-                            on_partial(stash)
-                elif et == "conversation.item.input_audio_transcription.completed":
-                    transcript = (ev.get("transcript") or "").strip()
-                    break
-                elif et == "error":
-                    raise RuntimeError("Qwen ASR transcription failed")
+                while True:
+                    async with asyncio.timeout(15):
+                        ev = json.loads(await ws.recv())
+                    et = ev.get("type", "")
+                    if et == "conversation.item.input_audio_transcription.text":
+                        stash = (ev.get("text") or "") + (ev.get("stash") or "")
+                        if stash:
+                            if first_partial_ms is None:
+                                first_partial_ms = (time.monotonic() - t0) * 1000.0
+                            partials.append(stash)
+                            if on_partial:
+                                on_partial(stash)
+                    elif et == "conversation.item.input_audio_transcription.completed":
+                        transcript = (ev.get("transcript") or "").strip()
+                        break
+                    elif et == "error":
+                        raise RuntimeError("Qwen ASR transcription failed")
 
-            final_ms = (time.monotonic() - t0) * 1000.0
+                final_ms = (time.monotonic() - t0) * 1000.0
         return ASRResult(
             transcript=transcript,
             first_partial_ms=first_partial_ms,
