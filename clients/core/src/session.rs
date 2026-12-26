@@ -599,9 +599,15 @@ impl<T: Transport> Client<T> {
         if self.b.capture.supports_tile_grid() {
             capabilities.push("vision.tile_grid".into());
         }
-        if self.b.overlay.is_some() {
-            capabilities.push("draw".into());
+        if self.cfg.platform.as_deref() == Some("windows")
+            && self.cfg.mode == Mode::Drive
+            && target_app.is_none()
+            && self.cfg.owner_token.is_some()
+            && self.b.input.supports_open_app()
+        {
+            capabilities.push("input.open_app".into());
         }
+        // The native overlay handles ink.draw. The command parser lacks the full draw vocabulary.
         if self.b.overlay.as_ref().is_some_and(|o| o.supports_norm1000()) {
             capabilities.push("ink.norm1000".into());
         }

@@ -590,13 +590,14 @@ fn ensure_connected_session<'a>(
     if !reusable {
         *slot = None;
 
-        let backends = freefall_windows::win::backends_with_overlay(
+        let mut backends = freefall_windows::win::backends_with_overlay(
             scope.target_binding,
             mode == Mode::Background,
             Some(overlay.clone()),
         )?;
 
         if mode == Mode::Drive && scope.target_binding.is_none() {
+            backends.input = Box::new(freefall_windows::win::input::WinInput::desktop());
             freefall_windows::win::catalog::prewarm_async();
         }
 
