@@ -317,13 +317,29 @@ class LazyTransport:
             self._check(t)
             was_connected = getattr(self._adapter, "_ws", None) is not None
             warmup, self._warmup = self._warmup, None
-            if warmup and (not warmup.task.done() or warmup.utterance_id == t.key[1]):
-                if warmup.utterance_id != t.key[1]:
+            if warmup is not None:
+                same_turn = (warmup.epoch, warmup.utterance_id) == t.key
+                if same_turn:
+                    await warmup.task
+                elif not warmup.task.done():
                     try:
-                        await warmup.task
+                        async with asyncio.timeout_at(t.deadline) as cm:
+                            await asyncio.shield(warmup.task)
+                    except TimeoutError:
+                        if cm.expired():
+                            warmup.task.cancel("superseded_timeout")
+                            await asyncio.gather(warmup.task, return_exceptions=True)
+                            raise TimeoutError("handshake expired") from None
+                        _log.warning(
+                            "lazy_transport_stale_prewarm_ignored warmup_key=%s turn_key=%s exc_type=TimeoutError",
+                            (warmup.epoch, warmup.utterance_id),
+                            t.key,
+                        )
                     except asyncio.CancelledError:
                         cur_task = asyncio.current_task()
                         if cur_task is not None and cur_task.cancelling():
+                            warmup.task.cancel("turn_cancelled")
+                            await asyncio.gather(warmup.task, return_exceptions=True)
                             raise
                         self._check(t)
                     except Exception as exc:
@@ -333,8 +349,8 @@ class LazyTransport:
                             t.key,
                             type(exc).__name__,
                         )
-                else:
-                    await warmup.task
+                elif not warmup.task.cancelled():
+                    warmup.task.exception()
                 self._check(t)
             # A superseded warmup may never dial. open() checks readiness under
             # the session lock and also waits for an idle prompt refresh.
