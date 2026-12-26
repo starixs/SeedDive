@@ -22,7 +22,7 @@ from freefall.skydive.context import is_checkpoint_resume_phrase
 from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
 from freefall.skydive.lazy_transport import LazyTransport
 from freefall.skydive.mailbox import IntentMailbox, QueuedIntent
-from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
+from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
 from freefall.types import Frame
 
 if TYPE_CHECKING:
@@ -915,21 +915,43 @@ class QwenDuplex:
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
+        interrupt_seq = getattr(a, "_interrupt_seq", 0)
+        was_cancelled = a._cancel_event.is_set()
+        # Custom adapters can request a standalone preview outside the live audio lane.
+        standalone = not self.native_stream and self.current is None
 
         def hold(delta):
             if not c.eou.hold_mutating_action(delta):
                 outputs.append(delta)
 
         async def predict():
-            scaled = await a._run_vision(
-                scale_frame,
-                frame.jpeg,
+            options = dict(
                 frame_ts=frame.t,
                 seq=frame.seq,
                 tier="cruise",
                 budget_tokens=a.cruise_budget,
                 max_bytes=REALTIME_MAX_IMAGE_BYTES,
             )
+            scaled = passthrough_jpeg(frame.jpeg, frame.width, frame.height, **options)
+            if scaled is None:
+                scaled = await a._run_vision(scale_frame, frame.jpeg, **options)
+            # finish() clears current while the same committed speech still owns
+            # the prestreamed audio. Keep that prefix instead of appending the quiet tail.
+            finalized = self.owner is c and c.eou.state == EOUState.COMMITTED
+            stale = self.current is not c and not (self.current is None and (standalone or finalized))
+            cancelled_since = (
+                a._closed
+                or getattr(a, "_interrupt_seq", interrupt_seq) != interrupt_seq
+                or (not was_cancelled and a._cancel_event.is_set())
+            )
+            if stale or epoch != self.wire_epoch or cancelled_since:
+                # A finalized utterance must still be able to stream without a prediction.
+                if c.preview is asyncio.current_task():
+                    c.preview = None
+                active_preview = self.current.preview if self.current is not None else None
+                if active_preview is None or active_preview.done():
+                    a.context.previewing = False
+                return outputs
             await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
             return outputs
 

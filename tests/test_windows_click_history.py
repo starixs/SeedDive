@@ -145,6 +145,87 @@ def test_session_enables_click_history_for_hosted_realtime_only(monkeypatch):
     assert run_frame_meta(direct_seed) is None
 
 
+def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agent(monkeypatch):
+    import json
+    from unittest.mock import AsyncMock
+    from freefall.config import RAIXIS_SKYDIVE
+    from freefall.server import session as session_mod
+
+    monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 200, 0, 0, 640, 360))
+
+    def run_text_frame(spec, *, desktop=True):
+        frame = Frame(jpeg(None), 640, 360, 1.0, seq=1, meta={"client_ts": 1.0})
+        recorded_meta = []
+        text_agent = NS(
+            spec=spec,
+            _interrupt_seq=3,
+            record_frame_meta=lambda f: recorded_meta.append(f),
+            stop_stream=AsyncMock(),
+        )
+        ring = NS(
+            latest=lambda n: [frame],
+            newest=lambda: frame,
+            notify=Mock(),
+        )
+        s = session_mod.Session.__new__(session_mod.Session)
+        s.cfg = NS(ring_size=8, provider="raixis:doubao-seed")
+        s.ring = ring
+        s.display_inbox = None
+        s.desktop = Mock() if desktop else None
+        s.platform = "windows"
+        s.owner = "owner"
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.target_app = None
+        s.local = False
+        s.live = None
+        s._qwen_text_agent = text_agent
+        s._qwen_text_scope = ("scope",)
+        s._skydive_text_epoch = 0
+        s._live_writes = set()
+        s._track_retiring_live = Mock()
+        s.mapping_floor = None
+        s.click_history = None
+        s.frame_hold = lambda f: None
+        payload = json.dumps(
+            {
+                "type": "media.frame.meta",
+                "data": {
+                    "seq": 1,
+                    "display": 1,
+                    "scale": 1.0,
+                    "region": [0, 0, 640, 360],
+                    "mapping_floor": 1,
+                    "captured": 1.0,
+                },
+            }
+        )
+        asyncio.run(session_mod.Session.receive(s, payload))
+        return s, recorded_meta
+
+    s_hosted, meta_hosted = run_text_frame(RAIXIS_SKYDIVE)
+    assert s_hosted.click_history is not None
+    assert len(s_hosted.click_history.frames) == 1
+    assert len(meta_hosted) == 1
+
+    asyncio.run(session_mod.Session._close_qwen_text_agent(s_hosted))
+    assert s_hosted.click_history is None
+    assert s_hosted._qwen_text_agent is None
+    # The desktop bridge shares its input queue with the next agent.
+    assert s_hosted._skydive_text_epoch == 4
+
+    # The native WebSocket client resets its epoch on a fresh live run.
+    s_wire, meta_wire = run_text_frame(RAIXIS_SKYDIVE, desktop=False)
+    assert s_wire.click_history is None and len(meta_wire) == 1
+    asyncio.run(session_mod.Session._close_qwen_text_agent(s_wire))
+    assert s_wire._qwen_text_agent is None
+    assert s_wire._skydive_text_epoch == 3
+
+    s_direct, meta_direct = run_text_frame("qwen-direct:qwen3.8-omni-flash-realtime")
+    assert s_direct.click_history is None
+    assert len(meta_direct) == 1
+
+
 def test_foreground_point_allows_verified_shell_taskbar_and_blocks_popups(monkeypatch):
     import ctypes
     import sys
