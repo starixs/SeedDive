@@ -43,6 +43,10 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       await p.waitForSelector("#stop");
     }
     await settings.waitForSelector("#modes button");
+    if(await settings.isVisible("#onboardingModal")){
+      await settings.screenshot({path:path.join(evidence,"setup.png")});
+      await settings.click("#obClose");
+    }
     await settings.screenshot({path:path.join(evidence,"settings.png")});
     await island.screenshot({path:path.join(evidence,"island.png"),omitBackground:true});
     const click=(p,s)=>p.locator(s).evaluate(b=>b.click());
