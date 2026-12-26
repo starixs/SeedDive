@@ -190,13 +190,23 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     navigator:{mediaDevices:{getUserMedia:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))}},
     MediaRecorder:class{
       start(){this.state="recording";started.push(this);}
-      stop(){this.state="inactive";this.stopped=Promise.resolve().then(()=>this.onstop());}
+      stop(){
+        assert.equal(this.state,"recording");
+        this.queueStopEvents();
+      }
+      queueStopEvents(){
+        this.state="inactive";
+        this.stopped=Promise.resolve().then(()=>{
+          this.ondataavailable?.({data:this.chunk??new Blob(["sample"])});
+          return this.onstop();
+        });
+      }
     },
     Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
   };
   function microphone(){
-    const track={readyState:"live",enabled:true,addEventListener(){},removeEventListener(){},
-      stop(){this.readyState="ended";}};
+    const track=Object.assign(new EventTarget(),{readyState:"live",enabled:true,
+      stop(){this.readyState="ended";}});
     return {track,getTracks:()=>[track],getAudioTracks:()=>[track]};
   }
   const sample=island({...p,speech:"local"},true,async()=>{
@@ -241,6 +251,27 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   assert.equal(sample.tasks[1].text,"样例");
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
+  // A failed recorder can still deliver a decodable last chunk and stop.
+  for(const reason of ["error","ended","automatic","error-during-stop","ended-during-stop","empty"]){
+    const opening=click(), mic=microphone();
+    pending.shift().resolve(mic);
+    await opening;
+    const recorder=started.at(-1);
+    if(reason==="empty")recorder.chunk=new Blob();
+    if(reason.endsWith("-during-stop")||reason==="empty")click();
+    else recorder.queueStopEvents();
+    // Report an interruption before the queued dataavailable and stop.
+    if(reason.startsWith("error"))recorder.onerror?.(new Error("synthetic"));
+    if(reason.startsWith("ended")){
+      mic.track.readyState="ended";
+      mic.track.dispatchEvent(new Event("ended"));
+    }
+    await recorder.stopped;
+    assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"],reason);
+    assert.equal(sample.ids.caption.firstElementChild.textContent,"录音中断",reason);
+    assert.equal(sample.ids.voiceSignal.dataset.phase,"idle",reason);
+    assert.equal(mic.track.readyState,"ended",reason);
+  }
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]
