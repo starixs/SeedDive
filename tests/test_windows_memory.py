@@ -142,6 +142,8 @@ def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(t
     from test_qwen_direct_session import _StubAdapter
 
     as_brain_host(monkeypatch, "windows")
+    # Exercise the encrypted disk store even on a non-interactive macOS host.
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-windows-resident-fixture")
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script='done "reply-108"\n'))
 
     class _SinkWS:
