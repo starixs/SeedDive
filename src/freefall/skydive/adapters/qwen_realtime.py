@@ -35,12 +35,16 @@ from .base import ModelSessionAdapter, TurnTelemetry
 
 hosted_connect = ws_connect
 WireObserver = Callable[[int, str, str | bytes], None]
+_MAX_GOAL_PCM = 16000 * 2 * 20  # 20 s of mono PCM16
 
 
 @dataclass
 class _WsTurn:
     item_ids: list[str]
     snapshot_key: str = ""
+    compactions: int = 0
+    urgent_keys: frozenset[str] = frozenset()
+    live_context_key: str | None = None
     is_voice_source: bool = False
     audio_item_id: str = ""
 
@@ -302,13 +306,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         host: str = "dashscope.aliyuncs.com",
         timeout_s: float = 20.0,
         max_hot_ws_turns: int | None = None,
+        prune_high_water: int | None = None,
     ) -> None:
         self.hosted_session = hosted_session
         self.api_key = api_key.strip()
         self.model = model
         self.host = host
         self.timeout_s = timeout_s
+        if prune_high_water is not None and not (max_hot_ws_turns and 0 < max_hot_ws_turns < prune_high_water):
+            raise ValueError("prune_high_water requires a smaller positive max_hot_ws_turns")
         self.max_hot_ws_turns = max_hot_ws_turns
+        self.prune_high_water = prune_high_water
+        self.live_context: Callable[[], str] | None = None
         self.name = f"qwen_realtime:{model}"
         super().__init__()
         # Set before open. The callback must hand off raw data without blocking.
@@ -662,9 +671,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         )
         self.last_telemetry = tel
 
-        # In-place WS hot-window pruning: evict oldest turn items via
-        # `conversation.item.delete` so visual tokens stay constant over
-        # hundreds of turns without WS reconnect stalls.
         window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
         ctx_step = int(getattr(context, "step_count", 0))
         if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
@@ -719,24 +725,35 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._pinned_audio_item_id = None
 
         sent_snapshot_key = ""
+        sent_live_key = None
+        urgent_keys: frozenset[str] = frozenset()
+        refresh_audio = False
         pending_pin_create = False
         if window_enabled:
             assert self.max_hot_ws_turns is not None
-            pruning = len(self._ws_turn_items) > self.max_hot_ws_turns
-            while len(self._ws_turn_items) > self.max_hot_ws_turns:
-                old_turn = self._ws_turn_items.pop(0)
-                keep_audio = (
-                    old_turn.is_voice_source
-                    and bool(old_turn.audio_item_id)
-                    and not self._active_voice_goal
-                    and self._pinned_audio_item_id is None
+            # Deleting the prefix invalidates the provider's KV cache. Callers
+            # without a high water mark retain their strict history limit.
+            high = self.prune_high_water or self.max_hot_ws_turns + 1
+            pruning = len(self._ws_turn_items) >= high
+            evicted = []
+            if pruning:
+                evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
+                del self._ws_turn_items[: -self.max_hot_ws_turns]
+            for old_turn in evicted:
+                voice_source = (
+                    old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
                 )
-                if keep_audio:
+                # DashScope binds the image to the committed audio. Move a complete
+                # goal onto the current frame at eviction; never replace a longer
+                # recording with the bounded recovery prefix.
+                if voice_source and self.prune_high_water and 0 < len(self._pinned_voice_pcm) < _MAX_GOAL_PCM:
+                    refresh_audio = True
+                elif voice_source and old_turn.audio_item_id:
                     self._pinned_audio_item_id = old_turn.audio_item_id
-                elif old_turn.is_voice_source:
+                if old_turn.is_voice_source:
                     self._active_voice_source_in_window = False
                 for oid in old_turn.item_ids:
-                    if keep_audio and oid == old_turn.audio_item_id:
+                    if oid == self._pinned_audio_item_id:
                         continue
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
@@ -770,10 +787,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._goal_pinned_text = pin_text
                 pending_pin_create = True
 
-            has_urgent_memory = bool(getattr(context, "failures", None)) or bool(
-                getattr(context, "steering_notes", None)
-            )
-            if pruning or reopened or context.compactions or has_urgent_memory:
+            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
+            compacted = context.compactions != (previous.compactions if previous else 0)
+            snapshot = ""
+            if pruning or reopened or compacted:
                 if reopened and hasattr(context, "build_recovery_packet"):
                     snapshot = context.build_recovery_packet()
                 else:
@@ -789,15 +806,46 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
                 if snapshot and (reopened or last_snap_key != cur_key):
                     sent_snapshot_key = cur_key
-                    current = context.latest_turn_text()
-                    # A visual follow-up may already include the receipt plus a transient instruction.
-                    if current and not user_text.startswith(current):
-                        user_text = f"{current}\n{user_text}" if (user_text and user_text not in current) else current
-                    user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
+                else:
+                    snapshot = ""
+
+            failures = context.snapshot_failures()
+            steering = [f"[step {n.step_id}] {n.text}" for n in context.steering_notes]
+            urgent_keys = frozenset(failures).union(steering)
+            pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
+            if pending and not snapshot:
+                new_failures = [f.format_line() for key, f in failures.items() if key in pending]
+                new_notes = [note for note in steering if note in pending]
+                updates = []
+                if new_notes:
+                    updates.append("Steering notes: " + " | ".join(new_notes))
+                if new_failures:
+                    updates.append(
+                        "Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(new_failures)
+                    )
+                snapshot = "\n".join(updates)
+            if snapshot:
+                current = context.latest_turn_text()
+                # A visual follow-up may already include the receipt plus a transient instruction.
+                if current and not user_text.startswith(current):
+                    user_text = f"{current}\n{user_text}" if (user_text and user_text not in current) else current
+                user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
         elif reopened and hasattr(context, "build_recovery_packet"):
             snapshot = context.build_recovery_packet()
             if snapshot:
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
+
+        if self.live_context:
+            extra = self.live_context()
+            key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
+            last_key = next(
+                (t.live_context_key for t in reversed(self._ws_turn_items) if t.live_context_key is not None), ""
+            )
+            if key != last_key:
+                sent_live_key = key
+                base = user_text or ("" if has_audio else context.latest_turn_text())
+                header = "[Current preferences and app notes replace earlier ones.]"
+                user_text = "\n".join(filter(None, (base, header, extra or "(none)")))
 
         if recalled_frame is not None:
             recall_anchor = (
@@ -812,9 +860,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # primary pure-audio turn can pin bounded PCM in RAM for zero-ASR reconnect recovery.
         turn_audio_pcm = bytes(audio_pcm) if audio_pcm else (bytes(self._prestreamed) if has_prestreamed else b"")
         replay_pinned_pcm = (
-            self._pinned_voice_pcm
-            if (reopened and not self._active_voice_goal and bool(self._pinned_voice_pcm))
-            else b""
+            self._pinned_voice_pcm if (reopened or refresh_audio) and not self._active_voice_goal else b""
         )
         replayed_as_goal_item = False
         if replay_pinned_pcm and has_audio and getattr(context, "steering", False):
@@ -917,8 +963,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
             await ws.send(json.dumps({"type": "response.create"}))
         else:
-            # Pure visual + text turn: on reconnect after a pure-audio task, natively replay
-            # the pinned voice goal PCM (zero ASR) instead of dummy 40ms silence.
             if replay_pinned_pcm:
                 first_slice = replay_pinned_pcm[:CHUNK_BYTES]
                 await ws.send(
@@ -945,8 +989,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         )
                     )
                 replayed_as_goal_item = True
+                reason = "WS重连恢复" if reopened else "历史窗口裁剪"
                 anchor = (
-                    "[WS重连恢复：以上音频为当前任务的原始语音目标，请结合最新画面与下方进度继续，切勿重放已完成操作]"
+                    f"[{reason}：以上音频为当前任务的原始语音目标，请结合最新画面与下方进度继续，切勿重放已完成操作]"
                 )
                 base_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
                 turn_text = f"{anchor}\n{base_text}"
@@ -1071,7 +1116,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         ):
                             # Pin accepted primary voice goal as soon as execution starts so
                             # a mid-stream input takeover before response.done still preserves it.
-                            self._pinned_voice_pcm = turn_audio_pcm[: 16000 * 2 * 20]
+                            self._pinned_voice_pcm = turn_audio_pcm[:_MAX_GOAL_PCM]
                             self._goal_context = weakref.ref(context)
                             self._goal_step = context.step_count
                     acc.append(delta)
@@ -1118,13 +1163,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._goal_step = context.step_count
                 self._active_voice_source_in_window = bool(window_enabled and cur_item_ids)
                 if not replayed_as_goal_item and turn_audio_pcm:
-                    # Cap pinned native audio in RAM to 20s @ 16kHz PCM16 (640 KiB); wiped on retire/revoke.
-                    self._pinned_voice_pcm = turn_audio_pcm[: 16000 * 2 * 20]
+                    self._pinned_voice_pcm = turn_audio_pcm[:_MAX_GOAL_PCM]
             if window_enabled and cur_item_ids:
                 self._ws_turn_items.append(
                     _WsTurn(
                         item_ids=cur_item_ids,
                         snapshot_key=sent_snapshot_key,
+                        compactions=context.compactions,
+                        urgent_keys=urgent_keys,
+                        live_context_key=sent_live_key,
                         is_voice_source=is_primary_voice,
                         audio_item_id=audio_item if is_primary_voice else "",
                     )

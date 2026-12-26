@@ -722,10 +722,13 @@ class FailureRecord:
     avoid_radius_px: int = 16
     ts: float = 0.0
 
-    def format_line(self) -> str:
+    def avoidance_key(self) -> str:
         # Expose only 0..1000 normalized grid coordinates to the model (ADR 0002).
         loc = f" avoid=({self.x_norm},{self.y_norm})" if self.x_norm is not None and self.y_norm is not None else ""
-        return f"[step {self.step_id}] {self.raw[:100]} -> {self.reason[:64]}{loc}"
+        return f"{self.raw[:100]} -> {self.reason[:64]}{loc}"
+
+    def format_line(self) -> str:
+        return f"[step {self.step_id}] {self.avoidance_key()}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1984,6 +1987,10 @@ class ContextManager:
                 steps.append(turn.step_id)
         return sorted(steps)[-12:]
 
+    def snapshot_failures(self) -> dict[str, FailureRecord]:
+        """Keep the latest occurrence of each visible failure, independent of step number."""
+        return {f.avoidance_key(): f for f in self._failures}
+
     def live_snapshot(
         self,
         *,
@@ -2023,7 +2030,7 @@ class ContextManager:
         if self._failures:
             parts.append(
                 "Failed actions & avoid zones (do not repeat same failed area):\n"
-                + "\n".join(f.format_line() for f in self._failures)
+                + "\n".join(f.format_line() for f in self.snapshot_failures().values())
             )
         if frame_steps:
             parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
@@ -2045,7 +2052,7 @@ class ContextManager:
         if self._live_tasks:
             durable_parts.append("tasks:" + ";".join(self._live_tasks.values()))
         if self._failures:
-            durable_parts.append("failures:" + "|".join(f.format_line() for f in self._failures))
+            durable_parts.append("failures:" + "|".join(sorted(self.snapshot_failures())))
         if self._live_notes:
             durable_parts.append("notes:" + self._live_notes)
         if durable_parts:

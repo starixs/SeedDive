@@ -814,11 +814,16 @@ class QwenDirectLiveAgent:
         if not hosted and raixis_auth.is_official_build():
             raise ProviderError(raixis_auth.RAIXIS_ONLY_ERROR)
         self.adapter: ModelSessionAdapter
+        policy = CompactionPolicy(max_hot_images=2, max_turns_before_compact=10)
         if hosted:
             if not session.voice_session_id:
                 raise ProviderError("缺少锐识语音会话，请重新启动监听。")
             self.adapter = QwenRealtimeAdapter(
-                "", model=self.model, hosted_session=session.voice_session_id, max_hot_ws_turns=4
+                "",
+                model=self.model,
+                hosted_session=session.voice_session_id,
+                max_hot_ws_turns=policy.max_hot_images,
+                prune_high_water=policy.max_turns_before_compact,
             )
         elif adapter is not None:
             self.adapter = adapter
@@ -837,7 +842,16 @@ class QwenDirectLiveAgent:
                     host = session.cfg.qwen_host()
                 except Exception:
                     host = "dashscope.aliyuncs.com"
-            self.adapter = QwenRealtimeAdapter(api_key, model=self.model, host=host, max_hot_ws_turns=4)
+            self.adapter = QwenRealtimeAdapter(
+                api_key,
+                model=self.model,
+                host=host,
+                max_hot_ws_turns=policy.max_hot_images,
+                prune_high_water=policy.max_turns_before_compact,
+            )
+
+        if isinstance(self.adapter, QwenRealtimeAdapter):
+            self.adapter.live_context = self._current_live_context
 
         self.backend = SimpleNamespace(name=spec if hosted else f"qwen-direct:{self.model}", max_fps=4.0)
 
@@ -879,12 +893,9 @@ class QwenDirectLiveAgent:
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_fg: Any = None
         self._custom_system_prompt = system_prompt
-        self._base_system_prompt = self._effective_base_prompt()
-        self._synced_live_context = ""
-        self._synced_open_enabled = self._can_open()
         self.context = _LiveContext(
-            system_prompt=self._build_system_prompt(),
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10),
+            system_prompt=self._effective_base_prompt(),
+            policy=policy,
             store=store,
             scope_key=resolved_scope,
         )
@@ -1070,15 +1081,6 @@ class QwenDirectLiveAgent:
         )
         return prompt
 
-    def _build_system_prompt(self, *, mark_synced: bool = False) -> str:
-        base = self._effective_base_prompt()
-        self._base_system_prompt = base
-        extra = self._current_live_context()
-        if mark_synced:
-            self._synced_live_context = extra
-            self._synced_open_enabled = self._can_open()
-        return f"{base}\n\n{extra}" if extra else base
-
     def _compute_scope_key(self, db_path: str | Path) -> str:
         profile_id = "|".join(
             (
@@ -1130,7 +1132,7 @@ class QwenDirectLiveAgent:
         self._managed_disk_db = True
 
     def refresh_user_context(self) -> None:
-        """Synchronize latest Session.memory + AppNotes into system instructions without marking warm WS synced."""
+        """Resume persistence after the session enables memory."""
         self._memory_revoked = False
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
@@ -1152,7 +1154,6 @@ class QwenDirectLiveAgent:
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
-        self.context.system_prompt = self._build_system_prompt(mark_synced=False)
 
     def _remember_click_anchor(self, frame_jpeg: bytes, frame_luma: bytes | None = None) -> str:
         digest = hashlib.sha256(frame_jpeg).hexdigest()[:16]
@@ -1211,7 +1212,7 @@ class QwenDirectLiveAgent:
 
     async def start(self) -> None:
         try:
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
+            self.context.system_prompt = self._effective_base_prompt()
             if self._record_replay:
                 self.replay = await asyncio.to_thread(
                     PrivateReplay, model=self.model, mode=self.s.mode, capture=self.s.capture_mode
@@ -1797,8 +1798,6 @@ class QwenDirectLiveAgent:
         active = self._active_turn
         if active is not None and not active.done() and active is not asyncio.current_task():
             active.cancel()
-        self._synced_live_context = ""
-        self.context.system_prompt = self._base_system_prompt
         self._unconfirmed = ""
         self._unknown_lines.clear()
         self._unknown_norm_keys.clear()
@@ -2421,7 +2420,6 @@ class QwenDirectLiveAgent:
                 text_input=True,
             ):
                 return
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
             # Adapter selection can change before start. Never dial a transport
             # bound to a different backend.
             if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
@@ -2960,14 +2958,12 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        current_live_ctx = self._current_live_context()
-        if current_live_ctx != self._synced_live_context or self._can_open() != self._synced_open_enabled:
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
+        base_prompt = self._effective_base_prompt()
+        if base_prompt != self.context.system_prompt:
+            self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
             if callable(update_prompt):
-                await update_prompt(self.context.system_prompt)
-            if current_live_ctx:
-                pending_text = f"{current_live_ctx}\n{pending_text}".rstrip()
+                await update_prompt(base_prompt)
         if text_input:
             display_readonly = self._display_readonly(user_note)
             readonly_intent = display_readonly or is_readonly_intent(user_note)
