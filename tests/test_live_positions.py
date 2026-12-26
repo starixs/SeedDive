@@ -92,6 +92,35 @@ def test_a_spoken_ordinal_inside_a_visible_name_stays_literal():
     assert match_ax("Twelfth Night", [other]) is None
 
 
+@pytest.mark.parametrize("query", ["11th result", "eleventh result"])
+def test_an_ordinal_does_not_cross_into_a_different_action_label(query):
+    rows = [row(i, "AXButton", "View result") for i in range(10)]
+    rows.append(row(10, "AXButton", "Remove result"))
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+        assert match_ax("10th result", controls)[0] is rows[9]
+        assert match_ax("tenth result", controls)[0] is rows[9]
+
+
+@pytest.mark.parametrize("query", ["21st result", "twenty-first result", "twenty first result"])
+def test_spoken_compound_ordinals_use_the_numbered_result_check(query):
+    rows = [row(i, "AXLink", f"Result {i}") for i in range(1, 21)]
+    rows.append(row(21, "AXLink", "Remove result"))
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+    numbered = [row(i, "AXLink", f"Result {i}") for i in range(1, 22)]
+    assert match_ax(query, numbered)[0] is numbered[20]
+
+
+@pytest.mark.parametrize("query", ["not the 11th, the 12th result", "11th or 12th result"])
+def test_conflicting_ordinals_decline_to_pick_a_row(query):
+    rows = [row(i, "AXLink", f"Result {i}") for i in range(1, 41)]
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+    assert match_ax("the 11th result", rows)[0] is rows[10]
+    assert match_ax("the 12th result", rows)[0] is rows[11]
+
+
 @pytest.mark.parametrize("request_text", ["7th link", "7th Download link", "seventh Download link"])
 def test_a_proxy_cannot_take_a_position_even_with_a_different_role_spelling(request_text):
     rows = [row(i, "link" if i % 2 else "AXLink") for i in range(7)]

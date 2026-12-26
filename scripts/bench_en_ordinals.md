@@ -17,21 +17,31 @@ index, and a summary with three exclusive outcomes:
 - `abstained`: no point was returned.
 - `wrong_target`: a different control was selected.
 
-The default set has 26 cases. Eighteen ask for positions past tenth: eight
+The default set has 34 cases. Eighteen ask for positions past tenth: eight
 numeric forms from `11th` to `31st`, six single-word forms from `eleventh` to
 `hundredth`, and four compound forms (`twenty-first`, `twenty second`,
-`forty-second`, `ninety-ninth`). Eight guard cases keep the boundary honest:
+`forty-second`, `ninety-ninth`). Sixteen guard cases keep the boundary honest:
 a position past the end of the list, `0th`, a malformed suffix, a role
-mismatch, and missing literal names (`25th Avenue`, `twenty-first Avenue`)
-that resemble ordinals but must not become positions. Two literal numbered
-names that do exist stay clickable.
+mismatch, missing literal names (`25th Avenue`, `twenty-first Avenue`) that
+resemble ordinals but must not become positions, and two literal numbered
+names that do exist stay clickable. Eight review-boundary cases cover an
+ordinal that would cross into a different action label (`11th result` and
+`eleventh result` after ten `View result` buttons and one `Remove result`),
+an ordinal that stays inside the repeated label (`10th result`), the three
+numbered-list forms (`21st`, `twenty-first`, `twenty first`) next to a
+`Remove result` row, and conflicting ordinals (`not the 11th, the 12th
+result`, `11th or 12th result`).
 
-With the fix, the expected summary is 20 resolved, 6 abstained and 0 wrong
-target. On main before it, the same script reports 2 resolved, 19 abstained
-and 5 wrong target: ordinals past ten are not recognized, and compound
-spoken forms are split, so `twenty-first result` clicks the first result,
-`forty-second result` clicks the second, `ninety-ninth result` clicks the
-ninth, and a missing `twenty-first Avenue` label clicks the first row.
+With the fix, the expected summary is 21 resolved, 13 abstained and 0 wrong
+target. On main before the original fix, the 26-case core set reported 2
+resolved, 19 abstained and 5 wrong target: ordinals past ten are not
+recognized, and compound spoken forms are split, so `twenty-first result`
+clicks the first result, `forty-second result` clicks the second,
+`ninety-ninth result` clicks the ninth, and a missing `twenty-first Avenue`
+label clicks the first row. The added boundary guards catch the three
+follow-up cases found in review: crossing into a different action, compound
+spoken ordinals skipping the numbered-list check, and picking the first of
+two conflicting ordinals.
 
 The cases are synthetic and verify ordinal parsing only. They do not estimate
 grounding accuracy on real accessibility trees.

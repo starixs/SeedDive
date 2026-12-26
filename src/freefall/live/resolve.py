@@ -443,10 +443,13 @@ def words(text: str) -> list[str]:
     return out
 
 
-def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, list[str]]:
-    """Extract (tokens, ordinal, roles, content) supporting both English and Chinese targets."""
+def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, list[str], bool]:
+    """Extract (tokens, ordinal, roles, content, conflicting) supporting English and Chinese targets."""
     toks = _fold_ordinal_tokens(words(target))
-    ordinal = next((value for t in toks if (value := _ordinal_value(t)) is not None), None)
+    ordinals = [value for t in toks if (value := _ordinal_value(t)) is not None]
+    ordinal = ordinals[0] if ordinals else None
+    # "not the 11th, the 12th result" names two different rows; do not pick the first.
+    conflicting = len(set(ordinals)) > 1
     roles: set[str] | None = None
     content: list[str] = []
     for t in toks:
@@ -483,7 +486,7 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
         if m_ord and value is not None:
             ordinal = value
             content = [c for c in content if c not in {"第", "倒数第", "倒数", str(abs(ordinal))}]
-    return toks, ordinal, roles, content
+    return toks, ordinal, roles, content, conflicting
 
 
 @dataclass(frozen=True)
@@ -790,18 +793,20 @@ def _match_ax(
             return _one_point(target, exact or suffix, 1.0 if exact else 0.9)
         if contact:
             return None  # Never fuzzy-match a person's name against a field value or an unrelated label.
-    toks, ordinal, roles, content = _parse_query(target)
+    toks, ordinal, roles, content, conflicting = _parse_query(target)
     # A quoted name may itself contain an ordinal or a role. Parse the
     # request outside the name before deciding which rows to count.
     positional = ordinal is not None and any(t.isascii() and _ordinal_value(t) is not None for t in toks)
     named = _ordinal_name(target, candidates) if positional else None
     if named:
-        toks, ordinal, roles, content = _parse_query(named[0])
+        toks, ordinal, roles, content, conflicting = _parse_query(named[0])
         name = named[1]
         if not name:
             return None
         candidates = [c for c in candidates if name in _normalized_labels(c)]
         content.extend(words(name))
+    if conflicting:
+        return Ambiguous(target)
     # Count the requested control type across client role spellings. A
     # hidden automation ID must not add a row to "7th Download link".
     explicit_role = positional and bool(roles)
@@ -854,6 +859,8 @@ def _match_ax(
         index = len(rows) + ordinal if ordinal < 0 else ordinal - 1
         if not 0 <= index < len(rows):
             return None
+        if content and not _same_action_series(rows[index:] if ordinal < 0 else rows[: index + 1]):
+            return Ambiguous(target)
         return rows[index], best
     if not explicit_role:
         # Prefer the most common role, counting each center once. If no
@@ -872,10 +879,12 @@ def _match_ax(
         if len(leaders) > 1:
             return Ambiguous(target)
         tied = leaders[0]
-    return _at_position(target, tied, ordinal, best)
+    return _at_position(target, tied, ordinal, best, check_actions=bool(content))
 
 
-def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> tuple[dict, float] | Ambiguous | None:
+def _at_position(
+    target: str, tied: list[dict], ordinal: int, score: float, *, check_actions: bool = False
+) -> tuple[dict, float] | Ambiguous | None:
     """Count distinct centers. Each alias must put the requested point in the same position."""
 
     def order(c: dict) -> tuple[int, float]:
@@ -896,6 +905,13 @@ def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> t
     # before this one starts, and every later group must start after it ends.
     # A conflict entirely above or below the requested row is harmless.
     chosen = groups[i]
+    # An ordinal counts one repeated action label. When the requested row
+    # crosses into a different action sharing the noun ("View result" vs
+    # "Remove result"), it is not the same series; decline it.
+    if check_actions:
+        series = [c for group in (groups[i:] if ordinal < 0 else groups[: i + 1]) for c in group]
+        if not _same_action_series(series):
+            return Ambiguous(target)
     first, last = order(chosen[0]), order(chosen[-1])
     if any(order(g[-1]) >= first for g in groups[:i]) or any(order(g[0]) <= last for g in groups[i + 1 :]):
         return Ambiguous(target)
@@ -906,11 +922,25 @@ def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> t
     return min(chosen, key=lambda c: str(c.get("role", ""))), score
 
 
+def _action_shape(name: str) -> str:
+    """Visible label with row ordinals and numbers removed ("11th Result" -> "result")."""
+    text = _ZH_ORDINAL_RE.sub(" ", name.casefold())
+    toks = _fold_ordinal_tokens(words(text))
+    return " ".join(t for t in toks if _ordinal_value(t) is None and not t.isdecimal())
+
+
+def _same_action_series(controls: list[dict]) -> bool:
+    """True when every control can share one visible action label shape."""
+    shapes = [{_action_shape(name) for name in _normalized_labels(c)} for c in controls]
+    return not all(shapes) or bool(set.intersection(*shapes))
+
+
 def _counts_numbered_results(target: str, tied: list[dict]) -> bool | Ambiguous:
     """Keep literal name ranking unless a position is also a row label."""
     phrase = " ".join(target.casefold().split()).rstrip(".!?")
+    phrase = " ".join(_fold_ordinal_tokens(phrase.split()))
     query = re.fullmatch(
-        r"(?:please )?(?:(?:click|tap|press) )?(?:the )?([a-z0-9]+) results?"
+        r"(?:please )?(?:(?:click|tap|press) )?(?:the )?([a-z0-9]+(?:-[a-z0-9]+)?) results?"
         r"(?: link| button)?(?: in the list)?(?: please)?",
         phrase,
     )

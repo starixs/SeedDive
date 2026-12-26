@@ -19,6 +19,18 @@ def avenue_rows() -> list[dict]:
     ]
 
 
+def mixed_action_rows() -> list[dict]:
+    rows = [dict(role="AXButton", title="View result", x=10, y=20 + i * 24, w=80, h=20) for i in range(10)]
+    rows.append(dict(role="AXButton", title="Remove result", x=10, y=20 + 10 * 24, w=80, h=20))
+    return rows
+
+
+def numbered_with_remove_rows() -> list[dict]:
+    controls = rows(20, "Result")
+    controls.append(dict(role="AXLink", title="Remove result", x=10, y=20 + 20 * 24, w=80, h=20))
+    return controls
+
+
 def cases() -> list[dict]:
     literal_rows = avenue_rows()
     literal_rows[2]["title"] = "25TH   Avenue"
@@ -51,6 +63,24 @@ def cases() -> list[dict]:
         dict(id="literal-numbered-name", query="25th Avenue", controls=literal_rows, expected=2),
         dict(id="missing-spoken-name", query="twenty-first Avenue", controls=avenue_rows(), expected=None),
         dict(id="literal-spoken-name", query="twenty-first Avenue", controls=spoken_literal_rows, expected=2),
+        dict(id="mixed-action-crosses", query="11th result", controls=mixed_action_rows(), expected=None),
+        dict(id="mixed-action-crosses-spoken", query="eleventh result", controls=mixed_action_rows(), expected=None),
+        dict(id="mixed-action-stays", query="10th result", controls=mixed_action_rows(), expected=9),
+        dict(id="numbered-remove-21st", query="21st result", controls=numbered_with_remove_rows(), expected=None),
+        dict(
+            id="numbered-remove-compound-hyphen",
+            query="twenty-first result",
+            controls=numbered_with_remove_rows(),
+            expected=None,
+        ),
+        dict(
+            id="numbered-remove-compound-space",
+            query="twenty first result",
+            controls=numbered_with_remove_rows(),
+            expected=None,
+        ),
+        dict(id="conflicting-comma", query="not the 11th, the 12th result", controls=rows(40), expected=None),
+        dict(id="conflicting-or", query="11th or 12th result", controls=rows(40), expected=None),
     ]
 
 

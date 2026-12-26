@@ -236,6 +236,44 @@ def test_a_numbered_result_list_can_mix_words_digits_and_numeric_suffixes():
 
 
 @pytest.mark.parametrize(
+    "query, controls",
+    [
+        (
+            "11th result",
+            [button("View result", y=i * 20) for i in range(10)] + [button("Remove result", y=200)],
+        ),
+        (
+            "eleventh result",
+            [button("View result", y=i * 20) for i in range(10)] + [button("Remove result", y=200)],
+        ),
+        (
+            "twenty first result",
+            [dict(button(f"Result {i}", y=i * 20), role="AXLink") for i in range(1, 21)]
+            + [dict(button("Remove result", y=420), role="AXLink")],
+        ),
+        (
+            "not the 11th, the 12th result",
+            [dict(button(f"Result {i}", y=i * 20), role="AXLink") for i in range(1, 41)],
+        ),
+        (
+            "11th or 12th result",
+            [dict(button(f"Result {i}", y=i * 20), role="AXLink") for i in range(1, 41)],
+        ),
+    ],
+)
+def test_conflicting_or_mixed_action_ordinals_clarify_without_input(query, controls):
+    async def run():
+        agent = make_agent(controls)
+        assert (await agent.tool_find(query))["clarify"]
+        assert (await agent.tool_act(f'click @"{query}"'))["clarify"]
+        assert not agent.refs and not agent.decider.calls
+        agent.resolver.grounder.locate.assert_not_awaited()
+        agent.s.live_act.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
     "query,controls",
     [
         ("first result", [button("Delete result"), button("Delete result")]),
