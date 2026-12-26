@@ -1,7 +1,11 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = id => document.getElementById(id);
-const panel = action => invoke("panel", {action});
+let live=null;
+const panel = action => {
+  if(action==="stop")live?.cancelIdleResume();
+  return invoke("panel", {action});
+};
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
 const onDevice=p=>p.speech==="local"||p.speech==="local-live";
@@ -2078,7 +2082,6 @@ function island(){
     $("mic").title=gateway?"开始连续语音 · "+(onDevice(p)?"本机转写 + 锐识任务":"锐识网关")+check:"开始语音转写";
     say(gateway?"连续语音":"随时听候",destination(p));
   }
-  let live=null;
   async function liveCall(p){
     edit(false);
     let gateway=true;
@@ -2228,15 +2231,33 @@ function island(){
       if(connected)signal.update();
       return true;
     }
+    // live_audio only queues the command. Wait for this stream's pause before opening another track.
+    let pendingIdlePause=null;
+    function cancelIdleResume(){
+      pendingIdlePause=null;
+      pausedByIdleSilence=call.pausedByIdleSilence=false;
+    }
+    function finishIdlePause(){
+      if(!pendingIdlePause?.confirmed||togglingMic)return;
+      const {resume}=pendingIdlePause;
+      pendingIdlePause=null;
+      if(resume&&muted&&pausedByIdleSilence)toggleMute();
+    }
     async function toggleMute(opts={}){
       const byIdleSilence=Boolean(opts?.byIdleSilence);
-      if(!current()||!connected||togglingMic)return;
+      if(!current()||!connected)return;
+      if(pendingIdlePause){
+        if(!byIdleSilence)pendingIdlePause.resume=true;
+        return;
+      }
+      if(togglingMic)return;
       togglingMic=true;
       try{
         if(!muted){
           clearIdlePauseTimer();
           muted=true;
           pausedByIdleSilence=byIdleSilence;
+          if(byIdleSilence)pendingIdlePause={confirmed:false,resume:false};
           call.muted=true;
           call.pausedByIdleSilence=pausedByIdleSilence;
           stopMicCapture();
@@ -2244,6 +2265,7 @@ function island(){
           try{
             await invoke("live_audio",{stream:id,active:false});
           }catch(e){
+            cancelIdleResume();
             if(current())say("暂停收音失败",String(e),"failure_visible");
             return;
           }
@@ -2279,6 +2301,7 @@ function island(){
           if(current()&&connected&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听","直接说出指令即可");
         }
       }catch(e){
+        cancelIdleResume();
         clearIdlePauseTimer();
         muted=true;
         call.muted=true;
@@ -2287,13 +2310,15 @@ function island(){
         if(current())say("麦克风暂不可用",String(e),"failure_visible");
       }finally{
         togglingMic=false;
+        finishIdlePause();
       }
     }
-    const call={close,gateway,toggleMute,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
+    const call={close,gateway,toggleMute,cancelIdleResume,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
     function close(finished=false){
       // Permission and listener registration can resolve after Stop, even during a new call.
       clearIdlePauseTimer();
-      connected=false;muted=false;pausedByIdleSilence=false;unlisten?.();unlisten=null;
+      cancelIdleResume();
+      connected=false;muted=false;unlisten?.();unlisten=null;
       stopMicCapture();
       if(live!==call)return;
       call.connected=false;call.muted=false;call.pausedByIdleSilence=false;
@@ -2306,7 +2331,7 @@ function island(){
       else{$("mic").disabled=true;}
     }
     function receive({payload:m}){
-      if(!current()||m.stream!==id)return;
+      if(!current()||live!==call||m.stream!==id)return;
       if(m.kind==="route"){
         gateway=m.hosted!==true;
         live.gateway=gateway;
@@ -2317,12 +2342,14 @@ function island(){
         syncMicButton();
         signal?.update();
         if(connected&&!muted){voiceSignal("listening");scheduleIdlePause(true);}
-        else if(!connected){clearIdlePauseTimer();voiceSignal("loading");}
+        else if(!connected){cancelIdleResume();clearIdlePauseTimer();voiceSignal("loading");}
         if(connected&&!muted&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
         else if(!connected){stopSpeech();reply="";flush();}
       }else if(m.kind==="audio_paused"){
+        if(pendingIdlePause&&!m.paused&&!m.error)return;
         muted=Boolean(m.paused);
-        if(!muted)pausedByIdleSilence=false;
+        if(m.error||!muted)cancelIdleResume();
+        else if(pendingIdlePause)pendingIdlePause.confirmed=true;
         live.muted=muted;
         live.pausedByIdleSilence=pausedByIdleSilence;
         if(muted){clearIdlePauseTimer();stopMicCapture();}
@@ -2333,6 +2360,7 @@ function island(){
         }
         syncMicButton();
         if(m.error)say("未恢复收音",m.error,"failure_visible");
+        else finishIdlePause();
       }else if(m.kind==="review"&&!gateway&&connected){
         clearIdlePauseTimer();
         say("正在复查","已收到操作回执，正在核对新画面");
@@ -2387,6 +2415,7 @@ function island(){
       }else if(m.kind==="voice_error"){
         say("文字已返回，播报失败",m.text);
       }else if(m.kind==="turn_error"){
+        if(pendingIdlePause)pendingIdlePause.resume=false;
         clearChoices();
         stopSpeech();reply="";
         live.hearing=false;live.before=null;
@@ -2577,6 +2606,7 @@ function island(){
   listen("input",openInput);
   listen("voice-toggle",async ()=>{
     if(live){
+      if(live.connected&&live.muted&&live.pausedByIdleSilence)return live.toggleMute();
       panel("stop");
       return;
     }

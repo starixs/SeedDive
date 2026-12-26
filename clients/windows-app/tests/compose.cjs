@@ -278,13 +278,15 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       return el;
     };
     const events={}, ids={}, tasks=[], liveTexts=[], liveAudio=[], panelCalls=[];
+    const timers=new Map();
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
     const openedMics=[], pcmFrames=[];
     let capture;
     vm.runInNewContext(src,{
-      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      crypto:require("node:crypto"),requestAnimationFrame(){},
+      setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
       window:{__TAURI__:{
         core:{invoke(name,payload){
           if(name==="official_build")return {then(fn){fn(true);}};
@@ -333,8 +335,9 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.choices.hidden,true);
 
     // Continuous live voice: question shows choices, trusted click calls live_text, voice understood clears choices.
-    nextReply=()=>new Promise(()=>{});
-    ids.mic.onclick({isTrusted:true});
+    let finishCall;
+    nextReply=()=>new Promise(resolve=>{finishCall=resolve;});
+    const firstCall=ids.mic.onclick({isTrusted:true});
     await new Promise(resolve=>setImmediate(resolve));
     const liveStream=tasks.at(-1).stream;
     events.live({payload:{stream:liveStream,kind:"state",on:true}});
@@ -390,14 +393,67 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(pcmFrames.length,beforeResume+2);
     assert.deepEqual(pcmFrames[beforeResume],Buffer.alloc(960),"no old samples after mute");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream:liveStream,active:false},{stream:liveStream,active:true}]));
+    // The shortcut advertised after idle silence resumes this call, without stopping or starting a task.
+    const pauseReply=(paused,stream=liveStream)=>events.live({payload:{stream,kind:"audio_paused",paused}});
+    async function expireIdle(){
+      const idle=[...timers].filter(([,ms])=>ms===5*60*1000);
+      assert.equal(idle.length,1);
+      const expire=idle[0][0];
+      timers.delete(expire);
+      expire();
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(openedMics.at(-1).track.readyState,"ended");
+      assert.match(ids.caption.lastElementChild.textContent,/左 Shift \+ Z.*恢复/);
+    }
+    for(const early of [false,true]){
+      await expireIdle();
+      const count=openedMics.length;
+      if(!early)pauseReply(true);
+      await events["voice-toggle"]();
+      if(early){
+        pauseReply(true,"other-stream");
+        await events["voice-toggle"]();
+        assert.equal(openedMics.length,count,"wait for this stream's pause even on repeated shortcuts");
+        assert.equal(liveAudio.at(-1).active,false);
+        pauseReply(true);
+        await new Promise(resolve=>setImmediate(resolve));
+      }
+      pauseReply(false);
+      assert.equal(openedMics.filter(m=>m.track.readyState==="live").length,1,"late pause must not stop the resumed track");
+      assert.equal(openedMics.length,count+1);
+      assert.equal(panelCalls.filter(x=>x?.action==="stop").length,stopsBeforeMute);
+      assert.equal(tasks.filter(t=>t.op==="live").length,1);
+      assert.deepEqual(liveAudio.slice(-2).map(({stream,active})=>[stream,active]),[[liveStream,false],[liveStream,true]]);
+      assert.equal([...timers.values()].filter(ms=>ms===5*60*1000).length,1);
+    }
     // Backend audio_paused(paused: true, error) stops hardware mic track and shows error without cancelling live.
     events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,error:"恢复收音失败，当前任务继续执行。"}});
-    assert.equal(openedMics[1].track.readyState,"ended","backend audio_paused(true) must stop hardware mic track");
+    assert.equal(openedMics.at(-1).track.readyState,"ended","backend audio_paused(true) must stop hardware mic track");
     assert.equal(ids.voiceSignal.dataset.phase,"idle");
     // Step progress while muted displays muted status instead of barge-in hint.
     events.progress({payload:{event:"step",verb:"click"}});
     assert.equal(ids.caption.firstElementChild.textContent,"执行中");
     assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
+    await events["voice-toggle"]();
+    assert.equal(panelCalls.filter(x=>x?.action==="stop").length,stopsBeforeMute+1,"non-idle pause keeps stop behavior");
+    assert.equal(openedMics.length,4);
+    finishCall();
+    await firstCall;
+
+    // Stop must cancel the queued resume even before the native cancel event arrives.
+    const secondCall=ids.mic.onclick({isTrusted:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    const stream=tasks.at(-1).stream;
+    events.live({payload:{stream,kind:"state",on:true}});
+    await expireIdle();
+    await events["voice-toggle"]();
+    ids.stop.onclick();
+    pauseReply(true,stream);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(openedMics.length,5,"a pause acknowledgement after stop must not reopen the mic");
+    assert.equal(liveAudio.at(-1).active,false);
+    finishCall();
+    await secondCall;
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
   {
