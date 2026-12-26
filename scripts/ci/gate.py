@@ -3,6 +3,7 @@
 
     python3 scripts/ci/gate.py pins [--out FILE]   every Python dependency is pinned exactly;
                                                    writes them (markers dropped) for pip-audit
+    python3 scripts/ci/gate.py audit-pins FILE CMD run CMD on every pin without duplicate project names in a batch
     python3 scripts/ci/gate.py leaks               no machine paths or personal emails in tracked text files
     python3 scripts/ci/gate.py conflicts           no merge conflict markers in any tracked text file
     python3 scripts/ci/gate.py workflows           workflow policy: no pull_request_target, actions
@@ -19,6 +20,7 @@ import fnmatch
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -49,6 +51,35 @@ def pins(out: Path | None) -> list[str]:
     if out and not problems:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("".join(line + "\n" for line in sorted(lines, key=str.lower)), encoding="utf-8")
+    return problems
+
+
+def audit_pins(path: Path, auditor: list[str]) -> list[str]:
+    """Check all versions, with one pin per normalized project in each pip-audit call."""
+    batches: list[dict[str, str]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        pin = PIN.fullmatch(line)
+        if not pin:
+            return ["not an exact dependency pin"]
+        name = re.sub(r"[-_.]+", "-", pin[1]).lower()
+        for batch in batches:
+            if name not in batch:
+                batch[name] = line
+                break
+        else:
+            batches.append({name: line})
+    if not batches or not auditor:
+        return ["expected at least one pin and an audit command"]
+
+    problems = []
+    with tempfile.TemporaryDirectory(prefix="stardive-pins-") as folder:
+        for i, batch in enumerate(batches, 1):
+            file = Path(folder) / f"pins-{i}.txt"
+            file.write_text("".join(pin + "\n" for pin in batch.values()), encoding="utf-8")
+            print(f"Auditing batch {i}/{len(batches)} ({len(batch)} pins)", flush=True)
+            result = subprocess.run([*auditor, "-r", str(file)], check=False)
+            if result.returncode:
+                problems.append(f"audit failed for batch {i} (exit {result.returncode})")
     return problems
 
 
@@ -243,6 +274,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pins")
     p.add_argument("--out", type=Path)
+    audit = sub.add_parser("audit-pins")
+    audit.add_argument("path", type=Path)
+    audit.add_argument("auditor", nargs=argparse.REMAINDER)
     sub.add_parser("leaks")
     sub.add_parser("conflicts")
     sub.add_parser("workflows")
@@ -250,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "pins":
         problems = pins(args.out)
+    elif args.cmd == "audit-pins":
+        problems = audit_pins(args.path, args.auditor)
     elif args.cmd == "leaks":
         problems = leaks()
     elif args.cmd == "conflicts":

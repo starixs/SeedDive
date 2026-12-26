@@ -94,6 +94,38 @@ def test_every_python_dependency_is_pinned_exactly(gate, tmp_path):
     assert lines and all("==" in line and ";" not in line for line in lines)
 
 
+@pytest.mark.parametrize("failed_batch", [None, 0, 1])
+def test_audit_keeps_every_platform_pin_and_propagates_any_failure(gate, tmp_path, monkeypatch, failed_batch):
+    # pip-audit rejects multiple versions of a package in one invocation,
+    # even when their original Python/platform markers never overlap.
+    pins = tmp_path / "pins.txt"
+    expected = ["Demo_Lib==1.2", "demo-lib==2.0", "other==3.0", "numpy==2.4.6", "numpy==2.5.5"]
+    pins.write_text("\n".join(expected) + "\n", encoding="utf-8")
+    audit = ["pip-audit", "--strict", "--progress-spinner", "off", "--no-deps", "--disable-pip"]
+    invocations = []
+
+    def run(argv, **kwargs):
+        assert argv[:-2] == audit and argv[-2] == "-r"
+        lines = Path(argv[-1]).read_text(encoding="utf-8").splitlines()
+        names = [line.partition("==")[0].lower().replace("_", "-") for line in lines]
+        assert len(names) == len(set(names))
+        invocations.append(lines)
+        return subprocess.CompletedProcess(argv, int(failed_batch == len(invocations) - 1))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert gate.main(["audit-pins", str(pins), *audit]) == int(failed_batch is not None)
+    assert len(invocations) == 2
+    assert sorted(line for batch in invocations for line in batch) == sorted(expected)
+
+
+@pytest.mark.parametrize("contents", ["", "unpinned>=1\n"])
+def test_audit_refuses_empty_or_invalid_input(gate, tmp_path, monkeypatch, contents):
+    pins = tmp_path / "pins.txt"
+    pins.write_text(contents, encoding="utf-8")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected audit"))
+    assert gate.main(["audit-pins", str(pins), "pip-audit", "--strict"]) != 0
+
+
 def test_leak_patterns(gate):
     home = "/" + "Users/" + "someone/project"
     assert gate.MACHINE_PATH.search(home)
