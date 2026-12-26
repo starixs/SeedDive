@@ -2374,7 +2374,8 @@ class QwenDirectLiveAgent:
         if delay_s <= 0:
             return not (self._cancel_event.is_set() or self._closed or self._memory_revoked)
         try:
-            await asyncio.wait_for(self._cancel_event.wait(), timeout=delay_s)
+            async with asyncio.timeout(delay_s):
+                await self._cancel_event.wait()
             return False
         except TimeoutError:
             return not (self._cancel_event.is_set() or self._closed or self._memory_revoked)

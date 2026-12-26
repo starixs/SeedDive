@@ -185,6 +185,38 @@ def test_reject_unsupported_bad_params_and_input_leaks(line):
     assert parse_dsl_line(line) is None
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        'type "unclosed',
+        "输入 “没有结束",
+        'type "quoted" inside the input field',
+        'type "quoted" then press Return',
+        'type "quoted" and click Submit',
+        'type "quoted" 到搜索框',
+        "type 'can't stop' into a text field",
+        "type “quoted”，然后按回车",
+    ],
+)
+def test_leading_quote_is_not_a_fallback_for_prose_or_broken_literals(invalid):
+    assert parse_dsl_line(invalid) is None
+
+
+def test_streamed_unclosed_type_does_not_execute_following_commands():
+    from freefall.skydive.dsl import DSLStreamParser
+
+    parser = DSLStreamParser()
+    events = []
+    for chunk in ("ty", "pe “abc", "\nclick 100 200\n", "type still inside”\n", "done ok\n"):
+        events.extend(parser.feed(chunk))
+    events.extend(parser.finish())
+    assert [e.command.verb for e in events if e.kind == "ready"] == ["done"]
+    assert any(e.verb == "type" and e.kind == "cancelled" for e in events)
+    assert parse_dsl_line('type "hello" world').args == {"text": '"hello" world'}
+    assert parse_dsl_line("type 'can't stop'").args == {"text": "'can't stop'"}
+    assert parse_dsl_line('type "type into the search box"').args == {"text": "type into the search box"}
+
+
 def test_unclosed_quote_never_leaks_following_lines_as_click_or_type():
     assert parse_dsl_text(
         'callout 420 280 tone=warn "第一行说明\nclick 500 500\ntype secret"\nbox 100 200 300 40 "安全标注"\n'

@@ -126,6 +126,10 @@ _KEY_COMBO_RE = re.compile(r"(?:\+|[^\s+]+(?:\s*\+\s*(?:\+|[^\s+]+))*)")
 _OPTION_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 _TRAILING_GRID_NOTE_RE = re.compile(r"\s+(?:on\s+0[-–]1000\s+grid\.?|in\s+normalized\s+coords\.?)$", re.I)
 _UNSUPPORTED_OVERLAY_FLAGS = frozenset({"keep", "straight"})
+_TYPE_INSTRUCTION_TAIL = re.compile(
+    r"^(?:(?:in|into|inside|on|onto|to|at|then|and|followed\s+by)\b|到|至|在|再按|然后|并且?)",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -223,9 +227,10 @@ def _is_apostrophe(s: str, i: int, active: str | None) -> bool:
     )
 
 
-def _scan_quote_state(line: str, active: str | None = None) -> str | None:
-    """Advance quote state across one line, skipping escapes and apostrophes."""
+def _scan_quotes(line: str, active: str | None = None) -> tuple[str | None, int | None]:
+    """Return the open quote and the end of the first complete quoted span."""
     s = line.translate(_SMART)
+    first_end = None
     i = 0
     while i < len(s):
         ch = s[i]
@@ -234,11 +239,17 @@ def _scan_quote_state(line: str, active: str | None = None) -> str | None:
                 i += 2
                 continue
             if ch == active and not (ch == "'" and _is_apostrophe(s, i, active)):
+                if first_end is None:
+                    first_end = i + 1
                 active = None
         elif ch == '"' or (ch == "'" and not _is_apostrophe(s, i, active)):
             active = ch
         i += 1
-    return active
+    return active, first_end
+
+
+def _scan_quote_state(line: str, active: str | None = None) -> str | None:
+    return _scan_quotes(line, active)[0]
 
 
 def _parse_overlay_tail(
@@ -444,9 +455,15 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             parsed_q = _parse_single_quoted(rest)
             if parsed_q is not None:
                 text = parsed_q
-            elif verb_word[:1].isupper():
-                text = ""
             else:
+                # Lowercase type accepts literal leading quotes and apostrophes.
+                # A quoted payload followed by instructions about its target
+                # is ambiguous: never type the instructions into the field.
+                active, end = _scan_quotes(rest)
+                if verb_word[:1].isupper() or active is not None or end is None:
+                    return None
+                if _TYPE_INSTRUCTION_TAIL.match(rest[end:].lstrip(" \t,，;；")):
+                    return None
                 text = rest
         else:
             text = "" if verb_word[:1].isupper() else rest
