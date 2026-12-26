@@ -1287,8 +1287,9 @@ class QwenDirectLiveAgent:
             writer.add_done_callback(pending_writes.discard)
         self._closed = True
         stopping = self.cancel_tools()
-        if self._revoke_close_task is not None and not self._revoke_close_task.done():
-            stopping.append(self._revoke_close_task)
+        # Rapid revocations may have detached more than one socket. Each
+        # close has its own deadline and the waits run concurrently.
+        stopping.extend(task for task in self._revoke_tasks if not task.done())
         if self._worker is not None and not self._worker.done():
             self._queue.put_nowait(("shutdown", None))
             stopping.append(self._worker)
@@ -1885,14 +1886,9 @@ class QwenDirectLiveAgent:
         if isinstance(self.adapter, QwenRealtimeAdapter):
             detached_ws = self.adapter.detach_socket(abort=True, preserve_goal=False)
             if detached_ws is not None:
-
-                async def _close_detached(ws=detached_ws) -> None:
-                    with suppress(Exception):
-                        await ws.close()
-
                 with suppress(RuntimeError):
                     loop = asyncio.get_running_loop()
-                    task = loop.create_task(_close_detached())
+                    task = loop.create_task(self.adapter.close_detached_socket(detached_ws))
                     self._revoke_close_task = task
                     self._revoke_tasks.add(task)
                     task.add_done_callback(self._revoke_tasks.discard)
