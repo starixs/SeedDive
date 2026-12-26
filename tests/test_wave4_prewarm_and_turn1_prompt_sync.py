@@ -7,6 +7,8 @@ import base64
 from unittest.mock import AsyncMock
 
 import pytest
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 from freefall.skydive.adapters import qwen_realtime as wire
 from freefall.skydive.context import ContextManager
@@ -156,16 +158,18 @@ def test_turn1_prompt_sync_fails_closed_when_socket_retired_during_clear(monkeyp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("settled", [False, True])
 @pytest.mark.parametrize(
     "exc_factory,expected_type",
     [
         (lambda: wire.HostedError("锐识积分不足，请充值后恢复监听。"), wire.HostedError),
         (lambda: ConnectionError("dial reset"), ConnectionError),
         (lambda: TimeoutError("dial timed out"), wire.ProviderError),
+        (lambda: ConnectionClosedError(Close(4422, ""), None, None), wire.ProviderError),
     ],
 )
 def test_same_utterance_wire_epoch_handoff_propagates_prewarm_failure_without_double_dial(
-    monkeypatch, exc_factory, expected_type
+    monkeypatch, exc_factory, expected_type, settled
 ):
     async def run():
         started = asyncio.Event()
@@ -187,6 +191,13 @@ def test_same_utterance_wire_epoch_handoff_propagates_prewarm_failure_without_do
             # Matches QwenDuplex: _prewarm(wire_epoch=0, uid=1) followed by send(wire_epoch=1, uid=1).
             transport.prewarm(0, 1)
             await asyncio.wait_for(started.wait(), 2)
+
+            if settled:
+                release_fail.set()
+                async with asyncio.timeout(2):
+                    while transport._warmup is not None:
+                        await asyncio.sleep(0)
+                assert transport.can_prewarm
 
             await transport.send(1, 1, 0, SECOND)
             commit_task = asyncio.create_task(transport.commit(1, 1, audio_pcm=SECOND))
