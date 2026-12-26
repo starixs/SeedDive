@@ -404,7 +404,13 @@ final class AppState: ObservableObject {
     private var inFlightFunnelStages = Set<String>()
 
     var showsStarterCards: Bool {
-        onboarded && !firstLook && usesRaixis && !starterCardsDismissed && completedUserTaskCount < 3
+        guard onboarded, !firstLook, usesRaixis, !starterCardsDismissed,
+              completedUserTaskCount < 3,
+              case .signedIn(let profile) = raixisStatus,
+              profile.onboardingUnlock?.isActive == true || profile.timedCredits > 0,
+              (profile.onboardingUnlock?.totalValidCalls ?? 0) < 3
+        else { return false }
+        return true
     }
 
     func dismissStarterCards() {
