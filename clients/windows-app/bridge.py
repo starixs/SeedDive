@@ -1960,11 +1960,14 @@ class Task:
                     expired.set()
                     self.client.kill()
 
-            timer = threading.Timer(345 if self.live_id else 220, expire)
+            # Continuous live sessions no longer impose a 5-minute total-duration cutoff;
+            # idle silence is handled by auto-pausing listening in the UI (matching macOS).
+            timer = None if self.live_id else threading.Timer(220, expire)
             startup = threading.Timer(25, self.expire_live_start) if self.live_id else None
             if startup:
                 startup.start()
-            timer.start()
+            if timer:
+                timer.start()
             try:
                 lines_out = []
                 for raw in self.client.stdout:
@@ -1978,7 +1981,8 @@ class Task:
             finally:
                 if startup:
                     startup.cancel()
-                timer.cancel()
+                if timer:
+                    timer.cancel()
             self.live_ready = False
             self.service.kill()
             reader.join(timeout=1)
