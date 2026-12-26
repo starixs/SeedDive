@@ -112,6 +112,7 @@ from ..skydive.vision import (
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
     logical_to_norm,
+    passthrough_jpeg,
     remap_dsl_command_from_crop,
     scale_frame,
 )
@@ -3676,19 +3677,40 @@ class QwenDirectLiveAgent:
                     display, region, point = speech_cursor
                     if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
                         marker = point
-                scaled: ScaledFrame = await self._run_vision(
-                    scale_frame,
-                    raw_frame.jpeg,
-                    cursor_norm=marker,
-                    # The session clock timestamps receipt of this exact image.
-                    # Keep wait credit and interruption ordering on the monotonic clock.
-                    frame_ts=raw_frame.t,
-                    seq=raw_frame.seq,
-                    tier=next_tier,
-                    budget_tokens=budget,
-                    max_bytes=REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None,
-                    crop_focus_norm=step_focus,
-                )
+                # Session already validated the JPEG and measured its dimensions.
+                max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
+                scaled: ScaledFrame | None = None
+                if step_focus is None:
+                    scaled = passthrough_jpeg(
+                        raw_frame.jpeg,
+                        raw_frame.width,
+                        raw_frame.height,
+                        frame_ts=raw_frame.t,
+                        seq=raw_frame.seq,
+                        tier=next_tier,
+                        budget_tokens=budget,
+                        max_bytes=max_bytes,
+                    )
+                if scaled is None:
+                    scaled = await self._run_vision(
+                        scale_frame,
+                        raw_frame.jpeg,
+                        cursor_norm=marker,
+                        # The session clock timestamps receipt of this exact image.
+                        # Keep wait credit and interruption ordering on the monotonic clock.
+                        frame_ts=raw_frame.t,
+                        seq=raw_frame.seq,
+                        tier=next_tier,
+                        budget_tokens=budget,
+                        max_bytes=max_bytes,
+                        crop_focus_norm=step_focus,
+                    )
+                    if reason := self._turn_block_reason(turn_authority):
+                        if reason != "cancelled":
+                            outcome = "error"
+                            turn_err = reason
+                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                        break
                 step_crop_box = scaled.crop_box
                 step_crop_src_dim = (scaled.src_width, scaled.src_height)
                 step_remapped_lines: list[str] = []
@@ -4802,6 +4824,39 @@ class QwenDirectLiveAgent:
                 changed = latest
         return True, fg_key, changed
 
+    def _inspect_at_limit(self, frame: Frame, edge: int) -> bool:
+        """Can a fresh capture succeed without increasing the long edge?"""
+        from ..skydive.vision import TILE_SIZE
+
+        if edge >= INSPECT_CAPTURE_MAX_EDGE:
+            return True
+        region = frame.meta.get("region")
+        if region is None:
+            region = shared_frame_bounds(self.s, frame)
+        scale = frame.meta.get("scale")
+        if (
+            isinstance(region, list)
+            and len(region) == 4
+            and all(type(v) in (int, float) and abs(v) < 1e8 for v in region)
+            and min(region[2:]) > 0
+            and type(scale) in (int, float)
+            and 0 < scale < 1e8
+        ):
+            # Mapping.alignedFrameSize truncates physical pixels before tiling.
+            phys_edge = max(int(region[2] * scale), int(region[3] * scale))
+            return phys_edge <= edge
+
+        # Without source bounds, a downscaled cruise can be shorter than the
+        # legacy capture cap. Mapping.alignedFrameSize uses at least 88% of
+        # the tile budget (rounded down) when shrinking a large screen.
+        tiles = (frame.width // TILE_SIZE) * (frame.height // TILE_SIZE)
+        cruise = (
+            frame.width % TILE_SIZE == 0
+            and frame.height % TILE_SIZE == 0
+            and int(CRUISE_TOKEN_BUDGET * 0.88) <= tiles <= CRUISE_TOKEN_BUDGET
+        )
+        return edge < Config.max_edge and not cruise
+
     async def _request_inspect_frame(
         self,
         prev_frame: Frame,
@@ -4821,14 +4876,13 @@ class QwenDirectLiveAgent:
         self.stats["hires_requests"] += 1
         await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE)
         prev_edge = max(prev_frame.width, prev_frame.height)
+        at_limit = self._inspect_at_limit(prev_frame, prev_edge)
         wait_task = asyncio.create_task(
             self.s.ring.wait_for(
                 lambda f: (
                     f.seq > prev_frame.seq
                     and f.meta.get("meta_received")
-                    and (
-                        prev_edge < 1280 or prev_edge >= INSPECT_CAPTURE_MAX_EDGE or max(f.width, f.height) > prev_edge
-                    )
+                    and (at_limit or max(f.width, f.height) > prev_edge)
                 ),
                 INSPECT_FRAME_WAIT_S,
             )
