@@ -791,6 +791,8 @@ class QwenDirectLiveAgent:
         audio_eval: AudioEvalLog | None = None,
         audio_gate: AudioGate | None = None,
         local_transcriber: local_speech.LocalTranscription | None = None,
+        eou_default_silence_ms: int = 600,
+        eou_speculate_without_probe: bool = False,
     ) -> None:
         self.s = session
         self.spec = spec
@@ -922,7 +924,15 @@ class QwenDirectLiveAgent:
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
         self.duplex = (
-            QwenDuplex(self, self.speaker_lock, audio_gate, local_transcriber, audio_eval)
+            QwenDuplex(
+                self,
+                self.speaker_lock,
+                audio_gate,
+                local_transcriber,
+                audio_eval,
+                eou_default_silence_ms=eou_default_silence_ms,
+                eou_speculate_without_probe=eou_speculate_without_probe,
+            )
             if isinstance(self.adapter, QwenRealtimeAdapter)
             else None
         )
@@ -2805,17 +2815,15 @@ class QwenDirectLiveAgent:
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
     ) -> bool:
         """Emit overlay marks. Clients with `ink.norm1000` receive 0..1000 directly."""
+        norm_ink = "ink.norm1000" in getattr(self.s, "capabilities", ())
         if cmd.verb == "clear":
             self._streaming_ink_active = False
             cleared = await self.s.emit("ink.draw", shape="clear", params={})
-            return self.s.platform != "windows" or cleared is True
+            return norm_ink or self.s.platform != "windows" or cleared is True
         if self.s.frame_hold(frame) is not None:
             return False
         args = cmd.args
         explicit_color = resolve_overlay_color(cmd)
-        norm_ink = getattr(self.s, "platform", None) != "windows" and "ink.norm1000" in getattr(
-            self.s, "capabilities", ()
-        )
 
         def xy(x: int, y: int) -> tuple[int, int]:
             if norm_ink:
@@ -2823,7 +2831,7 @@ class QwenDirectLiveAgent:
             return round(x * frame.width / 1000), round(y * frame.height / 1000)
 
         async def emit(shape: str, **params: Any) -> bool:
-            if getattr(self.s, "platform", None) == "windows":
+            if getattr(self.s, "platform", None) == "windows" and not norm_ink:
                 if explicit_color:
                     params["color"] = explicit_color
                 if shape == "text" and (preview or self._ink_preview is not None):
@@ -2835,9 +2843,12 @@ class QwenDirectLiveAgent:
                 color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
                 if norm_ink:
                     wire_ts = self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts)
+                    wire_params = dict(params)
+                    if shape == "text" and (preview or self._ink_preview is not None):
+                        wire_params["id"] = f"live-{self._ink_line}"
                     ink_kwargs: dict[str, Any] = {
                         "shape": shape,
-                        "params": params,
+                        "params": wire_params,
                         "frame_seq": frame.seq,
                         "coord_space": "norm_1000",
                         "epoch": self._interrupt_seq,

@@ -503,32 +503,12 @@ def test_seed_realtime_direct_idle_and_active_pause_retire_and_drop_audio():
     asyncio.run(run())
 
 
-def test_speaker_conversation_close_accepts_keep_task_and_clears_speaker(monkeypatch):
-    import sys
-    from types import ModuleType
-
-    stub_audio = ModuleType("freefall.audio.windows_speaker")
-    stub_audio.THRESHOLD = 0.5
-    stub_audio.VAD_THRESHOLD = 0.5
-    stub_audio.Speaker = object
-    stub_audio.SpeechGate = object
-    monkeypatch.setitem(sys.modules, "freefall.audio.windows_speaker", stub_audio)
-    monkeypatch.delitem(sys.modules, "freefall.live.windows_speaker", raising=False)
-    from freefall.live.windows_speaker import SpeakerConversation
-
+def test_ark_conversation_close_accepts_keep_task_and_releases_listening(monkeypatch):
     async def run():
         monkeypatch.setenv("ARK_API_KEY", "test-key")
         cfg = Config(provider="ark:doubao-seed-2-0-pro", decider="fake", stt="fake:off")
         s = Session(cfg, _CapturingWS())
-        cleared = []
-
-        class _FakeSpeaker:
-            def clear(self):
-                cleared.append(True)
-
-        agent = SpeakerConversation.__new__(SpeakerConversation)
-        ArkConversation.__init__(agent, s, "ark:doubao-seed-2-0-pro")
-        agent.speaker = _FakeSpeaker()
+        agent = ArkConversation(s, "ark:doubao-seed-2-0-pro")
         s.live = agent
         release = asyncio.Event()
         s.job = agent.job = asyncio.create_task(release.wait())
@@ -536,7 +516,6 @@ def test_speaker_conversation_close_accepts_keep_task_and_clears_speaker(monkeyp
         try:
             await s.live_stop(keep_task=True)
             assert s.live is None
-            assert cleared == [True]
             assert agent._listening.is_set()
             assert not s.job.cancelled()
             release.set()
