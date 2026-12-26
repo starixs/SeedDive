@@ -152,18 +152,176 @@ def test_distinct_unresponsive_points_do_not_report_a_repeated_button():
     assert "同一区域" not in progress.limit_message(f"stall:{verdict.halt_reason}")
 
 
-@pytest.mark.parametrize("case", ["animation", "stale_target", "stale_context"])
+def _unverified_click(progress, point, size, before, after):
+    zone = progress.observe_click(
+        parse_dsl_line(f"click {point[0]} {point[1]}"),
+        frame_jpeg=before,
+        frame_w=size[0],
+        frame_h=size[1],
+        receipt="dispatched_no_visual_change",
+        failed=False,
+        after_jpeg=after,
+    )
+    verdict = progress.evaluate_step(
+        verbs=["click"],
+        receipts=["click->dispatched_no_visual_change"],
+        before_jpeg=before,
+        after_jpeg=after,
+        click_points=[point],
+        click_frame_size=size,
+    )
+    return zone, verdict
+
+
+@pytest.mark.parametrize(
+    "first,second,x,hits",
+    [
+        ((1088, 672), (2048, 1330), 500, 3),
+        ((1088, 672), (2048, 1330), 515, 3),  # 16px on the smaller frame
+        ((2048, 1330), (1088, 672), 515, 3),
+        ((1088, 672), (2048, 1330), 516, 1),  # 17px
+        ((1920, 1080), (600, 1200), 500, 1),
+    ],
+)
+def test_click_loop_across_frame_sizes(first, second, x, hits):
+    progress = TaskProgress()
+    frame = _jpeg(*first, (40, 40, 40))
+    for _ in range(2):
+        _unverified_click(progress, (500, 500), first, frame, frame)
+    assert progress.consume_inspect_flag() == ("click_loop", None)
+    frame = _jpeg(*second, (40, 40, 40))
+    zone, verdict = _unverified_click(progress, (x, 500), second, frame, frame)
+    assert zone.hits == hits
+    assert (verdict.stall_score, verdict.stall_reason) == (
+        (0.0, "same_zone_click") if hits == 3 else (1.0, "no_progress")
+    )
+
+
+def test_animation_is_not_progress_or_oscillation_for_a_jittering_button():
+    progress = TaskProgress()
+    size = (640, 400)
+    a, b = (_jpeg(*size, (v, v, v)) for v in (20, 230))
+    progress.seed_initial_state(a)
+    for i, x in enumerate([500, 501, 500, 501], start=1):
+        zone, verdict = _unverified_click(progress, (x, 500), size, a, b)
+        assert not verdict.progressed and not verdict.should_halt and not verdict.is_cycle
+        assert zone.hits == i
+        if i == 2:
+            assert progress.consume_inspect_flag() == ("click_loop", None)
+            assert "同一区域" in progress.next_hint(b)
+        a, b = b, a
+
+    verdict = progress.evaluate_step(verbs=["key"], before_jpeg=a, after_jpeg=b)
+    assert verdict.progressed and verdict.stall_score == 0
+    assert not progress.click_zones
+
+
+@pytest.mark.parametrize("x,delta", [(508, 0.0), (510, 1.0)])
+def test_animated_click_without_zone_uses_physical_distance(x, delta):
+    progress = TaskProgress()
+    for point in [(500, 500), (x, 500)]:
+        verdict = progress.evaluate_step(
+            verbs=["click"],
+            receipts=["dispatched_no_visual_change"],
+            before_luma=bytes(1024),
+            after_luma=b"X" * 1024,
+            click_points=[point],
+            click_frame_size=(2000, 1000),
+        )
+        assert not verdict.progressed and not verdict.is_cycle
+    assert verdict.stall_delta == delta
+
+
+@pytest.mark.parametrize("animated", [False, True])
+def test_distant_unverified_clicks_still_halt_after_a_failed_zone(animated):
+    progress = TaskProgress()
+    size = (640, 400)
+    a, b = (_jpeg(*size, (v, v, v)) for v in (20, 230))
+    progress.seed_initial_state(a)
+    for _ in range(2):
+        progress.observe_click(
+            parse_dsl_line("click 100 100"), frame_jpeg=a, frame_w=640, frame_h=400, receipt="rejected", failed=True
+        )
+    assert progress.consume_inspect_flag() == ("click_loop", None)
+    for x in [800, 900] * 3:
+        _, verdict = _unverified_click(progress, (x, x), size, a, b if animated else a)
+        assert not verdict.progressed
+        if verdict.should_halt:
+            break
+        if animated:
+            a, b = b, a
+    assert verdict.should_halt and verdict.halt_reason in {"click_cycle", "oscillation", "no_progress"}
+
+
+def test_raw_receipts_distinguish_replans_from_unverified_delivery():
+    progress = TaskProgress()
+    for status in ("stale_target", "stale_context", "skipped_roi_mutated(945.0)"):
+        verdict = progress.evaluate_step(verbs=["click"], receipts=[status])
+        assert verdict.is_observe_only and verdict.stall_score == 0
+    verdict = progress.evaluate_step(
+        verbs=["click"], receipts=["dispatched_no_visual_change"], before_luma=bytes(1024), after_luma=b"X" * 1024
+    )
+    assert not verdict.is_observe_only and not verdict.progressed
+
+
+@pytest.mark.parametrize(
+    "first,wait,second,blocked",
+    [
+        ("200 200", True, "800 800", True),
+        ("200 200", False, "800 800", True),
+        ("200 200", True, "200 200", True),
+        ("640 400", False, "642 401", False),
+        ("200 200", False, "250 280", False),  # 32px per axis
+        ("200 200", False, "252 200", True),
+        ("200 200", False, "200 283", True),
+    ],
+)
+def test_roi_reobservation_only_applies_to_consecutive_nearby_clicks(first, wait, second, blocked):
+    async def run():
+        holder = []
+        ws = _FakeMacWS(holder, on_command=lambda ws, s, c: s.resolve(c["cmd_id"], {"ok": True}))
+        s = _make_mac_session(ws)
+        holder.append(s)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_ScriptedAdapter([]), heartbeat_s=0.04, db_path=":memory:")
+        await agent.start()
+        try:
+            a, b = (_jpeg(640, 400, (v, v, v)) for v in (20, 230))
+            raw = _push_frame(s, 1, 640, 400, a)
+            newer = _push_frame(s, 2, 640, 400, b)
+            receipt, _ = await agent._dispatch_dsl(parse_dsl_line(f"click {first}"), raw, time.monotonic())
+            assert receipt.startswith("skipped_roi_mutated(") and not ws.commands
+            if wait:
+                await agent._dispatch_dsl(parse_dsl_line("wait 0"), newer, time.monotonic())
+            _push_frame(s, 3, 640, 400, a)
+            receipt, _ = await agent._dispatch_dsl(parse_dsl_line(f"click {second}"), newer, time.monotonic())
+            if blocked:
+                assert receipt.startswith("skipped_roi_mutated(") and not ws.commands
+                assert agent.stats["roi_blocks"] == 2
+            else:
+                assert receipt.startswith("dispatched_") and len(ws.commands) == 1
+                assert agent.stats["roi_blocks"] == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["animation", "jitter", "stale_target", "stale_context"])
 def test_replans_on_fresh_frame_without_charging_click_failures(case):
     async def run():
         holder = []
         images = [_jpeg(640, 400, (v, v, v)) for v in (20, 230)]
+        animated = case in ("animation", "jitter")
+        points = ["500 500"] * 8
+        if case == "jitter":
+            points = ["500 500", "500 500", "502 501", "499 500", "501 501", "500 499", "502 500"]
 
         def advance():
             seq = s.ring.seq + 1
             _push_frame(s, seq, 640, 400, images[seq % 2])
 
         def on_cmd(ws, session, cmd):
-            if case != "animation" and len(ws.commands) <= 7:
+            if not animated and len(ws.commands) <= 7:
                 session.resolve(cmd["cmd_id"], {"ok": False, "error": case, "observed": {"via": "none", "posted": "0"}})
                 advance()
             else:
@@ -174,17 +332,19 @@ def test_replans_on_fresh_frame_without_charging_click_failures(case):
         s.capabilities.discard("frame.inspect")
         holder.append(s)
         adapter = _ScriptedAdapter(
-            ["click 500 500"] * 8 + ["done ok"], on_turn=lambda i: advance() if case == "animation" and i < 8 else None
+            [f"click {point}" for point in points] + ["done ok"],
+            on_turn=lambda i: advance() if animated and i < 8 else None,
         )
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.04, db_path=":memory:")
         await agent.start()
         try:
             advance()
             await agent._run_utterance(None, "点击按钮", text_input=True)
+            assert agent.stats["stall_halts"] == 0
             assert ws.answers[-1]["text"] == "ok"
-            if case == "animation":
+            if animated:
                 assert agent.stats["roi_blocks"] == 1
-                assert [c["frame_seq"] for c in ws.commands] == list(range(2, 9))
+                assert [c["frame_seq"] for c in ws.commands] == list(range(2, len(points) + 1))
             else:
                 assert [c["frame_seq"] for c in ws.commands] == list(range(1, 9))
                 assert all("同一区域" not in t for t in adapter.seen_texts)

@@ -97,6 +97,18 @@ def _norm_to_px(x_norm: int, y_norm: int, width: int, height: int) -> tuple[int,
     return px, py
 
 
+def _within_click_radius(a: tuple[int, int], b: tuple[int, int], size: tuple[int, int] | None) -> bool:
+    if size is None:
+        return a == b
+    ax, ay = _norm_to_px(*a, *size)
+    bx, by = _norm_to_px(*b, *size)
+    return (ax - bx) ** 2 + (ay - by) ** 2 <= AVOID_RADIUS_SQ
+
+
+def _receipt_status(receipt: str) -> str:
+    return receipt.rsplit("->", 1)[-1]
+
+
 def _frame_stalled(
     before: bytes | None,
     after: bytes | None,
@@ -511,12 +523,11 @@ class TaskProgress:
 
         # Replanning a zero-delivery veto consumes the observation budget,
         # but it is not a model-initiated inspect loop.
+        statuses = tuple(_receipt_status(r) for r in receipts)
         replan = (
             not had_failure
-            and bool(receipts)
-            and all(
-                r.endswith(("->stale_target", "->stale_context")) or "->skipped_roi_mutated(" in r for r in receipts
-            )
+            and bool(statuses)
+            and all(s in ("stale_target", "stale_context") or s.startswith("skipped_roi_mutated(") for s in statuses)
         )
         if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
             self.observe_steps += 1
@@ -561,6 +572,8 @@ class TaskProgress:
                 progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
             )
 
+        no_visual_change = "dispatched_no_visual_change" in statuses
+
         # Case 3: Pure wait step.
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
             changed = _screen_changed(
@@ -572,7 +585,7 @@ class TaskProgress:
                 after_rgb=after_rgb,
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
-            if changed or page_changed:
+            if (changed and not no_visual_change) or page_changed:
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 self.consecutive_internal = 0
@@ -615,14 +628,17 @@ class TaskProgress:
                 before_rgb=before_rgb,
                 after_rgb=after_rgb,
             )
-            changed = verified_pixel_change or coarse_changed
-            no_visual_change = any(r.endswith("->dispatched_no_visual_change") for r in receipts)
+            # An unrelated repaint can precede dispatch. Only independent evidence can
+            # establish progress when the client acknowledged delivery without an effect.
+            background_animation = coarse_changed and no_visual_change
+            changed = verified_pixel_change or (coarse_changed and not no_visual_change)
             small_local_change = bool(verified_pixel_change and not coarse_changed)
             fine_hash = _fine_frame_hash(after_jpeg)
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
+            no_progress = not changed and not page_changed and not novel_note_written
             if coarse_changed or page_changed or novel_note_written or not any(v in _CLICK_VERBS for v in norm_verbs):
                 self._small_click_trail.clear()
-            if norm_verbs == ("scroll",) and not changed and not page_changed and not novel_note_written:
+            if norm_verbs == ("scroll",) and no_progress:
                 # Zero-displacement scrolling (bottom of page or wheel-ignoring control):
                 # fail fast instead of burning full scroll budget.
                 stall_delta = 1.5
@@ -633,15 +649,19 @@ class TaskProgress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "scroll_no_progress"
-            elif zone is not None and zone.hits >= 2:
+            elif no_progress and zone is not None and zone.hits >= 2:
                 # observe_click already requested a full-screen inspection for this button.
-                progressed = changed and not no_visual_change
-                self.stall_reason = "" if progressed else "same_zone_click"
+                self.stall_reason = "same_zone_click"
                 self.stall_score = 0.0
-            elif changed and no_visual_change and click_points and previous_click == click_points[-1]:
-                # Animation before dispatch is neither a navigation cycle nor evidence of a successful click.
+            elif (
+                no_progress
+                and background_animation
+                and click_points
+                and (previous_click is None or _within_click_radius(previous_click, click_points[-1], click_frame_size))
+            ):
+                # Ignore animation on an initial or nearby click, but charge distant clicks below.
                 self.stall_reason = ""
-            elif not changed and not page_changed and not novel_note_written:
+            elif no_progress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "no_progress"
@@ -711,6 +731,8 @@ class TaskProgress:
 
         if progressed:
             self._watchdog_fired = False
+            # Animated zones lack a static anchor for next_hint to invalidate.
+            self.click_zones = [zone for zone in self.click_zones if zone.anchor_jpeg is not None]
         if is_cycle:
             # A click can open a different page even if most tiles are unchanged.
             self._pending_inspect = None
@@ -751,12 +773,18 @@ class TaskProgress:
 
     def _find_zone(self, point: tuple[int, int], frame_size: tuple[int, int] | None) -> ClickZoneState | None:
         for zone in self.click_zones:
-            if frame_size is not None and frame_size != (zone.frame_w, zone.frame_h):
-                continue
-            x_px, y_px = _norm_to_px(*point, zone.frame_w, zone.frame_h)
-            dx = zone.x_px - x_px
-            dy = zone.y_px - y_px
-            if dx * dx + dy * dy <= AVOID_RADIUS_SQ:
+            size = (zone.frame_w, zone.frame_h)
+            if frame_size is not None and frame_size != size:
+                # Cruise frames are tile-aligned. Allow 10% aspect drift and
+                # compare both normalized points on the smaller shared surface.
+                w, h = frame_size
+                if min(w, h, zone.frame_w, zone.frame_h) <= 0:
+                    continue
+                aspect_ratio = (w * zone.frame_h) / (h * zone.frame_w)
+                if not 1 / 1.1 <= aspect_ratio <= 1.1:
+                    continue
+                size = (min(w, zone.frame_w), min(h, zone.frame_h))
+            if _within_click_radius((zone.x_norm, zone.y_norm), point, size):
                 return zone
         return None
 
@@ -796,20 +824,29 @@ class TaskProgress:
         x_norm = int(action.args["x"])
         y_norm = int(action.args["y"])
 
-        # If a non-failed click genuinely moved the screen forward, drop stale dead zones.
-        if not failed and (
-            verified_pixel_change
-            or (
-                after_jpeg is not None
-                and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
-            )
-        ):
+        receipt = _receipt_status(receipt)
+        if not failed and verified_pixel_change:
             self.click_zones.clear()
             return None
 
+        frame_changed = (
+            not failed
+            and after_jpeg is not None
+            and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
+        )
+        if frame_changed and receipt != "dispatched_no_visual_change":
+            self.click_zones.clear()
+            return None
+
+        # A moving background cannot serve as a stable reference for this button.
+        anchor_jpeg = None if frame_changed else frame_jpeg
+        anchor_luma = None if frame_changed else frame_luma
+
         zone = self._find_zone((x_norm, y_norm), (frame_w, frame_h))
         if zone is not None:
-            if zone.anchor_jpeg is not None and not _frame_stalled(
+            if frame_changed:
+                zone.anchor_jpeg = zone.anchor_luma = None
+            elif zone.anchor_jpeg is not None and not _frame_stalled(
                 zone.anchor_jpeg, frame_jpeg, before_luma=zone.anchor_luma, after_luma=frame_luma
             ):
                 # Screen had already changed since the earlier failure: start a fresh zone.
@@ -829,9 +866,9 @@ class TaskProgress:
                 zone.hits = 1
                 zone.failed_hits = 0
                 zone.last_reason = receipt or ""
-                zone.anchor_jpeg = frame_jpeg
+                zone.anchor_jpeg = anchor_jpeg
                 zone.anchor_hash = hashlib.sha256(frame_jpeg).hexdigest()[:16]
-                zone.anchor_luma = frame_luma
+                zone.anchor_luma = anchor_luma
                 return zone
             zone.hits += 1
             if failed:
@@ -853,8 +890,8 @@ class TaskProgress:
             hits=1,
             failed_hits=1 if failed else 0,
             last_reason=receipt,
-            anchor_jpeg=frame_jpeg,
-            anchor_luma=frame_luma,
+            anchor_jpeg=anchor_jpeg,
+            anchor_luma=anchor_luma,
             anchor_hash=hashlib.sha256(frame_jpeg).hexdigest()[:16],
         )
         self.click_zones.append(new_zone)

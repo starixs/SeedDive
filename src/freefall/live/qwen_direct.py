@@ -977,7 +977,7 @@ class QwenDirectLiveAgent:
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
         self._pending_confirm: _PendingConfirm | None = None
-        self._roi_reobserved = False
+        self._roi_reobserved_target: tuple[int, int] | None = None
         self._checkpoint_paused: bool = False
         self._takeover_paused: bool = False
         self._last_takeover_scope: str = ""
@@ -3015,7 +3015,7 @@ class QwenDirectLiveAgent:
                 "Never repeat a previous action with an unknown result.]"
             )
         self._busy = True
-        self._roi_reobserved = False
+        self._roi_reobserved_target = None
         self._invalid_open_retries = 0
         self._empty_step_retries = 0
         self._cancel_idle_timer()
@@ -4783,6 +4783,9 @@ class QwenDirectLiveAgent:
         generation: int | None = None,
         confirm_token: str | None = None,
     ) -> tuple[str, str]:
+        is_click = cmd.verb in ("click", "double_click", "right_click")
+        if not is_click:
+            self._roi_reobserved_target = None
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
             return "skipped_stale_context", "cancelled"
         if authority is not None and (reason := self._turn_block_reason(authority)):
@@ -4870,23 +4873,30 @@ class QwenDirectLiveAgent:
         if cmd.verb == "open" and not self._target_valid():
             return "open_unavailable", "failed"
 
-        # Replan once per burst of animation. The native client still reviews every dispatch.
-        if confirm_token is None and self.enable_roi_guard and cmd.verb in ("click", "double_click", "right_click"):
+        # Only continuous animation at the reobserved target can proceed to native final review.
+        if confirm_token is None and self.enable_roi_guard and is_click:
             newest = self._newest_roi_frame(raw_frame)
             if newest is None:
-                self._roi_reobserved = False
+                self._roi_reobserved_target = None
             else:
+                x, y = int(cmd.args["x"]), int(cmd.args["y"])
                 roi = check_frame_roi_mutation(
                     raw_frame,
                     newest,
-                    int(cmd.args["x"]),
-                    int(cmd.args["y"]),
+                    x,
+                    y,
                     mode="pre_click",
                     mean_diff_threshold=self.roi_threshold,
                 )
-                reobserve = roi.mutated and not self._roi_reobserved
-                self._roi_reobserved = roi.mutated
-                if reobserve:
+                target = self._roi_reobserved_target
+                if not roi.mutated:
+                    self._roi_reobserved_target = None
+                elif (
+                    target is None
+                    or abs(x - target[0]) * raw_frame.width / 1000 > 32
+                    or abs(y - target[1]) * raw_frame.height / 1000 > 32
+                ):
+                    self._roi_reobserved_target = (x, y)
                     self.stats["roi_blocks"] += 1
                     return f"skipped_roi_mutated({roi.score:.1f})", "observe"
 
