@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import re
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
 
 MARK = "[redacted]"
@@ -163,6 +163,7 @@ def remember_env(name: str) -> None:
 
 # On POSIX the native string and byte views are synchronized. Do not use
 # the byte view after a caller has replaced os.environ with a custom mapping.
+_native_views: tuple[weakref.ReferenceType[Mapping[str, str]], weakref.ReferenceType[Mapping[bytes, bytes]]] | None
 try:
     _native_views = weakref.ref(os.environ), weakref.ref(os.environb)
 except (AttributeError, TypeError):
@@ -194,7 +195,13 @@ def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     # Compare raw names on Unix, decoding only when the set of names
     # changes. Values still come from the current string environment.
     binary = getattr(os, "environb", None)
-    if binary is not None and _native_views and _native_views[0]() is os.environ and _native_views[1]() is binary:
+    names: tuple[str | bytes, ...]
+    if (
+        _native_views is not None
+        and _native_views[0]() is os.environ
+        and _native_views[1]() is binary
+        and binary is not None
+    ):
         names = tuple(binary)
     else:
         names = tuple(os.environ)

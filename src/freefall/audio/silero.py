@@ -7,7 +7,10 @@ import math
 import os
 import struct
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from numpy import ndarray
 
 # Same release as audio/windows_speaker.py, without importing the Windows runtime.
 SHA256 = "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
@@ -169,6 +172,7 @@ class SileroDetector:
                 if self.backend == "firered":
                     self._last = self._infer.feed(packet)
                 else:
+                    samples: list[float] | ndarray
                     try:
                         import numpy as np
                     except ImportError:
