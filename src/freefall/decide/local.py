@@ -366,14 +366,18 @@ class LocalDecider:
             elif q.kind == "choice":
                 opts = q.options or []
                 words = _choice_tokens(text)
+                # Score only the visible name: the list number, the role and
+                # an element's current value are not the action the user named.
+                # A value such as "发送" inside a Save field must not make
+                # "点击发送" pick that field.
+                names = [_choice_name(o) for o in opts]
                 scores = []
-                for o in opts:
-                    overlap = len(words & _choice_tokens(o))
+                for name in names:
+                    overlap = len(words & _choice_tokens(name))
                     # A whole-label match outweighs any partial bigram overlap:
                     # with ["项目记录2", "项目2"] the text "项目2" must not tie.
                     # It also counts without a shared token: a single-character
                     # CJK label ("是", "否") has no bigram to appear in "点击是".
-                    name = _choice_name(o)
                     bonus = len(words) if _whole_label(text, name) else 0
                     scores.append(overlap + bonus + 0.01)
                 top = max(scores, default=0.0)
@@ -382,7 +386,7 @@ class LocalDecider:
                 # zero-overlap tie counts too: the text matches nothing, so
                 # the abstention option is the honest choice.
                 if top > 0 and scores.count(top) > 1:
-                    ask = next((i for i, o in enumerate(opts) if _CLARIFY.match(_choice_name(o))), None)
+                    ask = next((i for i, name in enumerate(names) if _CLARIFY.match(name)), None)
                     if ask is not None:
                         scores[ask] = top * 2
                 total = sum(scores) or 1.0

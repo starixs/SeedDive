@@ -136,6 +136,24 @@ def test_local_chooser_scores_numbered_controls_against_the_target():
     asyncio.run(run())
 
 
+def test_local_chooser_scores_visible_names_not_element_values():
+    async def run():
+        from freefall.decide.local import LocalDecider
+        from freefall.live.resolve import Resolver
+
+        controls = [
+            dict(role="AXButton", title="Store", value="Send", x=40, y=30, w=80, h=24),
+            dict(role="AXButton", title="Discard", value="Keep", x=40, y=80, w=80, h=24),
+        ]
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=LocalDecider())
+        # "send" is only the Store button's current value, not a visible name.
+        assert await resolver.lookup("blue send file", wait_s=0) is None
+        picked = await resolver.lookup("blue discard file", wait_s=0)
+        assert picked is not None and picked.label == "AXButton 'Discard'" and picked.via == "ax+choice"
+
+    asyncio.run(run())
+
+
 def test_an_ordinary_miss_can_still_retry_then_use_choice_or_vision(monkeypatch):
     monkeypatch.setattr("freefall.live.resolve.AX_POLL_S", 0)
 

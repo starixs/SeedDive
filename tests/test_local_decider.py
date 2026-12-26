@@ -277,3 +277,49 @@ def test_one_answer_per_question_in_order():
     answers = decide(*qs, text="hello")
     assert [a.name for a in answers] == ["risk", "target", "step_done"]
     assert all(a.latency_ms >= 0 for a in answers)
+
+
+@pytest.mark.parametrize(
+    "text, options, expected",
+    [
+        (
+            "点击最终版",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "none of these",
+        ),
+        (
+            "点击草稿",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "none of these",
+        ),
+        (
+            "点击发送",
+            ["1. AXButton '保存' = '发送'", "2. AXButton '取消'", "none of these"],
+            "none of these",
+        ),
+        (
+            "点击名称",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "1. AXTextField '名称' = '草稿'",
+        ),
+        (
+            "点击备注",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "2. AXTextField '备注' = '最终版'",
+        ),
+        (
+            "点击保存",
+            ["1. AXButton '保存并发送' = '发送'", "2. AXButton '保存'", "none of these"],
+            "2. AXButton '保存'",
+        ),
+        (
+            "点击文档2",
+            ["1. AXButton '文档1'", "2. AXButton '文档2'", "none of these"],
+            "2. AXButton '文档2'",
+        ),
+    ],
+)
+def test_choice_scores_only_visible_names_not_values_role_or_list_number(text, options, expected):
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text=text)
+    assert a.choice == expected
