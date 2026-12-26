@@ -353,4 +353,69 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         #expect(!mic.running)
         #expect(reported == [.unavailable])
     }
+
+    @Test func stopWaitsForInFlightFailureTeardownAndExposesTerminalFailure() throws {
+        let backend = FakeAudioBackend(rate: 48_000)
+        let mic = MicStreamer(backend: backend)
+        let enteredBackendStop = DispatchSemaphore(value: 0)
+        let releaseBackendStop = DispatchSemaphore(value: 0)
+        let callbackGate = DispatchSemaphore(value: 0)
+        let failureDelivered = DispatchSemaphore(value: 0)
+
+        mic.onFailure = { _ in
+            callbackGate.wait()
+            failureDelivered.signal()
+        }
+        try mic.start()
+        #expect(mic.lastFailure == nil)
+
+        backend.onStop = {
+            enteredBackendStop.signal()
+            releaseBackendStop.wait()
+        }
+        backend.hasDevice = false
+        DispatchQueue.global().async {
+            mic.handleConfigurationChange()
+        }
+        #expect(enteredBackendStop.wait(timeout: .now() + 2) == .success)
+
+        // Release backend.stop() shortly after stop() starts waiting on lifecycle.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) {
+            releaseBackendStop.signal()
+        }
+        mic.stop()
+        // Even while onFailure is blocked on callbackGate, lastFailure is already set.
+        #expect(mic.lastFailure as? MicStreamer.StartError == .noInputDevice)
+        callbackGate.signal()
+        #expect(failureDelivered.wait(timeout: .now() + 2) == .success)
+
+        // Starting a fresh capture clears lastFailure.
+        backend.onStop = nil
+        backend.hasDevice = true
+        try mic.start()
+        #expect(mic.lastFailure == nil)
+        mic.stop()
+    }
+
+    @Test func renderContextStopAndDrainOnCaptureQueueDoesNotTrap() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        let captureQueue = DispatchQueue(label: "test.capture.reentrant-stop")
+        var delivered = 0
+        let context = CoreAudioRenderContext(
+            unit: nil,
+            format: format,
+            maxFrames: 4096,
+            captureQueue: captureQueue,
+            handler: { _ in delivered += 1 }
+        )
+        let frames = [Float](repeating: 0.25, count: 480)
+        frames.withUnsafeBufferPointer { buf in
+            let ptr = UnsafeMutablePointer(mutating: buf.baseAddress!)
+            _ = context.enqueue(channels: [ptr], frames: 480)
+        }
+        captureQueue.sync {
+            context.stopAndDrain()
+        }
+        #expect(delivered == 1)
+    }
 }

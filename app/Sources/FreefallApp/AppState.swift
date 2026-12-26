@@ -3745,21 +3745,24 @@ final class AppState: ObservableObject {
 
     func stopListening() {
         guard listening, !live else { return }
-        let failure: Error? = audioWatchLock.withLock {
+        mic.stop()
+        // Query MicStreamer's authoritative terminal failure after mic.stop()
+        // joins the lifecycle lock, eliminating any race with in-flight failure
+        // teardown or delayed onFailure delivery.
+        let failure: Error? = mic.lastFailure ?? audioWatchLock.withLock {
             guard audioFailedGeneration == audioGeneration else { return nil }
             return audioFailureError ?? MicStreamer.StartError.unavailable
         }
+        endAudioCapture()
+        overlay.model.setMicLevel(0)
+        listening = false
         if let failure {
             Self.audioLog.error("push-to-talk released after microphone failure; discarding audio: \(String(describing: failure), privacy: .public)")
-            discardListening()
+            session?.discardAudio()
             problemPane = Self.microphoneFailurePane(failure)
             overlay.model.showError(microphoneFailureMessage(failure))
             return
         }
-        mic.stop()
-        endAudioCapture()
-        overlay.model.setMicLevel(0)
-        listening = false
         session?.endAudio()
         overlay.model.set(state: .thinking)
     }

@@ -17,21 +17,30 @@ private final class FakeMic: MicrophoneStreaming {
     var onChunk: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
     var onFailure: ((Error) -> Void)?
+    var lastFailure: Error?
     var deviceID: UInt32?
     var hasInputDevice = true
     var startError: Error?
+    var onStopHook: (() -> Void)?
     private(set) var starts = 0
     private(set) var stops = 0
 
     func start() throws {
         starts += 1
+        lastFailure = nil
         if let startError { throw startError }
     }
 
-    func stop() { stops += 1 }
+    func stop() {
+        stops += 1
+        onStopHook?()
+    }
 
     func emit(_ data: Data = Data([0, 0])) { onChunk?(data) }
-    func fail(_ error: Error) { onFailure?(error) }
+    func fail(_ error: Error) {
+        lastFailure = error
+        onFailure?(error)
+    }
 }
 
 @MainActor
@@ -1686,6 +1695,38 @@ func explicitSpeechActionsOfferTypingWhenTheMicrophoneCannotStart(useLive: Bool,
     #expect(notified.wait(timeout: .now() + 2) == .success)
 
     state.stopListening()
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+
+    #expect(!state.listening && mic.stops == 1)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == state.microphoneFailureMessage(MicStreamer.StartError.unavailable))
+    let ends = sent.filter { $0.type == EventType.inputAudioEnd }
+    try #require(ends.count == 1)
+    #expect(ends[0].data["discard"] == .bool(true))
+    #expect(ends[0].data["pointer"] == nil)
+}
+
+@MainActor @Test func pushToTalkKeyReleaseOverlappingFailureBeforeOnFailureCallbackDiscardsAudio() async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+        "session": "s1",
+        "discard_audio": true,
+    ]))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+
+    state.startListening()
+    #expect(state.listening && mic.starts == 1)
+    let delayedCallback = mic.onFailure
+    mic.emit(Data(repeating: 1, count: 960))
+
+    // Simulate failure teardown completing inside mic.stop() (lifecycle lock)
+    // while onFailure has not yet been delivered to AppState.
+    mic.onStopHook = { mic.lastFailure = MicStreamer.StartError.unavailable }
+    state.stopListening()
+    delayedCallback?(MicStreamer.StartError.unavailable)
     await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
 
     #expect(!state.listening && mic.stops == 1)

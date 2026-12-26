@@ -165,6 +165,7 @@ public protocol MicrophoneStreaming: AnyObject {
     var onChunk: ((Data) -> Void)? { get set }
     var onLevel: ((Double) -> Void)? { get set }
     var onFailure: ((Error) -> Void)? { get set }
+    var lastFailure: Error? { get }
     var deviceID: UInt32? { get set }
     var hasInputDevice: Bool { get }
     func start() throws
@@ -178,6 +179,7 @@ public extension MicrophoneStreaming {
         get { nil }
         set {}
     }
+    var lastFailure: Error? { nil }
     var hasInputDevice: Bool { true }
     func discardPendingAudio() {}
 }
@@ -253,6 +255,7 @@ private func coreAudioInputRenderCallback(
 final class CoreAudioRenderContext {
     static let defaultSlotCount = 32
     static let renderErrorThreshold = 10
+    private static let captureQueueKey = DispatchSpecificKey<UInt8>()
 
     private final class Slot {
         let channels: [UnsafeMutablePointer<Float>]
@@ -323,6 +326,7 @@ final class CoreAudioRenderContext {
         }
         self.bufferListStorage = storage
         self.slots = (0..<ringSlots).map { _ in Slot(channelCount: channels, capacity: Int(capacity)) }
+        captureQueue.setSpecific(key: Self.captureQueueKey, value: 1)
         let source = DispatchSource.makeUserDataAddSource(queue: captureQueue)
         self.wakeSource = source
         source.setEventHandler { [weak self] in
@@ -418,17 +422,25 @@ final class CoreAudioRenderContext {
         wakeSource.add(data: 1)
     }
 
+    private func runOnCaptureQueue(_ body: () -> Void) {
+        if DispatchQueue.getSpecific(key: Self.captureQueueKey) == 1 {
+            body()
+        } else {
+            captureQueue.sync(execute: body)
+        }
+    }
+
     func discardPending() {
         os_unfair_lock_lock(&ringLock)
         discardEpoch &+= 1
         os_unfair_lock_unlock(&ringLock)
-        captureQueue.sync {
+        runOnCaptureQueue {
             self.drainAvailable()
         }
     }
 
     func stopAndDrain() {
-        captureQueue.sync {
+        runOnCaptureQueue {
             self.drainAvailable()
         }
         if !sourceCancelled {
@@ -1044,15 +1056,20 @@ final class CoreAudioInputBackend: AudioInputBackend {
     }
 
     func handleRenderFailure(status: OSStatus, token: UInt64) {
-        let deviceID: UInt32? = listenerLock.withLock {
-            guard listenerGeneration == token else { return nil }
-            return routeSnapshot?.deviceID
-        }
-        guard let deviceID else { return }
-        Self.log.error("AUHAL persistent render failure on device \(deviceID): status=\(status)")
-        let error: Error = hasInputDevice(lastDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice
+        // Hop immediately off captureQueue so device inspection and callback
+        // delivery never run or release the backend synchronously on captureQueue.
         listenerQueue.async { [weak self] in
-            guard let self, self.isListenerTokenCurrent(token) else { return }
+            guard let self else { return }
+            let deviceID: UInt32? = self.listenerLock.withLock {
+                guard self.listenerGeneration == token else { return nil }
+                return self.routeSnapshot?.deviceID
+            }
+            guard let deviceID else { return }
+            Self.log.error("AUHAL persistent render failure on device \(deviceID): status=\(status)")
+            let error: Error = self.hasInputDevice(self.lastDeviceID)
+                ? MicStreamer.StartError.unavailable
+                : MicStreamer.StartError.noInputDevice
+            guard self.isListenerTokenCurrent(token) else { return }
             self.onRuntimeFailure?(error) { [weak self] in
                 self?.isListenerTokenCurrent(token) ?? false
             }
@@ -1205,7 +1222,9 @@ public final class MicStreamer: MicrophoneStreaming {
     private let lifecycle = NSLock()
     private let state = NSLock()
     private var recording: MicRecording?
+    private var terminalFailure: Error?
     public var running: Bool { state.withLock { recording != nil } }
+    public var lastFailure: Error? { state.withLock { terminalFailure } }
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
     public var onFailure: ((Error) -> Void)?
@@ -1263,6 +1282,7 @@ public final class MicStreamer: MicrophoneStreaming {
         lifecycle.lock()
         defer { lifecycle.unlock() }
         guard !running else { return }
+        state.withLock { terminalFailure = nil }
         try Self.requireAccess(backend.permission, request: backend.requestAccess)
         guard backend.hasInputDevice(deviceID) else { throw StartError.noInputDevice }
         backend.selectDevice(deviceID)
@@ -1303,20 +1323,24 @@ public final class MicStreamer: MicrophoneStreaming {
             previous.cancel()
             backend.stop()
             backend.removeTap()
+            func fail(_ error: Error) -> (handler: ((Error) -> Void)?, error: Error) {
+                state.withLock { terminalFailure = error }
+                return (boundFailure, error)
+            }
             guard backend.permission == .authorized else {
                 Self.log.error("mic route rebuild aborted: permission=\(self.backend.permission.rawValue)")
-                return (boundFailure, StartError.permission)
+                return fail(StartError.permission)
             }
             guard backend.hasInputDevice(deviceID) else {
                 Self.log.error("mic route rebuild aborted: no input device")
-                return (boundFailure, StartError.noInputDevice)
+                return fail(StartError.noInputDevice)
             }
             backend.selectDevice(deviceID)
             let format = backend.tapFormat()
             guard format.sampleRate > 0, format.channelCount > 0 else {
                 let err = backend.lastSelectionError ?? StartError.noInputDevice
                 Self.log.error("mic route rebuild aborted: invalid format (\(String(describing: err), privacy: .public))")
-                return (boundFailure, err)
+                return fail(err)
             }
             let fresh = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk, onFailure: boundFailure)
             do {
@@ -1325,7 +1349,7 @@ public final class MicStreamer: MicrophoneStreaming {
             } catch {
                 backend.removeTap()
                 Self.log.error("mic route rebuild failed: \(String(describing: error), privacy: .public)")
-                return (boundFailure, error)
+                return fail(error)
             }
             state.withLock { recording = fresh }
             fresh.started()
@@ -1345,6 +1369,7 @@ public final class MicStreamer: MicrophoneStreaming {
                 return recording
             }
             guard let previous else { return nil }
+            state.withLock { terminalFailure = error }
             previous.cancel()
             backend.stop()
             backend.removeTap()
