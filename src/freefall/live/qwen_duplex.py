@@ -595,8 +595,29 @@ class QwenDuplex:
             if self.draining is draining:
                 self.draining = None
 
+    def _prewarm(self, c):
+        # Strict speaker lock forbids even a handshake before verification.
+        a = self.agent
+        if (
+            not self.native_stream
+            or c.busy
+            or c.sent
+            or a._busy
+            or self.owner is not None
+            or self.draining
+            or self.cleanup
+            or not self.transport.can_prewarm
+            or not self.speaker.can_dispatch_action(*c.key)
+            or not a.s.ring.newest()
+            or a.s.frame_hold()
+        ):
+            return
+        self.wire_epoch += 1
+        self.authority, self.owner = c.authority, c
+        self.transport.prewarm(self.wire_epoch, int(c.key[1]))
+
     async def send(self, c, data):
-        if not c.sent:
+        if not c.sent and self.owner is not c:
             await self._drain_before_send()
             if self.cleanup:
                 await asyncio.gather(*self.cleanup, return_exceptions=True)
@@ -662,11 +683,13 @@ class QwenDuplex:
         # Stop speculative work, but keep the utterance intact until endpointing.
         if reason := c.blocked or a._authority_block_reason(c.authority):
             c.blocked = reason
-            if c.sent:
+            if self.owner is c:
                 await self.retire(reason)
                 c.sent = 0
                 c.preview = None
             return
+        if not c.sent and self.speaker.state.status in ("disabled", "verified"):
+            self._prewarm(c)
         if (
             a.stream_audio_live
             and self.native_stream
@@ -782,12 +805,13 @@ class QwenDuplex:
         elif c.transcript is not None and decision.branch == "absorb":
             a._skip_speech(c.replay_id, "filler")
             self.current = None
-            if c.sent:
+            if self.owner is c:
                 await self.retire("absorb")
             if decision.observer_reply_hint:
                 self.release(c)
                 await self.observer.progress(a.stats["commands_dispatched"])
         else:
+            self._prewarm(c)
             resume_phrase = is_checkpoint_resume_phrase(text)
             resume = self.rebind and resume_phrase
             resume_paused = paused_resume_eligible and resume_phrase
@@ -891,7 +915,7 @@ class QwenDuplex:
                 a.context.previewing = False
                 self.owner = None
             return
-        if not (c and pcm and c.sent):
+        if not (c and pcm and self.owner is c):
             self.wire_epoch += 1
         self.authority, self.owner = authority, c
         epoch = self.wire_epoch

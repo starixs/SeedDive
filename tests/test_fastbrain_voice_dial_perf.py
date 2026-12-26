@@ -205,3 +205,41 @@ def test_profile_validation_cached_until_revocation(monkeypatch):
     profile.vector.fill(0)
     assert not lock.can_upload(*key)
     assert not lock.can_dispatch_action(*key)
+
+
+@pytest.mark.parametrize("locked, frames", [(False, 5), (True, 30), (True, 50)])
+def test_empty_handshake_only_after_onset_and_authorization(monkeypatch, locked, frames):
+    async def run():
+        lock = make_lock(lambda _: OWNER) if locked else None
+        peer = _Peer([_Turn("done ok")])
+        async with live(monkeypatch, [peer], lock) as (agent, _, mic, dial):
+            agent.stream_audio_live = False
+            await mic.feed(frames - 1)
+            dial.assert_not_called()
+            await mic.feed(1)
+            short = locked and frames < 50
+            if short:
+                dial.assert_not_called()
+                # A short command verifies at final=True. Hold frame preparation until the WS is ready.
+                prepare = agent.duplex.prepare_preview
+                release = asyncio.Event()
+
+                async def wait_for_frame():
+                    await release.wait()
+                    await prepare()
+
+                monkeypatch.setattr(agent.duplex, "prepare_preview", wait_for_frame)
+                agent.flush_audio()
+            await until(lambda: peer.sent)
+            assert not locked or lock.state.verified
+            assert [event["type"] for event in peer.sent] == ["session.update"]
+            assert not uploaded(peer)
+            if short:
+                release.set()
+            else:
+                agent.flush_audio()
+            await until(lambda: agent.turn and agent.turn.done())
+            assert dial.call_count == 1
+            assert uploaded(peer) == resample_pcm16(VOICE, 24000, 16000) * frames
+
+    asyncio.run(run())

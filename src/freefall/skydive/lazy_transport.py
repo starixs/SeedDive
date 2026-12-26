@@ -94,6 +94,16 @@ class LazyTransport:
         t.task = asyncio.create_task(self._pump(t))
         return t
 
+    @property
+    def can_prewarm(self) -> bool:
+        return not self._closed and not self._lock.locked() and self._turn is None and self._adapter._ws is None
+
+    def prewarm(self, epoch: int, utterance_id: int) -> None:
+        """Reserve the normal pump with an empty queue until the first authorized send."""
+        if not self.can_prewarm:
+            return
+        self._begin((epoch, utterance_id), 0)
+
     async def _finish_failed_turn(self, t: _Turn) -> None:
         if not t.task.done():
             try:
