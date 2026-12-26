@@ -20,6 +20,7 @@ from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _
     [
         ("quiet", "dispatched_no_visual_change", 0.28, 0.60),
         ("late_paint", "dispatched_check_new_frame", 0.24, 0.42),
+        ("paced_paint", "dispatched_check_new_frame", 0.35, 0.60),
         ("digit", "dispatched_check_new_frame", 0.25, 0.50),
         ("unproven", "effect_unknown", 0.95, 1.25),
         ("no_meta_change", "dispatched_check_new_frame", 0.19, 0.42),
@@ -64,6 +65,9 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
                     _push_frame(session, 2, 640, 400, digit, ts=at + 0.15)
                 else:
                     _push_frame(session, 2, 640, 400, base, ts=at + 0.15)
+                    if scenario == "paced_paint":
+                        # The first unchanged capture consumed the 4 FPS send slot.
+                        loop.call_later(0.25, lambda: _push_frame(session, 3, 640, 400, repaint, ts=at + 0.40))
                     if scenario in ("late_paint", "flash", "flash_then_paint"):
                         loop.call_later(0.10, paint)
 

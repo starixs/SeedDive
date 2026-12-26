@@ -876,10 +876,10 @@ class Session:
     def media(self, msg):
         """Synchronous ingress for in-process callers. The socket uses receive()."""
         if pending := self._ingest_media(msg):
-            ts, seq, payload = pending
-            self._accept_frame(ts, seq, payload, *_jpeg_size(payload))
+            ts, seq, payload, received_at = pending
+            self._accept_frame(ts, seq, payload, *_jpeg_size(payload), received_at=received_at)
 
-    def _ingest_media(self, msg) -> tuple[float, int, bytes] | None:
+    def _ingest_media(self, msg) -> tuple[float, int, bytes, float] | None:
         """Handle audio, linked displays and heartbeats inline. Return only new JPEGs."""
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
@@ -940,13 +940,15 @@ class Session:
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
+        # Frame age includes validation and time queued for a decoder worker.
+        received_at = self.clock.now()
         payload = bytes(payload)
         previous = self._validated_jpeg
         if previous is None or payload != previous[0]:
-            return ts, seq, payload
-        self._accept_frame(ts, seq, *previous)
+            return ts, seq, payload, received_at
+        self._accept_frame(ts, seq, *previous, received_at=received_at)
 
-    def _accept_frame(self, ts, seq, payload, w, h):
+    def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -987,7 +989,7 @@ class Session:
                 payload,
                 w,
                 h,
-                self.clock.now(),
+                received_at,
                 changed=not prev or prev.jpeg != payload,
                 meta=meta,
             ),
@@ -1251,14 +1253,14 @@ class Session:
     async def receive(self, msg):
         if isinstance(msg, bytes):
             if pending := self._ingest_media(msg):
-                ts, seq, payload = pending
+                ts, seq, payload, received_at = pending
                 scope = self._observe_epoch, self._frame_generation
                 w, h = await asyncio.to_thread(_jpeg_size, payload)
                 # Stop or a capture hold can invalidate the frame during validation.
                 if self._closed or scope != (self._observe_epoch, self._frame_generation):
                     return
                 if self.ring.newest() is None or seq > self.ring.seq:
-                    self._accept_frame(ts, seq, payload, w, h)
+                    self._accept_frame(ts, seq, payload, w, h, received_at=received_at)
             return
         event = json.loads(msg)
         d = event["data"]

@@ -192,6 +192,8 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 
 _MAX_NO_CHANGE_OBSERVES = 2
 _POST_ACTION_LATE_PAINT_S = 0.18
+# A quiet post-action frame can use the 4 FPS client's send slot before the UI repaints.
+_POST_ACTION_QUIET_PAINT_S = 0.30
 
 _CONFIRM_APPROVE_RE = re.compile(
     r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
@@ -5185,8 +5187,8 @@ class QwenDirectLiveAgent:
                         accept_quiet=is_proven_post_action_frame,
                     )
 
-                # A quiet capture proves liveness, not success. Give it and
-                # small off-target paints one shared window for a late redraw.
+                # A quiet capture proves liveness, not success. Give the client
+                # one send interval plus delivery time. Never renew the deadline.
                 fallback_changed: Frame | None = None
                 seq = raw_frame.seq
                 changed = None
@@ -5210,7 +5212,8 @@ class QwenDirectLiveAgent:
                         fallback_changed = candidate
                     elif parsed.verb == "open" or step.after_click is not None or saw_reverted_flash:
                         continue
-                    obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_LATE_PAINT_S)
+                    paint_window = _POST_ACTION_LATE_PAINT_S if candidate.changed else _POST_ACTION_QUIET_PAINT_S
+                    obs_deadline = min(obs_deadline, self.s.clock.now() + paint_window)
                 if changed is None and fallback_changed is not None:
                     latest = self.s.ring.newest()
                     if latest is None or latest.jpeg != raw_frame.jpeg:
