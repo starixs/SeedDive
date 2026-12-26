@@ -573,8 +573,13 @@ def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_
             assert agent.stats["last_error"] == "effect_unknown"
             assert "no_visual_change@500,500" in agent._unconfirmed
             assert "click 320 200" in agent._unknown_lines
+            pending = agent._inspect_next_turn
+            assert pending is not None and pending.focus == (500, 500)
+            assert pending.frame.seq == 1
             # An unrelated voice turn needs the whole screen and the unconfirmed receipt.
             await agent._run_utterance(bytes(640))
+            assert agent._inspect_next_turn is None
+            assert client.commands == ["click 320 200"]
             assert tiers[0][0] == "cruise"
             assert tiers[1][0] == "cruise"
             assert "no_visual_change@500,500" in tiers[1][1]
