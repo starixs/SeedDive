@@ -11,10 +11,11 @@ import binascii
 import math
 import time
 from dataclasses import dataclass, replace
+from functools import cache
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Sequence
 
-from PIL import Image, ImageFile
+from PIL import Image, ImageChops, ImageFile
 
 from ..config import Config
 
@@ -265,7 +266,7 @@ class PixelDiffTracker:
         decoded_pair: tuple[Image.Image, Image.Image] | None = None
         decode_failed = False
 
-        def _net_tile_changed(tile_idx: int) -> bool:
+        def compare_tile(tile_idx: int) -> bool:
             nonlocal decoded_pair, decode_failed
             if raw_frame is None or raw_frame is latest_frame:
                 return True
@@ -294,22 +295,22 @@ class PixelDiffTracker:
             x1 = max(x0 + 1, ((col + 1) * w) // TILE_GRID_COLS)
             y0 = (row * h) // TILE_GRID_ROWS
             y1 = max(y0 + 1, ((row + 1) * h) // TILE_GRID_ROWS)
-            ca = a.crop((x0, y0, x1, y1)).tobytes()
-            cb = b.crop((x0, y0, x1, y1)).tobytes()
-            # JPEG-tolerant net check on just this single ~60x34 tile.
-            net_thresh = max(eff_delta, 16)
-            changed_px = 0
-            for i in range(0, len(ca) - 2, 3):
-                if (
-                    abs(ca[i] - cb[i]) >= net_thresh
-                    or abs(ca[i + 1] - cb[i + 1]) >= net_thresh
-                    or abs(ca[i + 2] - cb[i + 2]) >= net_thresh
-                ):
-                    changed_px += 1
-                    if changed_px >= eff_px:
-                        return True
-            return False
+            box = (x0, y0, x1, y1)
+            diff = ImageChops.difference(a.crop(box), b.crop(box))
+            if not diff.getbbox():
+                return False
+            # Count a pixel only once, even when several RGB channels changed.
+            red, green, blue = diff.split()
+            peak = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+            threshold = max(eff_delta, 16)
+            if not threshold <= 255:
+                return False
+            changed_px = sum(peak.histogram()[math.ceil(threshold) :])
+            return changed_px > 0 and changed_px >= eff_px
 
+        # Repeated hits compare the same two images. Share only the boolean
+        # for this observation and keep single-frame confirmations decode-free.
+        _net_tile_changed = cache(compare_tile) if multi_frame else compare_tile
         saw_remote_meaningful = False
         for frame_obj, tiles, overflow in parsed:
             is_latest = frame_obj is latest_frame

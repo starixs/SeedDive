@@ -290,6 +290,59 @@ class _TileDiffClient:
                 asyncio.create_task(self._on_command(item["line"], at, len(self.commands)))
 
 
+def test_repeated_tiles_compare_once_per_pair_and_recheck_the_next_picture(monkeypatch):
+    tracker = PixelDiffTracker()
+    tile = 10 * 32 + 8
+    rect = (480, 337, 540, 371)
+    base = _solid_img()
+    flash, clock = base.copy(), base.copy()
+    ImageDraw.Draw(flash).rectangle((490, 345, 510, 365), fill="black")
+    ImageDraw.Draw(clock).rectangle((1865, 1045, 1900, 1060), fill="black")
+    raw = _frame_with_diff(1, jpeg=_make_jpeg(base))
+    change = [(tile, 441, 240, 21, 21)]
+    first = _frame_with_diff(2, tiles=change, jpeg=_make_jpeg(flash))
+    reverted = _frame_with_diff(3, tiles=change, jpeg=_make_jpeg(clock))
+    assert raw.jpeg != reverted.jpeg
+
+    crop = Image.Image.crop
+    regions = []
+
+    def track(im, box):
+        regions.append(box)
+        return crop(im, box)
+
+    monkeypatch.setattr(Image.Image, "crop", track)
+    assert tracker.classify_change([first, reverted], now=1, raw_frame=raw) == (False, False)
+    assert regions == [rect, rect]
+
+    # The same index can change again. A previous negative must not outlive the pair.
+    regions.clear()
+    final = _frame_with_diff(4, tiles=change, jpeg=first.jpeg)
+    assert tracker.classify_change([reverted, final], now=2, raw_frame=raw) == (True, True)
+    assert regions == [rect, rect]
+
+
+def test_net_tile_threshold_counts_pixels_not_channels(monkeypatch):
+    # Control the decoded pixels so JPEG rounding cannot blur the threshold.
+    base = _solid_img(256, 256, (100, 100, 100))
+    latest = base.copy()
+    images = {b"base": base, b"latest": latest}
+    monkeypatch.setattr(Image, "open", lambda stream: images[stream.getvalue()].copy())
+    tile = 10 * 32 + 8
+    raw = Frame(b"base", 256, 256, 1.0, seq=1)
+    changes = {"diff_tiles": [(tile, 64, 32, 8, 8)]}
+    first = Frame(b"flash", 256, 256, 1.1, seq=2, meta=changes)
+    last = Frame(b"latest", 256, 256, 1.2, seq=3, meta=changes)
+    tracker = PixelDiffTracker()
+    for i in range(9):
+        latest.putpixel((64 + i % 8, 80 + i // 8), (68, 132, 68))
+    latest.putpixel((65, 81), (115, 85, 115))
+    assert tracker.classify_change([first, last], now=2, raw_frame=raw) == (False, False)
+    latest.putpixel((65, 81), (100, 100, 84))
+    assert tracker.classify_change([first, last], now=2, raw_frame=raw) == (True, False)
+    assert tracker.classify_change([first, last], now=2, raw_frame=raw, min_delta=17) == (False, False)
+
+
 def test_calculator_single_digit_confirms_without_jpeg_decode(monkeypatch):
     """Positive control: clicking button '1' on a 1920x1080 screen where only a tiny remote
     Calculator digit '1' changes confirms immediately via client diff_tiles."""
