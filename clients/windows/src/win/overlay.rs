@@ -59,11 +59,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MSG,
-    PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible,
+    MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINDOW_EX_STYLE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
@@ -155,7 +155,9 @@ impl NativeOverlay {
             let _ = RegisterClassW(&wc);
 
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(OVERLAY_EX_STYLE_BITS),
+                // Windows 10 rejects capture exclusion on an already layered window.
+                // Set affinity while hidden, then restore and verify the full click-through style.
+                WINDOW_EX_STYLE(OVERLAY_EX_STYLE_BITS & !WS_EX_LAYERED.0),
                 class_name,
                 w!("StarDive Native Overlay"),
                 WS_POPUP,
@@ -185,7 +187,15 @@ impl NativeOverlay {
                 WDA_NONE
             };
             let capture_excluded = SetWindowDisplayAffinity(hwnd, affinity).is_ok() && exclude_capture;
-            if exclude_capture && !capture_excluded {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+            if !overlay_ex_style_has_zero_focus(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) {
+                return Err("overlay click-through unavailable".into());
+            }
+            let mut actual = 0;
+            if exclude_capture
+                && (!capture_excluded || GetWindowDisplayAffinity(hwnd, &mut actual).is_err() || actual != affinity.0)
+            {
                 return Err("overlay capture exclusion unavailable".into());
             }
 
@@ -1493,7 +1503,10 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
                 OverlayMsg::SetExcludeCapture(exclude) => {
                     exclude_capture = exclude;
                     if let Some(ref mut ov) = overlay {
-                        let _ = ov.set_capture_excluded(exclude);
+                        if ov.capture_excluded() != exclude && !ov.set_capture_excluded(exclude) {
+                            // Recreate with the new affinity before drawing another frame.
+                            overlay = None;
+                        }
                     }
                 }
                 OverlayMsg::Clear => {
@@ -1553,7 +1566,9 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
         let recreate = overlay.as_ref().is_none_or(|ov| ov.region() != desired);
         if recreate {
             overlay = None;
-            match NativeOverlay::create_for_indicator(desired, exclude_capture, Some(indicator)) {
+            // Embedded overlays have no external indicator HWND to authenticate.
+            let tag = (indicator != 0).then_some(indicator);
+            match NativeOverlay::create_for_indicator(desired, exclude_capture, tag) {
                 Ok(ov) => {
                     overlay = Some(ov);
                     dirty = true;
@@ -1616,6 +1631,19 @@ mod tests {
         .unwrap();
         frame.draw(board, ev, tx, Duration::from_secs(1));
         rx
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DirectComposition"]
+    fn embedded_overlay_commits_ink_without_an_external_indicator() {
+        let service = NativeOverlayService::spawn(true, 0);
+        let ev = crate::draw::RawDrawEvent::from_value(&serde_json::json!({
+            "shape":"box", "id":"check", "args":{"x":20,"y":20,"w":40,"h":40}
+        }))
+        .unwrap();
+        let committed = service.draw(ev);
+        service.clear();
+        assert!(committed);
     }
 
     #[test]

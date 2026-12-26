@@ -515,8 +515,7 @@ struct ResolvedService {
 }
 
 struct ResolvedScope {
-    scope: CaptureScope,
-    target_binding: Option<TargetBinding>,
+    private: Option<(TargetBinding, String)>,
     description: String,
     scope_tag: String,
 }
@@ -578,9 +577,9 @@ fn ensure_connected_session<'a>(
         .as_ref()
         .is_some_and(|s| s.key == desired_key && !s.sender.is_closed() && s.sender.fatal_error().is_none());
 
-    // Keep `STARDIVE_DISPLAY` bound for the lifetime of an active full-screen
-    // session (both `WinCapture::new` and `WinInput` display-scope guards read it).
-    if let Some(disp_key) = scope.scope_tag.strip_prefix("screen:") {
+    // Keep the input guard on the same monitor as capture for the entire session.
+    let display_key = scope.scope_tag.strip_prefix("screen:");
+    if let Some(disp_key) = display_key {
         // SAFETY: only the single session-host worker mutates `STARDIVE_DISPLAY`.
         unsafe { std::env::set_var("STARDIVE_DISPLAY", disp_key) };
     } else {
@@ -590,13 +589,15 @@ fn ensure_connected_session<'a>(
     if !reusable {
         *slot = None;
 
-        let backends = freefall_windows::win::backends_with_overlay(
-            scope.target_binding,
+        let mut backends = freefall_windows::win::backends_with_overlay(
+            scope.private.as_ref().map(|(binding, _)| *binding),
             mode == Mode::Background,
             Some(overlay.clone()),
+            display_key,
         )?;
 
-        if mode == Mode::Drive && scope.target_binding.is_none() {
+        if mode == Mode::Drive && scope.private.is_none() {
+            backends.input = Box::new(freefall_windows::win::input::WinInput::desktop());
             freefall_windows::win::catalog::prewarm_async();
         }
 
@@ -607,7 +608,7 @@ fn ensure_connected_session<'a>(
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
         cfg.mode = mode;
-        cfg.scope = scope.scope.clone();
+        cfg.scope = scope.capture_scope(backends.capture.selected_display())?;
         cfg.confirm = ConfirmPolicy::Defer;
         cfg.confirm_risky = confirm_risky;
         cfg.confirmations = Some(confirm_risky);
@@ -1674,6 +1675,21 @@ fn validate_base_url(raw: &str) -> Result<String, String> {
     Ok(url.trim_end_matches('/').to_string())
 }
 
+impl ResolvedScope {
+    fn capture_scope(&self, selected_display: Option<u32>) -> Result<CaptureScope, String> {
+        if let Some((binding, name)) = &self.private {
+            return Ok(CaptureScope::Private {
+                display: 1,
+                binding: *binding,
+                name: name.clone(),
+            });
+        }
+        // A Windows HMONITOR is not the one-based display index used by capture.
+        let display = selected_display.ok_or("请重新选择共享范围。")?;
+        Ok(CaptureScope::FullScreen { display })
+    }
+}
+
 fn resolve_scope(req: &Value, mode: Mode) -> Result<ResolvedScope, String> {
     let kind = req["scope"].as_str().unwrap_or("screen");
     let target = req["target"].as_str().unwrap_or("pointer");
@@ -1696,12 +1712,7 @@ fn resolve_scope(req: &Value, mode: Mode) -> Result<ResolvedScope, String> {
             return Err("所选应用已变化，请重新选择。".into());
         }
         return Ok(ResolvedScope {
-            scope: CaptureScope::Private {
-                display: 1,
-                binding,
-                name: found.exec.clone(),
-            },
-            target_binding: Some(binding),
+            private: Some((binding, found.exec)),
             description: format!("仅共享应用 {} 的窗口", found.display_name),
             scope_tag: format!("app:{}", found.key),
         });
@@ -1714,16 +1725,8 @@ fn resolve_scope(req: &Value, mode: Mode) -> Result<ResolvedScope, String> {
             screens.iter().find(|s| s.key == target)
         }
         .ok_or_else(|| "请重新选择共享范围。".to_string())?;
-        let disp_id = chosen
-            .key
-            .split(',')
-            .next()
-            .and_then(|s| s.parse::<isize>().ok())
-            .map(|h| h as u32)
-            .unwrap_or(1);
         return Ok(ResolvedScope {
-            scope: CaptureScope::FullScreen { display: disp_id },
-            target_binding: None,
+            private: None,
             description: format!("{} 上所有可见内容（可跨应用）", chosen.label),
             scope_tag: format!("screen:{}", chosen.key),
         });
@@ -2155,6 +2158,20 @@ fn friendly_problem(message: &str, provider: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_screen_requires_the_display_pinned_by_capture() {
+        let scope = ResolvedScope {
+            private: None,
+            description: String::new(),
+            scope_tag: "screen:65539,-1280,0,0,720".into(),
+        };
+        assert!(matches!(
+            scope.capture_scope(Some(2)),
+            Ok(CaptureScope::FullScreen { display: 2 })
+        ));
+        assert!(scope.capture_scope(None).is_err());
+    }
 
     #[test]
     fn ws_uplink_rejects_muted_stale_and_partial_audio_without_advancing_sequence() {
