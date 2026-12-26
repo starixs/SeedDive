@@ -7,25 +7,29 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .. import raixis_auth
+from ..act.keys import parse_combo
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
 from ..capture.ring import shows_after
-from ..commands import Command, MUTATING, parse_line
+from ..commands import Command, MUTATING, parse_line, quote
+from ..platforms import resolve_platform
 from ..config import (
     LIVE_DEFAULT_MAX_SECONDS,
     LIVE_DEFAULT_MAX_STEPS,
@@ -151,6 +155,146 @@ _ROI_CROP_HINT = (
     "本步请按当前放大图本身的 0-1000 坐标输出动作（左上 0,0，右下 1000,1000），系统会自动换算回整屏坐标；"
     "若目标不在当前放大范围内，请输出不带坐标的 inspect 恢复整屏。]"
 )
+_NO_VISUAL_CHANGE_HINT = (
+    "上一步动作客户端已派发并收到最新画面，但画面未见明显变化"
+    "（可能是目标输入框本已聚焦、方向键已到边界或页面仍在加载）。"
+    "禁止重复同一条操作，请结合最新画面决定继续下一步（如直接输入、换方向或 wait）或用 ask 向用户确认。"
+)
+_CLIPBOARD_COPIED_HINT = "区域截图已复制到剪贴板。可直接继续下一步（如切换应用并粘贴），如任务已完成请直接输出 done。"
+_ARROW_KEY_NAMES = frozenset({"left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"})
+
+
+def _no_visual_change_hint(cmd: ActionCommand) -> str:
+    """Return an evidence-driven modality-switch hint for zero-visual-change actions."""
+    if cmd.verb == "drag":
+        return (
+            "上一步鼠标拖拽已派发但画面零变化。该控件可能不响应拖拽滑动；"
+            "若为棋盘、网格或翻页界面，禁止重复拖拽，请改用键盘方向键（key left/right/up/down）或翻页键。"
+        )
+    if cmd.verb == "scroll":
+        return (
+            "上一步滚轮滚动已派发但画面零位移。可能焦点不在可滚区域、已触底，或该控件不响应滚轮；"
+            "请核对滚动条位置，若未到底则先点击内容区再改用 key pagedown / key down 或页内查找。"
+        )
+    if cmd.verb == "key":
+        combo = str(cmd.args.get("combo", "")).strip().lower()
+        if combo in _ARROW_KEY_NAMES:
+            return (
+                f"上一步方向键 {combo} 已派发但界面未变化（该方向可能已顶边或无法合并）。"
+                "禁止重复同一方向键，请立即改用其他有效方向。"
+            )
+    return _NO_VISUAL_CHANGE_HINT
+
+
+_MAX_NO_CHANGE_OBSERVES = 2
+_POST_ACTION_NO_CHANGE_SOFT_WAIT_S = 0.85
+
+_CONFIRM_APPROVE_RE = re.compile(
+    r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
+    r"allow(?:\s+once)?|approve|confirm|yes|ok|okay|send(?:\s+it)?|go\s+ahead|proceed)[。！!.,，\s]*$",
+    re.I,
+)
+_CONFIRM_CANCEL_RE = re.compile(
+    r"^(?:取消|拒绝|不要|不用了?|别发了?|不发了?|算了|停止|终止|不执行|不允许|"
+    r"cancel|decline|deny|reject|no|nope|stop|abort|don'?t(?:\s+send)?)[。！!.,，\s]*$",
+    re.I,
+)
+
+
+@dataclass
+class _PendingConfirm:
+    token: str
+    summary: str
+    cmd: ActionCommand
+    line: str
+    mode: str
+    sensitive_intent: bool
+    goal_text: str
+    created_at: float = field(default_factory=time.monotonic)
+
+
+def _replay_norm_key(cmd: ActionCommand) -> str | None:
+    """Return a resolution-independent normalized key for coordinate actions."""
+    v = cmd.verb
+    if v in ("click", "double_click", "right_click") and "x" in cmd.args and "y" in cmd.args:
+        return f"norm:{v}:{int(cmd.args['x'])},{int(cmd.args['y'])}"
+    if v == "drag" and all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+        return f"norm:drag:{int(cmd.args['x1'])},{int(cmd.args['y1'])}->{int(cmd.args['x2'])},{int(cmd.args['y2'])}"
+    if v == "scroll" and all(k in cmd.args for k in ("x", "y", "dx", "dy")):
+        return f"norm:scroll:{int(cmd.args['x'])},{int(cmd.args['y'])}:{int(cmd.args['dx'])},{int(cmd.args['dy'])}"
+    return None
+
+
+def _line_to_action_command(line: str, cmd: Command, frame: Frame) -> ActionCommand:
+    """Convert a planned local fast-lane Command back into a normalized ActionCommand for confirm handoff."""
+    if cmd.verb == "press":
+        combo = "+".join(str(k) for k in cmd.args.get("keys", ()))
+        return ActionCommand("key", {"combo": combo}, raw=f"key {combo}")
+    if cmd.verb in ("click", "double") and "x" in cmd.args and "y" in cmd.args:
+        xn, yn = logical_to_norm(float(cmd.args["x"]), float(cmd.args["y"]), frame.width, frame.height)
+        verb = (
+            "double_click"
+            if cmd.verb == "double"
+            else ("right_click" if cmd.args.get("button") == "right" else "click")
+        )
+        return ActionCommand(verb, {"x": xn, "y": yn}, raw=f"{verb} {xn} {yn}")
+    if cmd.verb == "open":
+        text = str(cmd.args.get("text", ""))
+        return ActionCommand("open", {"text": text}, raw=f"open {text}")
+    parsed_dsl = parse_dsl_line(line)
+    if parsed_dsl is not None:
+        return parsed_dsl
+    return ActionCommand(cmd.verb, dict(cmd.args), raw=line)
+
+
+def _is_confirm_approve_phrase(text: str) -> bool:
+    cleaned = (text or "").strip()
+    return bool(cleaned and len(cleaned) <= 32 and _CONFIRM_APPROVE_RE.fullmatch(cleaned))
+
+
+def _is_confirm_cancel_phrase(text: str) -> bool:
+    cleaned = (text or "").strip()
+    return bool(cleaned and len(cleaned) <= 32 and _CONFIRM_CANCEL_RE.fullmatch(cleaned))
+
+
+def _failure_reply_message(rcpt: str) -> str:
+    code = (rcpt or "").strip()
+    if code == "loop_blocked_same_zone":
+        return "同一区域连续点击无进展，已停止重复点击并准备重新核对画面。"
+    if code == "local_ax_guard_timeout":
+        return "敏感操作等待辅助功能核验超时，未执行操作。"
+    if code == "local_ax_guard_cancelled":
+        return "未通过本地安全确认，已取消操作。"
+    if code in ("readonly_mode", "skipped:readonly_mode"):
+        return "当前处于只读模式，未执行键鼠操作。"
+    if code == "confirm_target_changed":
+        return "等待确认期间目标窗口或控件已变化，未执行操作，请确认当前画面后再试。"
+    if code == "stale_context":
+        return "画面已因中断过期，已停止当前动作。"
+    if code in ("stale_target", "stale_view", "not_dispatched") or code.startswith("skipped_roi_mutated"):
+        return "操作前目标画面发生变化，未执行该动作，已停止。"
+    if code == "no_ack":
+        return "未收到客户端执行回执，无法核实动作是否生效，为防误操作已停止。"
+    if code == "open_unavailable":
+        return "当前模式或共享范围不支持直接打开该应用，已停止。"
+    if code in ("off_target_window", "off_target_app", "no_target_app"):
+        return "目标窗口不在当前共享或前台范围内，未执行操作，已停止。"
+    if code in ("focus_unverified", "type_target_mismatch"):
+        return "无法核实当前输入焦点，为防误输入已停止。"
+    if code == "frame_held":
+        return "画面共享已暂停（如密码保护或权限受限），未执行操作。"
+    if "no permission to post events" in code or "accessibility" in code.lower():
+        return "缺少 macOS 辅助功能权限，无法发送键鼠操作。请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。"
+    if code == "bad_command" or code.startswith("bad_command:"):
+        return "生成的控制指令格式不被客户端接受，已停止执行。"
+    if code == "mode_unavailable":
+        return "当前执行模式不可用或已停止，未执行操作。"
+    if code == "element_disabled":
+        return "目标控件当前处于禁用状态，未执行操作。"
+    if code == "copy_failed":
+        return "区域截图写入剪贴板失败，请重试。"
+    return "无法核实上一步是否生效，为防重复执行已停止。"
+
 
 _KEY_NORM = {
     "arrowup": "up",
@@ -196,13 +340,24 @@ def dsl_to_stardive_line(
         return f"scroll {px(int(cmd.args['x']))} {py(int(cmd.args['y']))} {int(cmd.args['dx'])} {int(cmd.args['dy'])}"
     if v in ("type", "open"):
         text = str(cmd.args.get("text", ""))
-        return f"{v} {json.dumps(text, ensure_ascii=False)}"
+        return f"{v} {quote(text)}"
     if v == "key":
         raw = str(cmd.args.get("combo", "")).strip()
         if not raw:
             return None
+        parsed_keys = parse_combo(raw)
+        if parsed_keys:
+            return "press " + "+".join(parsed_keys)
         parts = [_KEY_NORM.get(p.strip().lower(), p.strip().lower()) for p in raw.split("+") if p.strip()]
-        return "press " + "+".join(parts)
+        return ("press " + "+".join(parts)) if parts else None
+    if v == "copy":
+        if width < 8 or height < 8:
+            return None
+        x = max(0, min(width - 8, round(int(cmd.args["x"]) * width / 1000.0)))
+        y = max(0, min(height - 8, round(int(cmd.args["y"]) * height / 1000.0)))
+        w = max(8, min(width - x, round(int(cmd.args["w"]) * width / 1000.0)))
+        h = max(8, min(height - y, round(int(cmd.args["h"]) * height / 1000.0)))
+        return f"copy {x} {y} {w} {h}"
     if v == "wait":
         return f"wait {int(cmd.args.get('ms', 300))}"
     if v == "draw_box":
@@ -769,6 +924,7 @@ class QwenDirectLiveAgent:
         self._write_queue = self.context.writes
         self._worker: asyncio.Task[None] | None = None
         self._write_worker: asyncio.Task[None] | None = None
+        self._vision_executor: ThreadPoolExecutor | None = None
         self._active_turn: asyncio.Task[None] | None = None
         self._idle_timer: asyncio.Task[None] | None = None
         self._revoke_close_task: asyncio.Task[None] | None = None
@@ -776,12 +932,15 @@ class QwenDirectLiveAgent:
         self._clicked_field: str | WindowsField | None = None
         self._unconfirmed = ""
         self._unknown_lines: set[str] = set()
+        self._unknown_norm_keys: set[str] = set()
         self._click_anchors: OrderedDict[str, bytes] = OrderedDict()
         self._click_anchor_lumas: OrderedDict[str, bytes] = OrderedDict()
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._stalled_click_zones: list[ClickZoneState] = []
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
+        self._pending_confirm: _PendingConfirm | None = None
+        self._no_change_observe_count: int = 0
         self._checkpoint_paused: bool = False
         self._takeover_paused: bool = False
         self._last_takeover_scope: str = ""
@@ -863,19 +1022,54 @@ class QwenDirectLiveAgent:
     def _effective_base_prompt(self) -> str:
         if self._custom_system_prompt is not None:
             return self._custom_system_prompt
-        prompt = DEFAULT_SYSTEM_PROMPT.replace(
-            "- draw_label X Y TEXT",
-            '- draw_label X Y TEXT (or callout X Y [tone=info|warn|error|ok|note] "TEXT")',
+        platform = resolve_platform(getattr(self.s, "platform", None))
+        if platform == "macos":
+            key_hint = (
+                "- key COMBO (当前系统为 macOS，快捷键用 cmd+c/cmd+v/cmd+a/cmd+f/cmd+l/cmd+down 等 cmd 组合，"
+                "勿误用 ctrl；支持 left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
+            )
+            find_shortcut = "key cmd+f"
+            bottom_shortcut = "key cmd+down / key end"
+        else:
+            key_hint = (
+                "- key COMBO (快捷键用 ctrl+c/ctrl+v/ctrl+a/ctrl+f/ctrl+l/ctrl+end 等 ctrl 组合；"
+                "支持 left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
+            )
+            find_shortcut = "key ctrl+f"
+            bottom_shortcut = "key ctrl+end / key end"
+        prompt = (
+            DEFAULT_SYSTEM_PROMPT.replace(
+                "- draw_label X Y TEXT",
+                '- draw_label X Y TEXT (or callout X Y [tone=info|warn|error|ok|note] "TEXT")',
+            )
+            .replace("- key COMBO", key_hint)
+            .replace(
+                "- clear",
+                "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
+            )
         )
+        next_rule = 9
         if self._can_open():
             prompt = prompt.replace(
                 "- click X Y",
                 "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
             ) + (
-                "9. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
+                f"{next_rule}. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
                 "不要猜图标坐标或用快捷键。访问网页或网页搜索时，先 open 浏览器 再在浏览器内操作，"
                 "不要对网址或路径用 open。等待新画面并核实目标后再继续，结果未知不要重试。\n"
             )
+            next_rule += 1
+        prompt += (
+            f"{next_rule}. 按交互语义选输入方式：离散网格/棋盘/列表项移动或翻页，优先用键盘方向键"
+            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选或画布移动时用 drag。"
+            "若上一步 drag 或 scroll 派发后画面无变化，不要重复同一方式，改用键盘方向键、点击内容区聚焦后翻页或页内搜索。\n"
+            f"{next_rule + 1}. 自主匹配浏览策略与速度：非精细化快速定位（找关键词、找特定条目、直接看末尾）"
+            f"优先用 {find_shortcut} 页内搜索、{bottom_shortcut} 跳底、key pagedown 或大步长快滑（如 scroll 500 500 0 800）；"
+            "精细化逐段细看（逐条审查、通读核对数字条款不漏项）用小步长慢滑（如 scroll 500 500 0 360 留重叠区），"
+            "边看边用 note 记录本屏要点，密集细节先 inspect。\n"
+            f"{next_rule + 2}. 用户要求截取屏幕某个区域/卡片放到剪贴板时，直接输出 copy X Y W H"
+            "（0-1000 归一化左上角与宽高），不要用系统截图快捷键（如 cmd+shift+4）。\n"
+        )
         return prompt
 
     def _build_system_prompt(self, *, mark_synced: bool = False) -> str:
@@ -983,7 +1177,11 @@ class QwenDirectLiveAgent:
 
     def _is_speaking(self) -> bool:
         if self.duplex is not None:
-            return self.duplex.gate.state == "open" or self.duplex.current is not None
+            return (
+                self.duplex.gate.state == "open"
+                or self.duplex.current is not None
+                or self.duplex.finishing is not None
+            )
         return bool(self.vad.is_speaking)
 
     def _arm_idle_disconnect(self) -> None:
@@ -1066,7 +1264,7 @@ class QwenDirectLiveAgent:
         self._discard_pending_audio(cancel_in_flight=not (self.is_running_task() or self._busy))
         if self.duplex:
             self.duplex.gate.reset()
-            self.duplex.reset_candidate("cancelled")
+            self.duplex.reset_candidate("cancelled", include_finishing=True)
         self._pcm16_buf.clear()
         self._speech_authority = None
         self.vad.reset()
@@ -1132,6 +1330,31 @@ class QwenDirectLiveAgent:
                     )
                 if self.flywheel is not None:
                     await self.flywheel.close()
+                executor, self._vision_executor = self._vision_executor, None
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _run_vision(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """Run CPU-heavy image scaling/JPEG encoding on a dedicated single-thread executor off the event loop."""
+        if self._closed:
+            raise asyncio.CancelledError("agent closed")
+        if self._vision_executor is None:
+            self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skydive-vision")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._vision_executor, partial(fn, *args, **kwargs))
+
+    def _frame_is_readonly_display(self, frame: Frame | None) -> bool:
+        """Ground-truth multi-display topology check: True when `frame` comes from a read-only secondary display."""
+        if frame is None:
+            return False
+        inbox = getattr(self.s, "display_inbox", None)
+        frame_disp = frame.meta.get("display")
+        return (
+            inbox is not None
+            and frame_disp is not None
+            and inbox.foreground is not None
+            and frame_disp != inbox.foreground
+        )
 
     def _diag_caps(self) -> list[str]:
         raw_caps = getattr(self.s, "capabilities", ()) or ()
@@ -1422,14 +1645,24 @@ class QwenDirectLiveAgent:
             return
         if self.duplex:
             self._pcm16_buf.extend(payload)
-            complete = len(self._pcm16_buf) // 960 * 960
-            if self.flywheel and complete:
-                self.flywheel.record_audio(
-                    time.monotonic(),
-                    resample_pcm16(bytes(self._pcm16_buf[:complete]), self.rate, SAMPLE_RATE),
-                    seq=seq,
-                    client_ts=client_ts,
-                )
+            if self.flywheel is not None:
+                # Resample once to 16 kHz (640B per 20ms packet) and feed the same 16 kHz packets
+                # to both FlywheelRecorder and AudioGate so AudioGate skips a duplicate resample_pcm16.
+                resampled_packets: list[bytes] = []
+                while len(self._pcm16_buf) >= 960:
+                    packet_24k = bytes(self._pcm16_buf[:960])
+                    del self._pcm16_buf[:960]
+                    resampled_packets.append(resample_pcm16(packet_24k, self.rate, SAMPLE_RATE))
+                if resampled_packets:
+                    self.flywheel.record_audio(
+                        time.monotonic(),
+                        b"".join(resampled_packets),
+                        seq=seq,
+                        client_ts=client_ts,
+                    )
+                    for packet_16k in resampled_packets:
+                        self.duplex.feed(packet_16k, seq, client_ts)
+                return
             while len(self._pcm16_buf) >= 960:
                 packet = bytes(self._pcm16_buf[:960])
                 del self._pcm16_buf[:960]
@@ -1489,6 +1722,7 @@ class QwenDirectLiveAgent:
             self._inspect_next_turn = False
             self._inspect_next_reason = "none"
             self._pending_ask_options.clear()
+            self._pending_confirm = None
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
         self._discard_queued_turns("superseded")
@@ -1608,12 +1842,15 @@ class QwenDirectLiveAgent:
         self.context.system_prompt = self._base_system_prompt
         self._unconfirmed = ""
         self._unknown_lines.clear()
+        self._unknown_norm_keys.clear()
         self._click_anchors.clear()
         self._click_anchor_lumas.clear()
         self._pending_tile_meta.clear()
         self._stalled_click_zones.clear()
         self._last_reported_goal = None
         self._pending_ask_options.clear()
+        self._pending_confirm = None
+        self._no_change_observe_count = 0
         self._checkpoint_paused = False
         self._takeover_paused = False
         self._last_takeover_scope = ""
@@ -1758,7 +1995,7 @@ class QwenDirectLiveAgent:
         self._audio_paused = True
         if self.duplex:
             self.duplex.gate.reset()
-            self.duplex.reset_candidate("cancelled")
+            self.duplex.reset_candidate("cancelled", include_finishing=True)
         # Preserve an already-queued utterance or text turn if `_loop` has not
         # dequeued it yet, and never cancel an in-flight prestream send on an
         # active turn (doing so would close the WS mid-step-0).
@@ -1819,6 +2056,7 @@ class QwenDirectLiveAgent:
             self._inspect_next_turn = False
             self._inspect_next_reason = "none"
             self._pending_ask_options.clear()
+            self._pending_confirm = None
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
         self._wake_when_settled = False
@@ -1915,6 +2153,9 @@ class QwenDirectLiveAgent:
         if raw_frame is None or self.s.frame_hold(raw_frame) is not None or self._sharing_disabled():
             return False
 
+        display_readonly = self._frame_is_readonly_display(raw_frame)
+        effective_readonly = bool(readonly or display_readonly)
+
         turn_authority = self._capture_authority() if authority is None else authority
         if reason := self._turn_block_reason(turn_authority):
             await self._reject_blocked(reason, text_input=text_input)
@@ -1932,6 +2173,22 @@ class QwenDirectLiveAgent:
         planned = plan_fast_lane(intent, frame=raw_frame, pointer_px=pointer_px, match_ms=match_ms)
         if planned is None:
             return False
+
+        # Reuse the main-path multi-display readonly topology guard: block any write action
+        # targeting a read-only secondary display before dispatching to the client.
+        ro_decisions = [evaluate_readonly_dispatch(cmd.verb, readonly=effective_readonly) for cmd in planned.commands]
+        if any(dec.blocked for dec in ro_decisions):
+            if prestreamed_audio:
+                await self._retire_prestreamed_audio("read_only_display" if display_readonly else "readonly_mode")
+            self.stats["readonly_blocks"] += 1
+            self.stats["last_error"] = "read_only_display" if display_readonly else "readonly_mode"
+            await self._emit_reply(
+                "当前屏幕属于只读参考屏，未执行键鼠操作。如需操作该屏，请先在「隐私与共享」中将其设为操作屏。"
+                if display_readonly
+                else _failure_reply_message("readonly_mode"),
+                text_input=text_input,
+            )
+            return True
 
         # Pre-click zero-decode ROI mutation guard for local pointer clicks:
         # if a sudden popup mutated the target before dispatch, fall back to cloud on the fresh frame.
@@ -1958,14 +2215,16 @@ class QwenDirectLiveAgent:
         await self.s.label("Working")
         frame_ts = time.monotonic()
         wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
-        from ..server.dispatch import LiveStep
+        from freefall.server.dispatch import LiveStep
 
         step = LiveStep(
             raw_frame,
             self.s.mode,
             frame_ts=wire_ts,
             epoch=self._interrupt_seq,
-            sensitive_intent=True if is_sensitive_intent(cleaned) else None,
+            readonly_mode=True if (effective_readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
+            sensitive_intent=True if (not effective_readonly and is_sensitive_intent(cleaned)) else None,
+            confirm_handoff=True if self.s.direct_live_client else None,
         )
         step.target_valid = lambda: (
             self._turn_block_reason(turn_authority) is None and (intent.kind != "open" or self._target_valid())
@@ -1996,7 +2255,34 @@ class QwenDirectLiveAgent:
             return True
 
         acknowledged = step.acknowledged_at is not None
-        if step.sent and not getattr(step, "not_executed", False) and not acknowledged:
+        if not acknowledged and step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
+            tok, summary = step.confirm_pending
+            cmd0 = planned.commands[0]
+            line0 = planned.lines[0]
+            dsl_cmd = _line_to_action_command(line0, cmd0, raw_frame)
+            self._pending_confirm = _PendingConfirm(
+                token=tok,
+                summary=summary,
+                cmd=dsl_cmd,
+                line=line0,
+                mode=self.s.mode,
+                sensitive_intent=bool(is_sensitive_intent(cleaned)),
+                goal_text=cleaned,
+                created_at=time.monotonic(),
+            )
+            self._checkpoint_paused = True
+            self._pending_ask_options = ["允许本次", "取消"]
+            self._unconfirmed = ""
+            self._discard_queued_turns("superseded")
+            if self.duplex:
+                self.duplex.mailbox.clear_all()
+            await self._emit_reply(
+                f"{summary}\n可直接说「允许」或点击下方按钮确认。",
+                text_input=text_input,
+                kind="question",
+                options=["允许本次", "取消"],
+            )
+        elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             # Dispatched with unknown or rejected outcome: preserve exact anti-replay state.
             for line, cmd in zip(planned.lines, planned.commands):
                 if cmd.verb in MUTATING:
@@ -2004,16 +2290,24 @@ class QwenDirectLiveAgent:
                     self._unknown_lines.add(key)
                     self._unconfirmed = f"{cmd.verb}->{step.error or 'effect_unknown'}"
             self.stats["last_error"] = step.error or "effect_unknown"
-            await self._emit_reply("操作未确认，已停止。", text_input=text_input)
-        elif not step.sent:
-            # Denied by SafetyGate or blocked before dispatch: never count as a hit and report clearly.
+            await self._emit_reply(_failure_reply_message(step.error or "effect_unknown"), text_input=text_input)
+        elif not step.sent or getattr(step, "not_executed", False):
+            # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
+            # never poison replay state and report the exact refusal cleanly.
             self.stats["last_error"] = step.error or "denied"
-            denied_msg = (
-                "该操作已被安全规则拦截，未执行。"
-                if any(isinstance(r, str) and "denied" in r.lower() for r in results)
-                or step.error in ("denied", "readonly_mode")
-                else "操作未执行，请确认当前画面后再试。"
-            )
+            if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
+                denied_msg = _failure_reply_message(step.error)
+            elif (
+                any(isinstance(r, str) and "denied" in r.lower() for r in results)
+                or step.error in ("denied", "readonly_mode", "skipped:readonly_mode")
+            ):
+                denied_msg = (
+                    _failure_reply_message("readonly_mode")
+                    if step.error in ("readonly_mode", "skipped:readonly_mode")
+                    else "该操作已被安全规则拦截，未执行。"
+                )
+            else:
+                denied_msg = "操作未执行，请确认当前画面后再试。"
             await self._emit_reply(denied_msg, text_input=text_input)
         else:
             self.stats["local_fast_lane_hits"] += 1
@@ -2110,6 +2404,8 @@ class QwenDirectLiveAgent:
             return False
         self.stats["strategy_handoffs"] += 1
         self._pending_ask_options.clear()
+        self._pending_confirm = None
+        self._no_change_observe_count = 0
         self._checkpoint_paused = False
         self._takeover_paused = False
         self._trace("turn_end", status=status if status in ("done", "asked") else "cancelled")
@@ -2166,10 +2462,19 @@ class QwenDirectLiveAgent:
         # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
         self._opened = None
         self._opened_windows_fg = None
+        has_pending_confirm = self._pending_confirm is not None
+        confirm_reply = has_pending_confirm and (
+            _is_confirm_approve_phrase(cleaned) or _is_confirm_cancel_phrase(cleaned)
+        )
+        if has_pending_confirm and not confirm_reply:
+            # An unrelated new request supersedes the paused confirmation before fast-lane runs.
+            self._pending_confirm = None
+            self._checkpoint_paused = False
+            self._pending_ask_options.clear()
         try:
-            if await self._try_live_strategy(cleaned, text_input=True, authority=authority):
+            if not confirm_reply and await self._try_live_strategy(cleaned, text_input=True, authority=authority):
                 return
-            if await self._try_local_fast_lane(
+            if not confirm_reply and await self._try_local_fast_lane(
                 cleaned,
                 pointer=pointer,
                 speech_cursor=cursor,
@@ -2613,6 +2918,7 @@ class QwenDirectLiveAgent:
         local_transcript: str = "",
         text_input: bool = False,
         skip_fast_lane: bool = False,
+        utterance_started_at: float | None = None,
     ) -> None:
         if stop and audio_pcm:
             if not self._closed and not self.s.stopping:
@@ -2629,6 +2935,8 @@ class QwenDirectLiveAgent:
         self._invalid_open_retries = 0
         self._empty_step_retries = 0
         self._redundant_open_forgiven = False
+        self._no_change_observe_count = 0
+        self._stale_observe_count = 0
         self._cancel_idle_timer()
         turn_revoke_gen = self.context.revoke_generation
 
@@ -2650,11 +2958,42 @@ class QwenDirectLiveAgent:
             **({"speech": speech} if speech is not None else {}),
         )
         self._clicked_field = None
+        pending_confirm_for_turn = self._pending_confirm
+        if (
+            pending_confirm_for_turn is not None
+            and utterance_started_at is not None
+            and utterance_started_at < pending_confirm_for_turn.created_at
+        ):
+            # Speech/text that began before the confirmation prompt was shown can never approve or cancel it.
+            if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                await self.duplex.clear_active_audio()
+            elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
+                with suppress(Exception):
+                    await self.adapter.clear_live_audio()
+            if not self._closed and not self.s.stopping:
+                await self.s.label("Listening")
+            self._busy = False
+            return
         if audio_pcm or text_input:
+            self._pending_confirm = None
             self._opened = None
             self._opened_windows_fg = None
-            if not interrupted:
+            reply_candidate = (user_note if text_input else local_transcript).strip()
+            is_confirm_cont = bool(
+                pending_confirm_for_turn is not None
+                and (not reply_candidate or _is_confirm_approve_phrase(reply_candidate))
+            )
+            is_ckpt_cont = bool(
+                (self._checkpoint_paused or self._takeover_paused)
+                and (
+                    not reply_candidate
+                    or is_checkpoint_resume_phrase(reply_candidate)
+                    or _matches_pending_option(reply_candidate, self._pending_ask_options)
+                )
+            )
+            if not (interrupted and bool(self._unconfirmed)) and not is_confirm_cont and not is_ckpt_cont:
                 self._unknown_lines.clear()
+                self._unknown_norm_keys.clear()
         if audio_pcm:
             await self.s.emit("live.activity", who="user", active=False)
         await self.s.label("Working")
@@ -2702,6 +3041,8 @@ class QwenDirectLiveAgent:
             sensitive_intent = is_sensitive_intent(self.context._live_notes)
 
         fast_lane_text = user_note if text_input else local_transcript
+        if pending_confirm_for_turn is not None:
+            skip_fast_lane = True
         if fast_lane_text and not skip_fast_lane:
             handled_strategy = False
             try:
@@ -2938,8 +3279,149 @@ class QwenDirectLiveAgent:
         turn_tokens = 0
         last_milestone_step = 0
         index = 0
+        early_confirm_done = False
         try:
-            while True:
+            if pending_confirm_for_turn is not None:
+                confirm_reply = (user_note if text_input else local_transcript).strip()
+                if confirm_reply and _is_confirm_cancel_phrase(confirm_reply):
+                    if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                        await self.duplex.clear_active_audio()
+                    elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
+                        with suppress(Exception):
+                            await self.adapter.clear_live_audio()
+                    self._checkpoint_paused = False
+                    self._takeover_paused = False
+                    self._pending_ask_options.clear()
+                    pending_confirm_for_turn = None
+                    await self._emit_reply("已取消该操作。", text_input=text_input)
+                    outcome = "done"
+                    early_confirm_done = True
+                elif confirm_reply and _is_confirm_approve_phrase(confirm_reply):
+                    if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                        await self.duplex.clear_active_audio()
+                    elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
+                        with suppress(Exception):
+                            await self.adapter.clear_live_audio()
+                    self._checkpoint_paused = False
+                    self._takeover_paused = False
+                    self._pending_ask_options.clear()
+                    approved_item = pending_confirm_for_turn
+                    pending_confirm_for_turn = None
+                    latest_frame = await self._get_latest_frame(authority=turn_authority)
+                    if latest_frame is None:
+                        reason = getattr(self, "_no_frame_reason", "") or "no_frame"
+                        outcome = "error"
+                        turn_err = reason
+                        turn_verbs.append(approved_item.cmd.verb)
+                        turn_steps += 1
+                        await self._reject_blocked(reason, clear_ink=False, text_input=text_input)
+                        early_confirm_done = True
+                    else:
+                        step_t0_confirm = time.monotonic()
+                        rcpt, ctrl = await self._dispatch_dsl(
+                            approved_item.cmd,
+                            latest_frame,
+                            step_t0_confirm,
+                            authority=turn_authority,
+                            readonly=False,
+                            display_readonly=False,
+                            sensitive_intent=approved_item.sensitive_intent,
+                            text_input=text_input,
+                            progress=progress,
+                            generation=_turn_write_gen(),
+                            confirm_token=approved_item.token,
+                        )
+                        dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
+                            "ok",
+                            "dispatched",
+                            "dispatched_check_new_frame",
+                            "dispatched_no_visual_change",
+                            "field_value_verified",
+                            "already_open_foreground",
+                        )
+                        if ctrl == "authority_blocked":
+                            outcome = "error"
+                            turn_err = rcpt
+                            turn_verbs.append(approved_item.cmd.verb)
+                            turn_steps += 1
+                            self._emit_diag_trace(
+                                turn=self.stats["turns"],
+                                step=self.context.step_count + 1,
+                                idx=0,
+                                ev="step",
+                                **{"in": turn_in},
+                                mode=self.s.mode,
+                                tier="cruise",
+                                inspect_src="none",
+                                hires="none",
+                                verbs=[approved_item.cmd.verb],
+                                ctrl="cancelled",
+                                rcpt=[rcpt],
+                                err=rcpt,
+                                dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
+                            )
+                            await self._reject_blocked(rcpt, clear_ink=True, text_input=text_input)
+                            early_confirm_done = True
+                        elif ctrl in ("confirm_handoff", "pause_no_change"):
+                            turn_verbs.append(approved_item.cmd.verb)
+                            turn_steps += 1
+                            outcome = "asked"
+                            early_confirm_done = True
+                        elif not dispatched_ok:
+                            self.stats["last_error"] = rcpt
+                            turn_err = rcpt
+                            turn_verbs.append(approved_item.cmd.verb)
+                            turn_steps += 1
+                            self._emit_diag_trace(
+                                turn=self.stats["turns"],
+                                step=self.context.step_count + 1,
+                                idx=0,
+                                ev="step",
+                                **{"in": turn_in},
+                                mode=self.s.mode,
+                                tier="cruise",
+                                inspect_src="none",
+                                hires="none",
+                                verbs=[approved_item.cmd.verb],
+                                ctrl="failed",
+                                rcpt=[rcpt],
+                                err=rcpt,
+                                dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
+                            )
+                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
+                            outcome = "failed"
+                            early_confirm_done = True
+                        else:
+                            action_steps += 1
+                            turn_verbs.append(approved_item.cmd.verb)
+                            last_receipt = f"{approved_item.cmd.verb}->{rcpt}"
+                            self.context.remember_action(approved_item.cmd.raw, rcpt)
+                            pending_pcm = None
+                            pending_prestreamed = False
+                            goal_ref = approved_item.goal_text or self.context.active_primary_goal_text
+                            goal_note = f"原目标「{goal_ref}」。" if goal_ref else ""
+                            pending_text = (
+                                f"[用户已确认并执行高危操作：{approved_item.summary}（回执：{rcpt}）。"
+                                f"{goal_note}请核对最新画面确认结果；如已完成请直接输出 done，如还有后续步骤请继续。]"
+                            )
+                            if rcpt == "dispatched_no_visual_change":
+                                input_hint = _NO_VISUAL_CHANGE_HINT
+                elif audio_pcm and not confirm_reply:
+                    # Pure-audio confirmation (Official Edition without local ASR):
+                    # let the native realtime model interpret the user's spoken decision on idx == 0.
+                    confirm_anchor = (
+                        f"[高危操作待用户语音确认：{pending_confirm_for_turn.summary}。"
+                        "请严格根据用户这段语音决定："
+                        "若用户明确同意执行（如说“允许/可以/好/发吧/发送/确认/继续”），请只输出一行 confirm_allow；"
+                        "若用户拒绝或取消（如说“取消/别发/算了/不要”），请只输出一行 confirm_deny；"
+                        "若用户提出了修改内容或新的指令，请忽略本次待确认动作，直接按用户新指令操作。]"
+                    )
+                    pending_text = f"{confirm_anchor}\n{pending_text}".rstrip()
+                else:
+                    # User typed or spoke a brand-new unrelated instruction: retire pending confirm.
+                    pending_confirm_for_turn = None
+
+            while not early_confirm_done:
                 if index > 0:
                     if self.max_turn_seconds > 0 and (time.monotonic() - turn_t0) >= self.max_turn_seconds:
                         outcome = "timeout"
@@ -3040,7 +3522,8 @@ class QwenDirectLiveAgent:
                     display, region, point = speech_cursor
                     if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
                         marker = point
-                scaled: ScaledFrame = scale_frame(
+                scaled: ScaledFrame = await self._run_vision(
+                    scale_frame,
                     raw_frame.jpeg,
                     cursor_norm=marker,
                     # The session clock timestamps receipt of this exact image.
@@ -3164,6 +3647,7 @@ class QwenDirectLiveAgent:
                     events,
                     *,
                     final=False,
+                    index=index,
                     raw_frame=raw_frame,
                     frame_ts=frame_ts,
                     turn_rec=turn_rec,
@@ -3183,7 +3667,7 @@ class QwenDirectLiveAgent:
                         blocked_by, \
                         last_action
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
-                    nonlocal turn_model_inspect, sensitive_intent
+                    nonlocal turn_model_inspect, sensitive_intent, pending_confirm_for_turn
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
@@ -3248,21 +3732,58 @@ class QwenDirectLiveAgent:
                             cmd_text = str(cmd.args.get("text", "")).strip()
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
-                        rcpt, control = await self._dispatch_dsl(
-                            cmd,
-                            raw_frame,
-                            frame_ts,
-                            authority=turn_authority,
-                            readonly=readonly_intent,
-                            display_readonly=display_readonly,
-                            sensitive_intent=sensitive_intent,
-                            text_input=text_input,
-                            progress=progress,
-                            generation=_turn_write_gen(),
-                        )
+                        if cmd.verb == "confirm_allow":
+                            if index == 0 and pending_confirm_for_turn is not None:
+                                approved_item = pending_confirm_for_turn
+                                pending_confirm_for_turn = None
+                                rcpt, control = await self._dispatch_dsl(
+                                    approved_item.cmd,
+                                    raw_frame,
+                                    frame_ts,
+                                    authority=turn_authority,
+                                    readonly=False,
+                                    display_readonly=False,
+                                    sensitive_intent=approved_item.sensitive_intent,
+                                    text_input=text_input,
+                                    progress=progress,
+                                    generation=_turn_write_gen(),
+                                    confirm_token=approved_item.token,
+                                )
+                            else:
+                                rcpt, control = "ignored", "continue"
+                        elif cmd.verb == "confirm_deny":
+                            pending_confirm_for_turn = None
+                            self._checkpoint_paused = False
+                            self._takeover_paused = False
+                            self._pending_ask_options.clear()
+                            await self._emit_reply("已取消该操作。", text_input=text_input)
+                            replied_this_step = True
+                            executed.append("confirm_deny->cancelled")
+                            control = "done"
+                            return
+                        else:
+                            if index == 0 and pending_confirm_for_turn is not None:
+                                pending_confirm_for_turn = None
+                            rcpt, control = await self._dispatch_dsl(
+                                cmd,
+                                raw_frame,
+                                frame_ts,
+                                authority=turn_authority,
+                                readonly=readonly_intent,
+                                display_readonly=display_readonly,
+                                sensitive_intent=sensitive_intent,
+                                text_input=text_input,
+                                progress=progress,
+                                generation=_turn_write_gen(),
+                            )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
                             control = "cancelled"
+                            return
+                        if control in ("confirm_handoff", "pause_no_change"):
+                            replied_this_step = True
+                            executed.append(f"{cmd.verb}->{rcpt}")
+                            control = "asked"
                             return
                         last_action = cmd
                         if self.replay:
@@ -3277,6 +3798,12 @@ class QwenDirectLiveAgent:
                                 replied_this_step = True
                         elif control == "asked" and str(cmd.args.get("text", "")).strip():
                             replied_this_step = True
+                        elif control == "observe" and rcpt == "clipboard_copied":
+                            input_hint = _CLIPBOARD_COPIED_HINT
+                        elif control == "observe" and rcpt == "dispatched_no_visual_change":
+                            input_hint = _no_visual_change_hint(cmd)
+                            if cmd.verb == "type":
+                                unverified_typing = True
                         elif control == "observe" and cmd.verb == "click":
                             if rcpt in ("stale_target", "stale_context") or rcpt.startswith("skipped_roi_mutated"):
                                 input_hint = (
@@ -3308,7 +3835,13 @@ class QwenDirectLiveAgent:
                             recalled_frame = await self.context.recall(sid)
                             rcpt = f"recalled({sid})" if recalled_frame else f"history_unavailable({sid})"
                         executed.append(f"{cmd.verb}->{rcpt}")
-                        if rcpt in ("ok", "dispatched_check_new_frame", "field_value_verified"):
+                        if rcpt in (
+                            "ok",
+                            "dispatched_check_new_frame",
+                            "dispatched_no_visual_change",
+                            "field_value_verified",
+                            "clipboard_copied",
+                        ):
                             self.context.remember_action(cmd.raw, rcpt)
                             if cmd.verb in ("click", "double_click", "right_click"):
                                 newest = self.s.ring.newest() or self._latest_frame
@@ -3422,17 +3955,7 @@ class QwenDirectLiveAgent:
                             if not self._unconfirmed.startswith(f"{cmd.verb}->{rcpt}("):
                                 self._unconfirmed = f"{cmd.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
-                            if rcpt == "loop_blocked_same_zone":
-                                msg = "同一区域连续点击无进展，已停止重复点击并准备重新核对画面。"
-                            elif rcpt == "local_ax_guard_timeout":
-                                msg = "敏感操作等待辅助功能核验超时，未执行操作。"
-                            elif rcpt == "local_ax_guard_cancelled":
-                                msg = "未通过本地安全确认，已取消操作。"
-                            elif rcpt == "stale_context":
-                                msg = "画面已因中断过期，已停止当前动作。"
-                            else:
-                                msg = "操作未确认，已停止。"
-                            await self._emit_reply(msg, text_input=text_input)
+                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
                             replied_this_step = True
 
                 try:
@@ -3610,7 +4133,11 @@ class QwenDirectLiveAgent:
                     self.stats["last_error"] = type(exc).__name__
                     rcvd = getattr(exc, "rcvd", None)
                     resp = getattr(exc, "response", None)
-                    ws_code = getattr(rcvd, "code", None) or getattr(resp, "status_code", None)
+                    ws_code = (
+                        getattr(rcvd, "code", None)
+                        or getattr(resp, "status_code", None)
+                        or getattr(exc, "status_code", None)
+                    )
                     self._emit_diag_trace(
                         turn=self.stats["turns"],
                         step=turn_rec.step_id,
@@ -3884,12 +4411,15 @@ class QwenDirectLiveAgent:
                     control == "observe"
                     and bool(executed)
                     and all(
-                        r.endswith(("->stale_target", "->no_command_retry")) or "->skipped_roi_mutated(" in r
+                        r.endswith(("->stale_target", "->stale_context", "->no_command_retry"))
+                        or "->skipped_roi_mutated(" in r
                         for r in executed
                     )
                 )
                 step_novel_note = any(r.endswith("->note_in_session") for r in executed)
-                step_verified_write = any(r.endswith("->field_value_verified") for r in executed)
+                step_verified_write = any(
+                    r.endswith(("->field_value_verified", "->clipboard_copied")) for r in executed
+                )
                 after_frame = self.s.ring.newest() or self._latest_frame
                 verdict = progress.evaluate_step(
                     verbs=step_verbs,
@@ -4201,6 +4731,7 @@ class QwenDirectLiveAgent:
         text_input: bool = False,
         progress: TaskProgress | None = None,
         generation: int | None = None,
+        confirm_token: str | None = None,
     ) -> tuple[str, str]:
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
             return "skipped_stale_context", "cancelled"
@@ -4280,7 +4811,13 @@ class QwenDirectLiveAgent:
                 return "loop_blocked_same_zone", "failed"
 
         # Pre-click `<0.1 ms` zero-decode ROI mutation guard: consume Metal 32x32 RGB tile grid first.
-        if self.enable_roi_guard and not readonly and cmd.verb in ("click", "double_click", "right_click"):
+        # Skip pre-click ROI on a token-approved retry: the client enforces exact process + surface + AX TOCTOU.
+        if (
+            confirm_token is None
+            and self.enable_roi_guard
+            and not readonly
+            and cmd.verb in ("click", "double_click", "right_click")
+        ):
             newest = self._newest_roi_frame(raw_frame)
             if newest is not None and newest.seq > raw_frame.seq:
                 roi = check_frame_roi_mutation(
@@ -4293,7 +4830,7 @@ class QwenDirectLiveAgent:
                 )
                 if roi.mutated:
                     self.stats["roi_blocks"] += 1
-                    if windows_desktop_open(self.s) and getattr(self, "_stale_observe_count", 0) < 2:
+                    if getattr(self, "_stale_observe_count", 0) < 2:
                         self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
                         self._unconfirmed = ""
                         return f"skipped_roi_mutated({roi.score:.1f})", "observe"
@@ -4311,14 +4848,7 @@ class QwenDirectLiveAgent:
         mode = self.s.mode
         # Enforce display read-only from ground-truth display topology even in pure-audio turns
         # where no user transcript text is available.
-        inbox = getattr(self.s, "display_inbox", None)
-        frame_disp = raw_frame.meta.get("display")
-        if (
-            inbox is not None
-            and frame_disp is not None
-            and inbox.foreground is not None
-            and frame_disp != inbox.foreground
-        ):
+        if self._frame_is_readonly_display(raw_frame):
             display_readonly = True
             readonly = True
         ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly)
@@ -4346,6 +4876,8 @@ class QwenDirectLiveAgent:
                 epoch=self._interrupt_seq,
                 readonly_mode=ro_decision.wire_readonly_mode,
                 sensitive_intent=True if sensitive_intent and not readonly else None,
+                confirm_handoff=True if (confirm_token is None and self.s.direct_live_client) else None,
+                confirm_token=confirm_token,
             )
             if authority is not None or cmd.verb == "open" or self._opened:
                 check_open = cmd.verb == "open" or bool(self._opened)
@@ -4359,10 +4891,12 @@ class QwenDirectLiveAgent:
                 step.command_observer = self.replay.command
             self._clicked_field = None
             key = line.casefold() if parsed.verb == "open" else line
-            if key in self._unknown_lines:
+            norm_key = _replay_norm_key(cmd)
+            if confirm_token is None and (
+                key in self._unknown_lines or (norm_key is not None and norm_key in self._unknown_norm_keys)
+            ):
                 if (
                     parsed.verb == "open"
-                    and windows_desktop_open(self.s)
                     and self._opened
                     and self._target_valid()
                     and not self._unconfirmed
@@ -4386,11 +4920,41 @@ class QwenDirectLiveAgent:
                 # client zero-delivery refusal (`via == "none"`) posted no OS input.
                 if step.sent and not step.not_executed and parsed.verb in MUTATING:
                     self._unknown_lines.add(key)
+                    if norm_key is not None:
+                        self._unknown_norm_keys.add(norm_key)
                     self._unconfirmed = f"{cmd.verb}->effect_unknown"
             acknowledged_at = step.acknowledged_at
             if acknowledged_at is None:
                 if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
                     return reason, "authority_blocked"
+                if step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
+                    tok, summary = step.confirm_pending
+                    self._pending_confirm = _PendingConfirm(
+                        token=tok,
+                        summary=summary,
+                        cmd=cmd,
+                        line=line,
+                        mode=mode,
+                        sensitive_intent=bool(sensitive_intent),
+                        goal_text=self.context.active_primary_goal_text,
+                        created_at=time.monotonic(),
+                    )
+                    self._checkpoint_paused = True
+                    self._pending_ask_options = ["允许本次", "取消"]
+                    self._unconfirmed = ""
+                    self._discard_queued_turns("superseded")
+                    if self.duplex:
+                        self.duplex.mailbox.clear_all()
+                    self.context._queue_checkpoint(generation=generation)
+                    await self._emit_reply(
+                        f"{summary}\n可直接说「允许」或点击下方按钮确认。",
+                        text_input=text_input,
+                        kind="question",
+                        options=["允许本次", "取消"],
+                    )
+                    return "local_ax_guard_confirm", "confirm_handoff"
+                if confirm_token is not None:
+                    return ("confirm_target_changed" if step.error == "stale_target" else step.error), "failed"
                 if parsed.verb == "open" and step.error in ("open_not_found", "open_needs_location"):
                     # Client explicitly confirmed no app was launched and no input was posted.
                     # Keep `key` in `_unknown_lines` so the same open is never retried, and let
@@ -4419,6 +4983,15 @@ class QwenDirectLiveAgent:
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
                 return "dispatched", "continue"
+            if parsed.verb == "copy" and step.clipboard_verified:
+                self._stale_observe_count = 0
+                self._no_change_observe_count = 0
+                self._unknown_lines.discard(key)
+                if norm_key is not None:
+                    self._unknown_norm_keys.discard(norm_key)
+                self._unconfirmed = ""
+                self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=raw_frame.seq)
+                return "clipboard_copied", "observe"
             if parsed.verb == "open":
                 if not step.opened:
                     return "effect_unknown", "failed"
@@ -4511,15 +5084,40 @@ class QwenDirectLiveAgent:
                     )
                     return False, small
 
-                changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
+                def is_proven_post_action_frame(f: Frame) -> bool:
+                    captured = f.meta.get("captured")
+                    return (
+                        f.seq > raw_frame.seq
+                        and step.client_at is not None
+                        and bool(f.meta.get("meta_received"))
+                        and isinstance(captured, (int, float))
+                        and not isinstance(captured, bool)
+                        and captured > step.client_at
+                        and self.s.frame_hold(f) is None
+                    )
+
+                def latest_proven_post_action_frame() -> Frame | None:
+                    for cand in reversed(self.s.ring.latest(8)):
+                        if is_proven_post_action_frame(cand):
+                            return cand
+                    return None
+
+                soft_wait = min(self.heartbeat_s, _POST_ACTION_NO_CHANGE_SOFT_WAIT_S)
+                changed = await self.s.ring.wait_change_after(acknowledged_at, soft_wait, step.client_at)
+                if changed is None and latest_proven_post_action_frame() is None:
+                    rem_wait = max(0.0, obs_deadline - self.s.clock.now())
+                    if rem_wait > 0:
+                        changed = await self.s.ring.wait_change_after(acknowledged_at, rem_wait, step.client_at)
                 # Fast-brain path: zero post-click transition settle delay.
                 # Only skip tiny unrelated noise or a reverted flash within the
                 # existing observation budget; never discard a genuine small-area
                 # UI update (such as a single Calculator digit) into effect_unknown.
                 fallback_changed: Frame | None = None
+                saw_reverted_flash = False
                 while changed is not None:
                     latest = self.s.ring.newest()
                     if latest is not None and latest.jpeg == raw_frame.jpeg:
+                        saw_reverted_flash = True
                         fallback_changed = None
                         changed = await next_change(latest.seq, obs_deadline)
                         continue
@@ -4568,32 +5166,113 @@ class QwenDirectLiveAgent:
                             break
                         changed = settled
             # The Mac reports frontmost identity independently of the JPEG.
-            elif changed and parsed.verb == "open" and not self._target_valid():
-                first_seq = changed.seq
-                changed = await self.s.ring.wait_for(
-                    lambda f: f.seq >= first_seq and f.jpeg != raw_frame.jpeg and self._target_valid(),
-                    max(0, acknowledged_at + self.heartbeat_s - self.s.clock.now()),
-                    poll=0.02,
-                )
+            elif parsed.verb == "open" and not windows_desktop_open(self.s):
+                if changed is not None and not self._target_valid():
+                    first_seq = changed.seq
+                    changed = await self.s.ring.wait_for(
+                        lambda f: f.seq >= first_seq and f.jpeg != raw_frame.jpeg and self._target_valid(),
+                        max(0, acknowledged_at + self.heartbeat_s - self.s.clock.now()),
+                        poll=0.02,
+                    )
+                elif changed is None:
+                    # Opening an app that is already frontmost produces no pixel diff;
+                    # verify foreground identity + a live post-action frame before continuing.
+                    rem = max(0.0, acknowledged_at + self.heartbeat_s - self.s.clock.now())
+                    if not self._target_valid() and rem > 0:
+                        await self.s.ring.wait_for(
+                            lambda f: f.seq > raw_frame.seq and self._target_valid(),
+                            rem,
+                            poll=0.02,
+                        )
+                    if self._target_valid() and self.s.frame_hold(raw_frame) is None:
+                        post_open = next(
+                            (
+                                f
+                                for f in reversed(self.s.ring.latest(8))
+                                if f.seq > raw_frame.seq
+                                and shows_after(f, acknowledged_at, step.client_at)
+                                and (step.client_at is None or bool(f.meta.get("meta_received")))
+                                and self.s.frame_hold(f) is None
+                            ),
+                            None,
+                        )
+                        if post_open is not None:
+                            self._stale_observe_count = 0
+                            self._no_change_observe_count = 0
+                            self._unconfirmed = ""
+                            if self.flywheel is not None:
+                                self.flywheel.record_image(
+                                    "evidence", self.context.step_count, post_open.seq, post_open.jpeg
+                                )
+                            self._trace(
+                                "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_open.seq
+                            )
+                            return "already_open_foreground", "observe"
             # Recovery can make the new frame usable while invalidating the action’s original view.
             if (
-                changed is None
-                or (self._opened and not self._target_valid())
-                or changed.seq <= raw_frame.seq
+                (self._opened and not self._target_valid())
                 or self.s.frame_hold(raw_frame) is not None
-                or self.s.frame_hold(changed) is not None
+                or (changed is not None and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None))
             ):
-                if changed is None and parsed.verb in ("click", "double"):
-                    self._inspect_next_turn = True
-                    self._inspect_next_reason = "click_loop"
-                    self._unconfirmed = f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
                 return "effect_unknown", "failed"
+            if changed is None:
+                # Only treat an unchanged screen as a live no-visual-change step when:
+                # 1. Not a bound background `after_click` type that failed AX readback,
+                # 2. Not a reverted transient flash, and
+                # 3. The client proved on its own clock (`captured > client_at`, `meta_received`)
+                #    that a fresh frame arrived strictly after OS dispatch.
+                post_frame = None
+                if step.after_click is None and not locals().get("saw_reverted_flash", False):
+                    post_frame = next(
+                        (
+                            f
+                            for f in reversed(self.s.ring.latest(8))
+                            if f.seq > raw_frame.seq
+                            and step.client_at is not None
+                            and bool(f.meta.get("meta_received"))
+                            and isinstance(f.meta.get("captured"), (int, float))
+                            and not isinstance(f.meta.get("captured"), bool)
+                            and f.meta["captured"] > step.client_at
+                            and self.s.frame_hold(f) is None
+                        ),
+                        None,
+                    )
+                if post_frame is None:
+                    if parsed.verb in ("click", "double"):
+                        self._inspect_next_turn = True
+                        self._inspect_next_reason = "click_loop"
+                        self._unconfirmed = (
+                            f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
+                        )
+                    return "effect_unknown", "failed"
+                self._stale_observe_count = 0
+                self._no_change_observe_count += 1
+                self._clicked_field = step.text_target
+                self._unconfirmed = ""
+                if self._no_change_observe_count <= _MAX_NO_CHANGE_OBSERVES:
+                    self._trace(
+                        "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
+                    )
+                    return "dispatched_no_visual_change", "observe"
+                self._checkpoint_paused = True
+                self._pending_ask_options = ["继续"]
+                self.context._queue_checkpoint(generation=generation)
+                await self._emit_reply(
+                    "连续动作已发送，但画面未见明显变化，已先暂停。你可以核对页面后说「继续」或给出新的指令。",
+                    text_input=text_input,
+                    kind="question",
+                    options=["继续"],
+                )
+                return "dispatched_no_visual_change", "pause_no_change"
             self._stale_observe_count = 0
+            self._no_change_observe_count = 0
             self._clicked_field = step.text_target
             # Unrelated pixels can change after launch or typing. Neither
             # authorizes replay of the same line in a model continuation.
             if parsed.verb != "open" and (parsed.verb != "type" or step.text_verified):
                 self._unknown_lines.discard(key)
+                if norm_key is not None:
+                    self._unknown_norm_keys.discard(norm_key)
             self._unconfirmed = ""
             if self.flywheel is not None:
                 self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)
@@ -4618,6 +5297,10 @@ class QwenDirectLiveAgent:
             item["readonly_mode"] = ro_decision.wire_readonly_mode
         if wire_ts is not None:
             item["frame_ts"] = wire_ts
+        if parsed.verb == "wait":
+            raw_elapsed = (time.monotonic() - frame_ts) * 1000.0
+            if raw_elapsed > 0.0:
+                item["elapsed_credit_ms"] = round(raw_elapsed, 1)
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])
         self.stats["commands_dispatched"] += 1
         if reply and reply.get("ok") is True:

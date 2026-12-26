@@ -1216,6 +1216,10 @@ class Brain:
             "approval_stale",
             "read_only_display",
             "readonly_mode",
+            "skipped:readonly_mode",
+            "stale_context",
+            "local_ax_guard_cancelled",
+            "local_ax_guard_timeout",
             "no_frame_mapping",
             "no element table",
             "strategy_frame_advanced",
@@ -2853,21 +2857,16 @@ class Brain:
                         return True
         return False
 
-    def _visual_progress(
-        self,
-        frame_before: Frame | None,
-        frame_after: Frame | None,
-        changes0: int | None,
+    @staticmethod
+    def _compute_visual_progress(
+        frame_before: Frame,
+        frame_after: Frame,
+        frames: tuple[Frame, ...],
+        quiet_looks: tuple[tuple[Frame, Frame], ...],
+        turn_acted: int,
+        replan_min_area: float,
     ) -> tuple[bool, str]:
-        """Strict local visual progress check for turn extension. Unlike the
-        repeat-to-stuck guard (which is permissive to avoid false stops),
-        extension is conservative: autonomous small animations and large
-        autonomous regions (playing video, live feeds) never justify extra turns."""
-        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if not moved or frame_before is None or frame_after is None or frame_after.seq <= frame_before.seq:
-            return False, "no_progress"
-        self._watch_turn()
-        frames = self._turn_frames
+        """Pure CPU-bound RGB diff + BoxBlur progress check safe to run off the event loop."""
 
         def same_capture(f: Frame) -> bool:
             return (
@@ -2901,10 +2900,10 @@ class Brain:
 
         try:
             base = decode(frame_before)
-            limit = self.cfg.replan_min_area * base.width * base.height
+            limit = replan_min_area * base.width * base.height
             sx = base.width / max(1, frame_before.width)
             slack = int(REPEAT_AREA_SLACK_PX * sx)
-            looks = [(a, b) for a, b in self._quiet_looks if same_capture(a) and same_capture(b)]
+            looks = [(a, b) for a, b in quiet_looks if same_capture(a) and same_capture(b)]
             own = []
             for a, b in looks:
                 delta = changed(decode(a), decode(b))
@@ -2921,12 +2920,12 @@ class Brain:
                 own.append((box[0] - slack, box[1] - slack, allowed))
 
             anchor = (
-                frames[self._turn_acted - 1]
-                if self._turn_acted > 0 and self._turn_acted <= len(frames)
+                frames[turn_acted - 1]
+                if turn_acted > 0 and turn_acted <= len(frames)
                 else frame_before
             )
             pending = decode(anchor) if anchor is not frame_before else base
-            post = list(frames[self._turn_acted :]) if self._turn_acted > 0 else []
+            post = list(frames[turn_acted:]) if turn_acted > 0 else []
             if not any(f is frame_after for f in post):
                 post.append(frame_after)
             saw_any_change = False
@@ -2942,9 +2941,55 @@ class Brain:
                     return True, "visual_progress"
             return False, ("unrelated_change_only" if saw_any_change and own else "no_progress")
         except Exception:
-            if self._quiet_looks:
+            if quiet_looks:
                 return False, "no_progress"
             return (True, "visual_progress") if frame_after.jpeg != frame_before.jpeg else (False, "no_progress")
+
+    def _visual_progress(
+        self,
+        frame_before: Frame | None,
+        frame_after: Frame | None,
+        changes0: int | None,
+    ) -> tuple[bool, str]:
+        """Strict local visual progress check for turn extension. Unlike the
+        repeat-to-stuck guard (which is permissive to avoid false stops),
+        extension is conservative: autonomous small animations and large
+        autonomous regions (playing video, live feeds) never justify extra turns."""
+        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        if not moved or frame_before is None or frame_after is None or frame_after.seq <= frame_before.seq:
+            return False, "no_progress"
+        self._watch_turn()
+        return self._compute_visual_progress(
+            frame_before,
+            frame_after,
+            tuple(self._turn_frames),
+            tuple(self._quiet_looks),
+            self._turn_acted,
+            self.cfg.replan_min_area,
+        )
+
+    async def _visual_progress_async(
+        self,
+        frame_before: Frame | None,
+        frame_after: Frame | None,
+        changes0: int | None,
+    ) -> tuple[bool, str]:
+        """Offload full-resolution RGB diff + BoxBlur off the main asyncio event loop."""
+        if "_visual_progress" in self.__dict__ or type(self)._visual_progress is not Brain._visual_progress:
+            return self._visual_progress(frame_before, frame_after, changes0)
+        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        if not moved or frame_before is None or frame_after is None or frame_after.seq <= frame_before.seq:
+            return False, "no_progress"
+        self._watch_turn()
+        return await asyncio.to_thread(
+            self._compute_visual_progress,
+            frame_before,
+            frame_after,
+            tuple(self._turn_frames),
+            tuple(self._quiet_looks),
+            self._turn_acted,
+            self.cfg.replan_min_area,
+        )
 
     async def _assess_extension(
         self,
@@ -2988,7 +3033,7 @@ class Brain:
             if self._revisited_earlier_state(thumb_after, elem_after, app_after):
                 return False, "oscillation"
             return True, "structural_progress"
-        ok, reason = self._visual_progress(frame_before, frame_after, changes0)
+        ok, reason = await self._visual_progress_async(frame_before, frame_after, changes0)
         if not ok:
             return False, reason
         if self._revisited_earlier_state(thumb_after, elem_after, app_after):

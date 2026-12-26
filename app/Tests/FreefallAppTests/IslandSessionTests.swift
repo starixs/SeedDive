@@ -407,3 +407,36 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     island.refresh()
     #expect(island.decisionBias == .none && answers == [false])
 }
+
+@MainActor
+@Test func nonQuestionAnswerClearsQuestionPhaseAndOptions() {
+    _ = NSApplication.shared
+    let state = onboardingState()
+    state.onboarded = true
+    state.quietSessions = true
+    state.status = .connected
+    state.provider = Doubao.name
+    state.skydiveForArk = true
+    state.consent.accept(state.recipients(includeLive: true))
+    state.live = true
+    state.liveReady = true
+    let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+    state.session = client
+    state.wire(client)
+    let island = IslandSession(state: state)
+
+    state.showAnswer("要点击含「发送」的控件吗？", question: true, options: ["允许本次", "取消"])
+    island.refresh()
+    #expect(island.phase == .reply && state.turnProgress == .question)
+    #expect(state.questionOptions == ["允许本次", "取消"])
+
+    state.showAnswer("已取消该操作。")
+    island.refresh()
+    #expect(island.phase == .reply && state.turnProgress == .idle)
+    #expect(state.questionOptions.isEmpty)
+
+    state.chooseQuestionOption("允许本次")
+    #expect(sent.filter { $0.type == EventType.inputTextAppend }.isEmpty)
+}

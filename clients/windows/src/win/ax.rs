@@ -80,6 +80,7 @@ pub struct WinAx {
     last: Vec<UiaElement>,
     explorer: bool,
     posted_at: Option<Instant>,
+    risk_probe: super::ax_guard::WinRiskProbe,
 }
 
 impl WinAx {
@@ -121,6 +122,7 @@ impl WinAx {
                 last: Vec::new(),
                 explorer: false,
                 posted_at: None,
+                risk_probe: super::ax_guard::WinRiskProbe::default(),
             })
         }
     }
@@ -539,6 +541,19 @@ impl Accessibility for WinAx {
 
     fn take_posted_at(&mut self) -> Option<Instant> {
         self.posted_at.take()
+    }
+
+    fn review_point(
+        &mut self,
+        x: f64,
+        y: f64,
+        target: Option<TargetBinding>,
+    ) -> freefall_client_core::ax_guard::AxReadOutcome {
+        self.risk_probe.review_point(x, y, target)
+    }
+
+    fn review_focused(&mut self, target: Option<TargetBinding>) -> freefall_client_core::ax_guard::AxReadOutcome {
+        self.risk_probe.review_focused(target)
     }
 }
 

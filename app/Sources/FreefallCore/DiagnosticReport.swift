@@ -14,6 +14,18 @@ import Foundation
 ///   A finished task's summary (model text about the screen) is dropped.
 ///   Every other line is counted, not copied.
 public enum DiagnosticReport {
+    public struct MediaStats: Equatable, Sendable {
+        public var sentFrames: Int
+        public var droppedFrames: Int
+        public var sentEvents: Int
+
+        public init(sentFrames: Int, droppedFrames: Int, sentEvents: Int = 0) {
+            self.sentFrames = sentFrames
+            self.droppedFrames = droppedFrames
+            self.sentEvents = sentEvents
+        }
+    }
+
     public struct Facts: Equatable, Sendable {
         public var appVersion: String
         public var macOS: String
@@ -29,10 +41,15 @@ public enum DiagnosticReport {
         public var lastTask: LastTask?
         /// The problem the app showed last (its own words), if any.
         public var lastProblem: String?
+        /// Transport frame/drop counters for the current session, if any.
+        public var mediaStats: MediaStats?
+        /// Pure-memory FinalReviewGate veto statistics for the current session, if any.
+        public var finalReviewStats: FinalReviewStats?
 
         public init(appVersion: String, macOS: String, macModel: String, mode: String, captureMode: String,
                     provider: String, model: String, modelKey: String, brain: String,
-                    permissions: InputReadiness.Permissions, lastTask: LastTask? = nil, lastProblem: String? = nil) {
+                    permissions: InputReadiness.Permissions, lastTask: LastTask? = nil, lastProblem: String? = nil,
+                    mediaStats: MediaStats? = nil, finalReviewStats: FinalReviewStats? = nil) {
             self.appVersion = appVersion
             self.macOS = macOS
             self.macModel = macModel
@@ -45,6 +62,8 @@ public enum DiagnosticReport {
             self.permissions = permissions
             self.lastTask = lastTask
             self.lastProblem = lastProblem
+            self.mediaStats = mediaStats
+            self.finalReviewStats = finalReviewStats
         }
     }
 
@@ -90,6 +109,12 @@ public enum DiagnosticReport {
         if let t = f.lastTask {
             let elapsed = t.seconds.map { String(format: "%.1f s", $0) } ?? "duration unavailable"
             out.append("Last task: \(t.state), \(t.mode) mode, \(t.steps) steps, \(elapsed)")
+        }
+        if let media = f.mediaStats {
+            out.append("Media: sentFrames=\(media.sentFrames), droppedFrames=\(media.droppedFrames), sentEvents=\(media.sentEvents)")
+        }
+        if let review = f.finalReviewStats {
+            out.append("FinalReview: evaluated=\(review.totalActionsEvaluated), allowed=\(review.actionsAllowed), g1=\(review.vetoedGate1TemporalEpoch), g2=\(review.vetoedGate2ReadOnlyOrTarget), g3=\(review.vetoedGate3SurfaceMutation), g4=\(review.vetoedGate4HighRisk), ann=\(review.annotationsEvaluated)/\(review.annotationsVetoed), waitCredits=\(review.waitCreditsApplied), interrupts=\(review.interruptsRecorded)")
         }
         if let problem = f.lastProblem { out.append("Last problem: \(clean(problem))") }
         for log in logs {
@@ -171,7 +196,7 @@ public enum DiagnosticReport {
             let kept = first.trimmingCharacters(in: .whitespaces)
             return kept.isEmpty ? head : "\(head): \(kept)"
         }
-        let prefixes = ["brain listening", "stardive ", "freefall ", "provider ", "push to talk:", "refused ", "Could not ",
+        let prefixes = ["brain listening", "stardive ", "stardive.client ", "freefall ", "provider ", "push to talk:", "refused ", "Could not ",
                         "WARNING", "ERROR", "error:", "warning:"]
         if prefixes.contains(where: { line.hasPrefix($0) }) { return line }
         if line.firstMatch(of: #/^[A-Za-z_][\w.]*(Error|Exception|Warning|Exit|Interrupt)\b/#) != nil { return line }
@@ -180,7 +205,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
         "agent": ["skydive", "planner", "seed"],
-        "ev": ["session_start", "step", "tool", "turn_end", "session_end"],
+        "ev": ["session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
@@ -192,6 +217,11 @@ public enum DiagnosticReport {
         "outcome": ["done", "asked", "failed", "cancelled", "blocked", "max_steps", "max_turns",
                     "error", "incomplete", "stopped", "stuck", "timeout", "unverified", "ok", "other"],
         "tool": ["cua_run_code", "act", "draw", "task", "inspect", "find", "say", "check", "submit_task", "other"],
+        "speaker_reason": [
+            "too_short", "mismatch", "insufficient_speech", "model_error", "profile_revoked",
+            "invalid_embedding", "borderline_deferred", "local_stop", "cancelled",
+            "buffer_limit", "invalid_pcm", "other",
+        ],
     ]
 
     private static let agentTraceIntKeys: Set<String> = [
@@ -199,6 +229,7 @@ public enum DiagnosticReport {
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
         "cmds", "roi_blk", "barge", "ws_roll", "compactions",
         "ttft_ms", "dur_ms", "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
+        "code", "voiced_ms",
     ]
 
     private static let agentTraceVerbs: Set<String> = [
@@ -209,10 +240,11 @@ public enum DiagnosticReport {
     ]
 
     private static let agentTraceReceipts: Set<String> = [
-        "ok", "dispatched", "verified", "waited", "scheduled_inspect", "recalled",
+        "ok", "dispatched", "dispatched_no_visual_change", "verified", "waited", "scheduled_inspect", "recalled",
         "history_unavailable", "note_saved", "done", "asked", "answer", "no_command",
         "no_command_retry", "loop_blocked_same_zone", "skipped_roi_mutated",
-        "skipped_stale_context", "stale_target", "stale_view", "no_ack", "effect_unknown",
+        "skipped_stale_context", "stale_target", "stale_view", "not_dispatched", "no_ack", "effect_unknown",
+        "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
         "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
         "no_frame", "cancelled", "authority_blocked", "denied", "error", "none", "other",
@@ -225,7 +257,8 @@ public enum DiagnosticReport {
     private static let agentTraceErrors: Set<String> = [
         "realtime_timeout", "response_cancelled", "response_incomplete", "response_failed",
         "provider_error", "frame_held", "no_frame", "cancelled", "stale_target", "stale_view",
-        "no_ack", "effect_unknown", "loop_blocked_same_zone", "skipped_roi_mutated",
+        "not_dispatched", "no_ack", "effect_unknown", "local_ax_guard_confirm",
+        "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed", "loop_blocked_same_zone", "skipped_roi_mutated",
         "open_not_found", "open_unavailable", "open_needs_location", "draw_failed",
         "authority_blocked", "start_failed", "scope_changed", "sharing_disabled",
         "window_lost", "app_not_in_front", "off_target_app", "off_target_window",
@@ -234,7 +267,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceAllKeys: Set<String> = Set(agentTraceEnumValues.keys)
         .union(agentTraceIntKeys)
-        .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "rcpt", "caps", "err"])
+        .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "rcpt", "caps", "err", "speaker_similarity"])
 
     /// Strictly validates a content-free `agent.trace key=value ...` line so tampered
     /// or malformed log lines can never smuggle user text, paths, URLs, or secrets.
@@ -281,6 +314,8 @@ public enum DiagnosticReport {
                 guard agentTraceErrors.contains(val)
                     || val.firstMatch(of: #/^[A-Z][A-Za-z0-9]{1,39}(?:Error|Exception|Warning|Timeout|Cancelled)$/#) != nil
                 else { return nil }
+            } else if key == "speaker_similarity" {
+                guard val.firstMatch(of: #/^-?(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$/#) != nil else { return nil }
             }
             seen.insert(key)
         }

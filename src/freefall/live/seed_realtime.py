@@ -6,30 +6,34 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import re
 import ssl
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import suppress
 from enum import Enum, auto
 from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 
-from ..windows_timing import mark as timeline_mark
+from freefall.windows_timing import mark as timeline_mark
 
 import certifi
 from PIL import Image
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from ..audio.utterance import clean_transcript
-from ..audio.vad import EnergyVAD
-from ..capture.gate import draft
-from ..config import SEED_REALTIME, ws_proxy
-from ..providers.base import ProviderError
-from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage, resample_pcm16
-from .local_wake import VoiceContext, VoiceContextChanged
+from freefall.audio.utterance import clean_transcript
+from freefall.audio.vad import EnergyVAD
+from freefall.capture.gate import draft
+from freefall.config import SEED_REALTIME, ws_proxy
+from freefall.providers.base import ProviderError
+from freefall.redact import error_text, redact_provider_text
+from freefall.types import Frame, ToolSpec
+from freefall.live.base import LiveEvent, Usage, resample_pcm16
+from freefall.live.local_wake import VoiceContext, VoiceContextChanged
+
+_log = logging.getLogger(__name__)
 
 _URL = "wss://openspeech.bytedance.com/api/v3/realtime"
 _MODEL = SEED_REALTIME.partition(":")[2]
@@ -130,18 +134,21 @@ class _Replies:
         self.canceled_at = 0.0
         self.early: list[dict] = []
         self.rid = self.qid = self.identity = ""
-        self.seen: set[tuple[str, str]] = set()
+        self.seen: OrderedDict[tuple[str, str], None] = OrderedDict()
         self.batches: dict[str, dict[str, dict | None]] = {}
 
     def remember(self, category: str, value: str) -> bool:
         if not value:
             return True
+        if len(value) > 512:
+            raise ValueError("Seed-Realtime identifier limit")
         key = (category, value)
         if key in self.seen:
+            self.seen.move_to_end(key)
             return False
-        if len(self.seen) >= _MAX_IDS or len(value) > 512:
-            raise ValueError("Seed-Realtime identifier limit")
-        self.seen.add(key)
+        if len(self.seen) >= _MAX_IDS:
+            self.seen.popitem(last=False)
+        self.seen[key] = None
         return True
 
     def stop(self, phase: _Phase) -> bool:
@@ -469,6 +476,15 @@ class SeedRealtimeBackend:
         try:
             event = json.loads(await ws.recv())
         except ConnectionClosed as exc:
+            close = exc.rcvd or exc.sent
+            code = close.code if close is not None else None
+            reason = redact_provider_text((close.reason or "").strip(), (self._key,))[:120] if close is not None else ""
+            _log.warning(
+                "seed_realtime_ws_closed hosted=%s code=%s reason=%s",
+                bool(self._hosted_session),
+                code,
+                reason or "none",
+            )
             if self._hosted_session and exc.rcvd:
                 self.terminal_error = {
                     4400: "锐识实时语音请求无效",
@@ -577,13 +593,28 @@ class SeedRealtimeBackend:
                         self._ws = ws
                         self._closed_ack = False
                         self._new_caption = True
+                        _log.info(
+                            "seed_realtime_connected hosted=%s resuming=%s",
+                            bool(self._hosted_session),
+                            bool(resume_owner),
+                        )
                         return
                     if kind in ("error", "session.closed"):
+                        _log.warning(
+                            "seed_realtime_handshake_rejected hosted=%s event=%s",
+                            bool(self._hosted_session),
+                            kind,
+                        )
                         break
         except VoiceContextChanged:
             raise
         except InvalidStatus as exc:
             code = exc.response.status_code
+            _log.warning(
+                "seed_realtime_connect_http_error hosted=%s status=%s",
+                bool(self._hosted_session),
+                code,
+            )
             if self._hosted_session:
                 self.terminal_error = _hosted_handshake_notice(code)
                 raise ProviderError(self.terminal_error) from None
@@ -591,10 +622,17 @@ class SeedRealtimeBackend:
                 raise ProviderError("Check your Doubao Voice API key and Seed-Realtime access") from None
             raise ProviderError(f"Seed-Realtime connection refused (HTTP {code})") from None
         except TimeoutError:
+            _log.warning("seed_realtime_connect_timeout hosted=%s", bool(self._hosted_session))
             if self._hosted_session:
                 self.terminal_error = "锐识实时语音连接超时，请稍后重试。"
             raise ProviderError("Seed-Realtime connection timed out") from None
-        except Exception:
+        except Exception as exc:
+            _log.warning(
+                "seed_realtime_connect_error hosted=%s exc_type=%s err=%s",
+                bool(self._hosted_session),
+                type(exc).__name__,
+                redact_provider_text(error_text(exc, limit=200), (self._key,)),
+            )
             # Neither handshake failures nor server messages are safe to echo.
             raise ProviderError(self.terminal_error or "Could not connect to Seed-Realtime") from None
         finally:
@@ -871,8 +909,14 @@ class SeedRealtimeBackend:
                             break
                         for item in self._events(deferred):
                             yield item
-        except Exception:
+        except Exception as exc:
             if ws is self._ws:
+                _log.warning(
+                    "seed_realtime_protocol_error hosted=%s exc_type=%s err=%s",
+                    bool(self._hosted_session),
+                    type(exc).__name__,
+                    redact_provider_text(error_text(exc, limit=200), (self._key,)),
+                )
                 self.invalidate()
                 yield LiveEvent("error", text="Seed-Realtime connection or protocol error")
         if ws is self._ws:
@@ -891,6 +935,7 @@ class SeedRealtimeBackend:
         self._replies = _Replies()
         if ws is None:
             return
+        _log.info("seed_realtime_shutdown hosted=%s graceful=%s", bool(self._hosted_session), graceful)
         try:
             if graceful:
                 async with asyncio.timeout(3):

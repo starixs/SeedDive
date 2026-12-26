@@ -7,15 +7,39 @@ import Testing
 @Suite("LocalAXGuard ClickPacing & QwenDirect LiveProvider")
 struct LocalAXGuardTests {
     @Test func combinedButtonLabelsKeepTheirAction() {
-        for name in ["删除并关闭", "Delete closed tabs", "Disclose & Pay", "立即支付", "发红包"] {
+        for name in ["删除并关闭", "Delete closed tabs", "Disclose & Pay", "立即支付", "发红包",
+                     "发送", "立即发送", "发送并关闭", "Send", "Send & Close",
+                     "Resend email", "傳送訊息", "传送文件", "发送文件", "发送位置",
+                     "发送联系人", "发送人名片", "Send status update", "Send logs to support",
+                     "发送给朋友", "Send to Alex"] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
-            #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected risk match for \(name)")
         }
-        // Sending messages and generic labels no longer prompt on their own.
-        for name in ["发送", "立即发送", "发送并关闭", "Send", "Send & Close", "确认", "Confirm",
-                     "取消", "关闭", "Close", "Cancel", "Save draft", "Pay schedule",
+        // Generic labels, navigation/history views, safe compounds, and cancel/draft actions never prompt on their own.
+        for name in ["已发送", "发送记录", "发送消息记录", "发送历史", "发送设置", "发送状态",
+                     "发送方式", "Send history", "Send settings",
+                     "确认", "Confirm", "取消", "关闭", "Close", "Cancel", "Save draft", "Pay schedule",
                      "支付设置", "支付宝", "清空搜索", "Payment details"] {
-            #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: name)) == nil)
+            #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: name)) == nil,
+                    "unexpected risk match for \(name)")
+        }
+        // Clicking an editable chat input box only focuses it (even inside a send dialog), while Return in a chat composer prompts.
+        let chatInput = AXTargetSnapshot(role: "AXTextArea", title: "发送消息给张三")
+        #expect(LocalAXGuard.matchRiskKeyword(in: chatInput, forReturnSubmit: false) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: chatInput, forReturnSubmit: true) == "发送")
+        let chatFocusInsideDialog = AXTargetSnapshot(role: "AXTextArea", title: "消息", dialog: "发送消息")
+        #expect(LocalAXGuard.matchRiskKeyword(in: chatFocusInsideDialog, forReturnSubmit: false) == nil)
+        let baiduSupportChat = AXTargetSnapshot(role: "AXTextArea", title: "输入消息给百度客服")
+        #expect(LocalAXGuard.matchRiskKeyword(in: baiduSupportChat, forReturnSubmit: true) == "发送")
+        // Search boxes and ordinary/document editors must never prompt on Return, even if surrounding dialog mentions send.
+        let searchBox = AXTargetSnapshot(role: "AXSearchField", title: "百度搜索")
+        #expect(LocalAXGuard.matchRiskKeyword(in: searchBox, forReturnSubmit: true) == nil)
+        let searchInsideSendDialog = AXTargetSnapshot(role: "AXSearchField", title: "搜索", dialog: "发送消息")
+        #expect(LocalAXGuard.matchRiskKeyword(in: searchInsideSendDialog, forReturnSubmit: true) == nil)
+        for docTitle in ["备忘录", "README.md", "邮件模板.md"] {
+            let docEditor = AXTargetSnapshot(role: "AXTextArea", title: docTitle, value: "发送给张三")
+            #expect(LocalAXGuard.matchRiskKeyword(in: docEditor, forReturnSubmit: true) == nil,
+                    "unexpected Return prompt in document editor \(docTitle)")
         }
         // A dialog mentioning payment or deletion still guards generic buttons, while Cancel backs out.
         let deleteConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "确认删除这个文件？")

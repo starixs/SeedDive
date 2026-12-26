@@ -306,6 +306,8 @@ def _format_remapped_raw(verb: str, args: dict[str, Any], original_raw: str) -> 
     if verb == "draw_box" and all(k in args for k in ("x", "y", "w", "h")):
         lbl = str(args.get("label", "")).strip()
         return f"draw_box {args['x']} {args['y']} {args['w']} {args['h']}" + (f" {lbl}" if lbl else "")
+    if verb == "copy" and all(k in args for k in ("x", "y", "w", "h")):
+        return f"copy {args['x']} {args['y']} {args['w']} {args['h']}"
     if verb == "draw_circle" and all(k in args for k in ("x", "y", "r")):
         lbl = str(args.get("label", "")).strip()
         return f"draw_circle {args['x']} {args['y']} {args['r']}" + (f" {lbl}" if lbl else "")
@@ -360,7 +362,7 @@ def remap_dsl_command_from_crop(
             return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
         return cmd
 
-    if verb == "draw_box":
+    if verb in ("draw_box", "copy"):
         if all(k in args for k in ("x", "y", "w", "h")):
             gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
             gw = max(1, min(1000 - gx, round(float(args["w"]) * crop_w / sw)))

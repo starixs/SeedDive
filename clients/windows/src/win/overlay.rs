@@ -1134,6 +1134,62 @@ impl NativeOverlayService {
     }
 }
 
+/// [`freefall_client_core::backend::Overlay`] backed by Windows DirectComposition,
+/// advertising `ink.norm1000` and double-checking annotation staleness via [`FinalReviewGate`].
+pub struct WinOverlay {
+    service: NativeOverlayService,
+    gate: Option<std::sync::Arc<freefall_client_core::final_gate::FinalReviewGate>>,
+}
+
+impl WinOverlay {
+    pub fn new(exclude_capture: bool) -> Self {
+        Self {
+            service: NativeOverlayService::spawn(exclude_capture, 0),
+            gate: None,
+        }
+    }
+
+    pub fn with_gate(
+        exclude_capture: bool,
+        gate: std::sync::Arc<freefall_client_core::final_gate::FinalReviewGate>,
+    ) -> Self {
+        Self {
+            service: NativeOverlayService::spawn(exclude_capture, 0),
+            gate: Some(gate),
+        }
+    }
+}
+
+impl freefall_client_core::backend::Overlay for WinOverlay {
+    fn supports_norm1000(&self) -> bool {
+        true
+    }
+
+    fn attach_final_gate(
+        &mut self,
+        gate: std::sync::Arc<freefall_client_core::final_gate::FinalReviewGate>,
+        started: Instant,
+    ) {
+        self.gate = Some(std::sync::Arc::clone(&gate));
+        super::monitor::attach_final_gate(gate, started);
+    }
+
+    fn draw(&mut self, ink: &freefall_client_core::protocol::InkDraw, region: [f64; 4], frame: Option<[u32; 2]>) {
+        if let Some(gate) = &self.gate
+            && !gate.evaluate_annotation(ink.frame_ts, None, ink.epoch).is_allowed()
+        {
+            return;
+        }
+        if let Ok(ev) = crate::draw::RawDrawEvent::from_ink_draw(ink, region, frame) {
+            let _ = self.service.draw(ev);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.service.clear();
+    }
+}
+
 const MIN_FRAME_ALPHA: f32 = 0.001;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 

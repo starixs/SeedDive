@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import logging
 import math
 import re
 import sys
@@ -62,7 +63,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Iterable, Sequence
 
-from ..commands import (
+from freefall.commands import (
     Command,
     command_element,
     describe_command,
@@ -72,12 +73,21 @@ from ..commands import (
     element_names,
     quote,
 )
-from ..decide import base as q
-from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
-from ..platforms import resolve_platform
-from ..types import Frame
-from .terminal import ask_line
+from freefall.decide import base as q
+from freefall.decide.base import Answer, Decider, MalformedDecision
+from freefall.decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from freefall.platforms import resolve_platform
+from freefall.redact import redact
+from freefall.types import Frame
+from freefall.safety.terminal import ask_line
+
+_log = logging.getLogger(__name__)
+
+
+def _safe_reason_tag(reason: str) -> str:
+    """Keep only a short, content-free reason category (never typed text or screen labels)."""
+    head = (reason or "").split("(", 1)[0].split('"', 1)[0].split("'", 1)[0].split(":", 1)[0].strip()
+    return redact(head)[:64] or "unspecified"
 
 # Running a script straight from the network, however it is spelled:
 # - piped into a shell later on the same line (`curl x | sh`, `| /bin/bash`,
@@ -2163,12 +2173,27 @@ class SafetyGate:
                 # It answered, with nothing usable (decide/nemotron.py): like
                 # an answer without a risk score below, the gate asks.
                 answers = []
-                backend = f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
+                decider_name = getattr(self.decider, "name", "decider")
+                backend = f"{decider_name} (malformed reply)"
+                _log.warning(
+                    "safety_decider_malformed verb=%s backend=%s reason=malformed_reply",
+                    cmd.verb,
+                    decider_name,
+                )
             except Exception as exc:
+                decider_name = getattr(self.decider, "name", "decider")
                 backend = f"local (decider failed: {type(exc).__name__})"
-                if getattr(self.decider, "name", "").startswith(
+                fail_closed = decider_name.startswith(
                     ("structured:bailian:", "structured:ark:", "structured:raixis:")
-                ):
+                )
+                _log.warning(
+                    "safety_decider_failed verb=%s backend=%s reason=%s exc_type=%s",
+                    cmd.verb,
+                    decider_name,
+                    "visual_check_unavailable" if fail_closed else "fallback_local",
+                    type(exc).__name__,
+                )
+                if fail_closed:
                     return None, (time.perf_counter() - t0) * 1000, "visual safety check unavailable"
         if answers is not None:
             # The decider answered. A missing risk answer or an unusable score
@@ -2180,6 +2205,12 @@ class SafetyGate:
             if score is None:
                 problem = "no risk answer" if a is None else f"unusable risk score {a.score!r}"
                 backend = f"{backend} (decider returned {problem})"
+                _log.warning(
+                    "safety_decider_unusable verb=%s backend=%s reason=%s",
+                    cmd.verb,
+                    getattr(self.decider, "name", "decider"),
+                    "no_risk_answer" if a is None else "unusable_score",
+                )
             if score is None or not getattr(self.decider, "text_only", False):
                 ms = (time.perf_counter() - t0) * 1000
                 return score, ms, backend
@@ -2440,7 +2471,14 @@ class SafetyGate:
             if self.confirm is not None:
                 try:
                     ok = await self.confirm(cmd, v)
-                except Exception:
+                except Exception as exc:
+                    _log.warning(
+                        "safety_confirm_callback_error verb=%s backend=%s reason=%s exc_type=%s",
+                        cmd.verb,
+                        v.backend or "rule",
+                        _safe_reason_tag(v.reason),
+                        type(exc).__name__,
+                    )
                     ok = False
             if ok:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"

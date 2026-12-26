@@ -871,3 +871,105 @@ def test_push_live_audio_chunks_large_bursts_to_avoid_4400_frame_overflow(monkey
             await adapter.close()
 
     asyncio.run(run())
+
+
+def test_push_live_audio_stops_cleanly_on_detach_and_socket_swap(monkeypatch):
+    """Mid-burst detach or socket replacement must return False with zero _prestreamed pollution or leakage."""
+
+    class HookPeer(_Peer):
+        def __init__(self, on_first_append):
+            super().__init__([_Turn("done ok")])
+            self._on_first_append = on_first_append
+            self._fired = False
+
+        async def send(self, raw):
+            await super().send(raw)
+            if self.sent[-1].get("type") == "input_audio_buffer.append" and not self._fired:
+                self._fired = True
+                await self._on_first_append()
+
+    async def run():
+        burst = (VOICE[:640]) * 250  # 160,000 B
+
+        # Case 1: detach_socket() mid-burst -> returns False, no AttributeError, _prestreamed stays empty
+        adapter1 = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        ws1 = HookPeer(lambda: _async_call(lambda: adapter1.detach_socket(abort=True, preserve_goal=False)))
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[ws1]))
+        await adapter1.open("sys")
+        try:
+            assert await adapter1.push_live_audio(burst) is False
+            assert adapter1._ws is None
+            assert bytes(adapter1._prestreamed) == b""
+        finally:
+            await adapter1.close()
+
+        # Case 2: socket replaced mid-burst -> returns False, zero old chunks leaked onto ws2
+        adapter2 = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        ws_b = _Peer([_Turn("done ok")])
+
+        async def swap():
+            await adapter2.retire_socket(abort=True)
+            await adapter2.open("sys")
+
+        ws_a = HookPeer(swap)
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[ws_a, ws_b]))
+        await adapter2.open("sys")
+        try:
+            assert await adapter2.push_live_audio(burst) is False
+            assert sum(e.get("type") == "input_audio_buffer.append" for e in ws_a.sent) == 1
+            assert sum(e.get("type") == "input_audio_buffer.append" for e in ws_b.sent) == 0
+            assert bytes(adapter2._prestreamed) == b""
+        finally:
+            await adapter2.close()
+
+    async def _async_call(fn):
+        fn()
+
+    asyncio.run(run())
+
+
+def test_completed_short_command_not_cancelled_by_short_noise_during_final_verify(monkeypatch):
+    """A 100ms noise opening while a 600ms completed short command is in final speaker verify must not kill it."""
+    import threading
+    from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, live, make_lock, until, uploaded
+
+    async def run():
+        peer = _Peer([_Turn("done ok")])
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def extract(_samples):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            return OWNER
+
+        lock = make_lock(extract)
+        async with live(monkeypatch, [peer], lock) as (agent, _client, mic, _dial):
+            # 600ms owner short command + 600ms silence -> EOU COMMITTED -> final=True verifying
+            await mic.feed(30)
+            for _ in range(30):
+                mic.now += 0.02
+                agent.feed_audio_packet(SILENCE, round(mic.now * 50), mic.now)
+                await asyncio.sleep(0)
+            await asyncio.wait_for(entered.wait(), 2)
+            first = agent.duplex.finishing or agent.duplex.current
+            assert first is not None and lock.state.status == "verifying"
+
+            # 100ms short noise opens a new gate while final verify is in-flight
+            for _ in range(5):
+                mic.now += 0.02
+                agent.feed_audio_packet(VOICE, round(mic.now * 50), mic.now)
+                await asyncio.sleep(0)
+
+            # First command's inference finishes -> must NOT be cancelled by the 100ms noise
+            release.set()
+            await mic.feed(30, SILENCE)
+            await until(lambda: agent.turn and agent.turn.done())
+            await agent.duplex.events.join()
+
+            assert first.permit is not None
+            assert len(uploaded(peer)) >= 38400
+            assert sum(e.get("type") == "input_audio_buffer.commit" for e in peer.sent) == 1
+            assert lock.state.reason == "too_short"
+
+    asyncio.run(run())

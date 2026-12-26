@@ -334,6 +334,7 @@ extension PlanningTakeoverTests {
         connection.task = socket
         connection.urlSession(session, webSocketTask: socket, didOpenWithProtocol: nil)
         connection.task = nil
+        connection.mediaTap = { _ in }
         try #require(connection.isOpen && socket.state == .suspended)
         var sent = [AXElements]()
         connection.sentTap = { event in

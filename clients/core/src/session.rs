@@ -5,12 +5,15 @@
 //! Private mode, confirmations denied by a client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::ax_guard::{self, LocalRiskDecision};
 use crate::backend::{AxAction, Backends, BoundText, ElementSource, FrameCaptureTime, SampleResult};
+use crate::final_gate::{ActionReviewContext, FinalReviewGate, FinalReviewVetoGate};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -27,6 +30,9 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub scope: CaptureScope,
     pub confirm: ConfirmPolicy,
+    /// Aligned with macOS `SessionConfig.confirmations`: enables Gate 4 local
+    /// 50 ms UIA high-risk review and destructive key-chord interception.
+    pub confirm_risky: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -43,6 +49,7 @@ impl ClientConfig {
             mode: Mode::Drive,
             scope: CaptureScope::FullScreen { display: 1 },
             confirm: ConfirmPolicy::Deny,
+            confirm_risky: true,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
         }
@@ -218,6 +225,8 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    frame_times: VecDeque<(u32, f64)>,
+    final_gate: Arc<FinalReviewGate>,
     private_chain: Option<PrivateChain>,
     bound_text: Option<BoundTextSlot>,
     guard: FrameGuard,
@@ -260,19 +269,26 @@ pub struct Client<T: Transport> {
 }
 
 impl<T: Transport> Client<T> {
-    pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
+    pub fn new(cfg: ClientConfig, t: T, mut b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
+        let started = Instant::now();
+        let final_gate = Arc::new(FinalReviewGate::new());
+        if let Some(overlay) = b.overlay.as_mut() {
+            overlay.attach_final_gate(Arc::clone(&final_gate), started);
+        }
         Client {
             cfg,
             t,
             pending: VecDeque::new(),
             b,
             unreported_buttons: plan::Held::default(),
-            started: Instant::now(),
+            started,
             ids: 0,
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            frame_times: VecDeque::new(),
+            final_gate,
             private_chain: None,
             bound_text: None,
             guard,
@@ -303,6 +319,30 @@ impl<T: Transport> Client<T> {
 
     pub fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    pub fn started_at(&self) -> Instant {
+        self.started
+    }
+
+    pub fn final_gate(&self) -> Arc<FinalReviewGate> {
+        Arc::clone(&self.final_gate)
+    }
+
+    pub fn set_final_gate(&mut self, gate: Arc<FinalReviewGate>) {
+        if let Some(overlay) = self.b.overlay.as_mut() {
+            overlay.attach_final_gate(Arc::clone(&gate), self.started);
+        }
+        self.final_gate = gate;
+    }
+
+    fn captured_ts_for(&self, seq: Option<u32>) -> Option<f64> {
+        let seq = seq?;
+        self.frame_times
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == seq)
+            .map(|(_, ts)| *ts)
     }
 
     pub fn stopped(&self) -> bool {
@@ -484,6 +524,12 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
+        if self.b.capture.supports_tile_grid() {
+            capabilities.push("vision.tile_grid".into());
+        }
+        if self.b.overlay.as_ref().is_some_and(|o| o.supports_norm1000()) {
+            capabilities.push("ink.norm1000".into());
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -575,6 +621,7 @@ impl<T: Transport> Client<T> {
             _ => return Err("invalid desktop voice route".into()),
         };
         self.reset_private_state();
+        self.final_gate.reset_epoch_for_new_live_run();
         self.raixis_qwen_live = false;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
@@ -732,20 +779,22 @@ impl<T: Transport> Client<T> {
             return Err(err);
         }
         let private = plan.keep.is_some();
+        self.b.capture.record_sent_frame(seq);
+        let tile = self.b.capture.last_tile_diff();
         let meta = FrameMeta {
             seq,
             width: frame.width,
             height: frame.height,
             display,
             scale: frame.width as f64 / plan.region[2],
-            changed_rect: None,
+            changed_rect: tile.as_ref().and_then(|t| t.changed_rect.map(|r| r.to_vec())),
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
             mapping_floor: (self.seed_live && !private).then(|| seq.saturating_sub(KEEP_FRAMES as u32 - 1)),
-            tile_grid: None,
-            tile_diff_ratio: None,
-            tile_rgb_diff_ratio: None,
+            tile_grid: tile.as_ref().map(|t| t.base64_rgb()),
+            tile_diff_ratio: tile.as_ref().map(|t| t.luma_change_ratio),
+            tile_rgb_diff_ratio: tile.as_ref().map(|t| t.rgb_change_ratio),
         };
         if let Err(err) = self.send(ev::FRAME_META, &meta) {
             self.invalidate_private_frames();
@@ -764,8 +813,12 @@ impl<T: Transport> Client<T> {
                 frame: size,
             },
         ));
+        self.frame_times.push_back((seq, captured));
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
+        }
+        while self.frame_times.len() > KEEP_FRAMES {
+            self.frame_times.pop_front();
         }
         // Once the JPEG has gone out, finish its metadata before checking
         // again. A stop here still prevents a private control read.
@@ -988,12 +1041,50 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    if let Some(overlay) = self.b.overlay.as_mut() {
+                        overlay.clear();
+                    }
                 }
                 self.labels.push(l.label.clone());
+            }
+            BrainEvent::InkDraw(ink) => {
+                if ink.shape == "clear" {
+                    if let Some(overlay) = self.b.overlay.as_mut() {
+                        overlay.clear();
+                    }
+                    return Ok(());
+                }
+                let captured_ts = self.captured_ts_for(ink.frame_seq);
+                let prior_epoch = self.final_gate.min_accepted_epoch();
+                if !self
+                    .final_gate
+                    .evaluate_annotation(ink.frame_ts, captured_ts, ink.epoch)
+                    .is_allowed()
+                {
+                    return Ok(());
+                }
+                if let Some(ep) = ink.epoch {
+                    self.preempt_stale_queue_for_epoch(ep, prior_epoch);
+                    self.send_results()?;
+                }
+                let mapped = ink
+                    .frame_seq
+                    .and_then(|s| self.frames.iter().rev().find(|(seq, _)| *seq == s).map(|(_, m)| *m))
+                    .or_else(|| self.frames.back().map(|(_, m)| *m));
+                let region = mapped
+                    .map(|m| m.region)
+                    .or_else(|| self.b.capture.display_bounds(self.cfg.scope.display()));
+                if let (Some(overlay), Some(region)) = (self.b.overlay.as_mut(), region) {
+                    overlay.draw(ink, region, mapped.map(|m| m.frame));
+                }
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if let Some(incoming_epoch) = c.cmds.iter().filter_map(|cmd| cmd.epoch).max() {
+                    let prior_epoch = self.final_gate.min_accepted_epoch();
+                    self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
+                }
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
@@ -1089,6 +1180,28 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::LiveActivity(activity) => {
+                if activity.manual_input == Some(true) {
+                    return Ok(());
+                }
+                // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
+                // must only clear audio playback without fencing pending desktop actions.
+                let cancels_actions = activity.cancel_actions == Some(true)
+                    || (activity.interrupted == Some(true) && activity.cancel_actions != Some(false));
+                if cancels_actions {
+                    let at = self.now();
+                    self.final_gate.record_interrupt(at, false);
+                    if let Some(ep) = activity.epoch.filter(|&e| e < u64::MAX) {
+                        let _ = self.final_gate.check_temporal_and_epoch(None, None, Some(ep), true);
+                    }
+                    self.queue.clear();
+                    self.wake = None;
+                    self.release_input();
+                    if let Some(overlay) = self.b.overlay.as_mut() {
+                        overlay.clear();
+                    }
+                }
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -1109,16 +1222,20 @@ impl<T: Transport> Client<T> {
                 && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
-                let credit = c
-                    .elapsed_credit_ms
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.round() as u64)
-                    .unwrap_or(0);
-                let effective_ms = ms.saturating_sub(credit);
-                if effective_ms > 0 {
-                    let now = Instant::now();
-                    if now < *self.wake.get_or_insert(now + Duration::from_millis(effective_ms)) {
-                        break;
+                let captured_ts = (c.frame_ts.is_some() || c.epoch.is_some() || self.seed_live)
+                    .then(|| self.captured_ts_for(c.frame_seq.or(c.seq)))
+                    .flatten();
+                let gate1_ok = self
+                    .final_gate
+                    .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, false)
+                    .is_allowed();
+                if gate1_ok {
+                    let effective_ms = FinalReviewGate::deduct_wait_credit(ms, c.elapsed_credit_ms);
+                    if effective_ms > 0 {
+                        let now = Instant::now();
+                        if now < *self.wake.get_or_insert(now + Duration::from_millis(effective_ms)) {
+                            break;
+                        }
                     }
                 }
                 self.wake = None;
@@ -1135,6 +1252,51 @@ impl<T: Transport> Client<T> {
             self.sync_frontmost()?;
         }
         Ok(())
+    }
+
+    /// When a newer turn/epoch arrives (either via `computer.commands` or `ink.draw`),
+    /// preempt any queued commands belonging to older epochs, cancel any active `wait`
+    /// belonging to an older epoch, and unconditionally release held keys/buttons so
+    /// a vetoed `release` can never leave a stuck modifier (e.g. `Shift`).
+    fn preempt_stale_queue_for_epoch(&mut self, incoming_epoch: u64, prior_min_epoch: u64) {
+        if incoming_epoch == u64::MAX {
+            return;
+        }
+        let has_stale_queued = self
+            .queue
+            .iter()
+            .any(|cmd| cmd.epoch.is_some_and(|e| e < incoming_epoch));
+        let epoch_advanced = incoming_epoch > prior_min_epoch && prior_min_epoch > 0;
+        if !has_stale_queued && !epoch_advanced {
+            return;
+        }
+        if has_stale_queued {
+            self.wake = None;
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            self.release_input();
+        }
+        if !has_stale_queued {
+            return;
+        }
+        let at = self.now();
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(cmd) = self.queue.pop_front() {
+            if cmd.epoch.is_some_and(|e| e < incoming_epoch) {
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+                self.lose_bound_text();
+                self.finished.push(CommandResult {
+                    cmd_id: cmd.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("stale_context".into()),
+                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                });
+            } else {
+                kept.push_back(cmd);
+            }
+        }
+        self.queue = kept;
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -1199,13 +1361,23 @@ impl<T: Transport> Client<T> {
                     observed: Some(observed),
                 }
             }
-            Err(error) => CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: false,
-                at,
-                error: Some(error),
-                observed: None,
-            },
+            Err(error) => {
+                // Report explicit zero-delivery receipt on FinalReviewGate vetoes
+                // so the brain distinguishes guaranteed non-delivery from unknown outcomes.
+                let zero_delivery = input_posted.is_none()
+                    && ax_posted.is_none()
+                    && matches!(
+                        error.as_str(),
+                        "readonly_mode" | "stale_context" | "local_ax_guard_cancelled" | "local_ax_guard_timeout"
+                    );
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: false,
+                    at,
+                    error: Some(error),
+                    observed: zero_delivery.then(|| json!({ "via": "none", "posted": "0" })),
+                }
+            }
         }
     }
 
@@ -1310,6 +1482,8 @@ impl<T: Transport> Client<T> {
             || c.element.is_some()
             || c.target.is_some()
             || c.open_folder.is_some()
+            || c.confirm_handoff.is_some()
+            || c.confirm_token.is_some()
             || self.guard.tripped().is_some()
             || !self.b.input.held().is_empty()
             || !self.unreported_buttons.is_empty()
@@ -1317,8 +1491,9 @@ impl<T: Transport> Client<T> {
             return (Err("focus_unverified".into()), None);
         }
         if c.readonly_mode == Some(true) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
-            return (Err("skipped:readonly_mode".into()), None);
+            return (Err("readonly_mode".into()), None);
         }
         if self.stopped {
             return (Err("bad_command: stopped by the user".into()), None);
@@ -1416,6 +1591,8 @@ impl<T: Transport> Client<T> {
             || c.target.is_some()
             || c.open_folder.is_some()
             || c.after_click.is_some()
+            || c.confirm_handoff.is_some()
+            || c.confirm_token.is_some()
             || !self.private_click_active()
             || c.mode != Some(Mode::Background)
             || self.guard.tripped().is_some()
@@ -1425,8 +1602,9 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         if c.readonly_mode == Some(true) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
-            return Err("skipped:readonly_mode".into());
+            return Err("readonly_mode".into());
         }
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
@@ -1570,6 +1748,8 @@ impl<T: Transport> Client<T> {
                     || c.target.is_some()
                     || c.element.is_some()
                     || c.after_click.is_some()
+                    || c.confirm_handoff.is_some()
+                    || c.confirm_token.is_some()
                     || !self.b.input.held().is_empty()))
         {
             self.lose_bound_text();
@@ -1581,12 +1761,30 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        // Gate 1: temporal & epoch fence (<0.1 ms, blocks stale commands from interrupted/superseded turns).
+        let captured_ts = (c.frame_ts.is_some() || c.epoch.is_some() || self.seed_live)
+            .then(|| self.captured_ts_for(c.frame_seq.or(c.seq)))
+            .flatten();
+        let gate1 = self
+            .final_gate
+            .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, true);
+        if let Some(err) = gate1.error_code() {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            // Never leave a held modifier or mouse button stuck if a stale release
+            // or superseded turn command is vetoed by Gate 1.
+            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+                self.release_input();
+            }
+            return Err(err.into());
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if c.readonly_mode == Some(true)
             && (line.posts_input() || matches!(line, Line::Move { .. } | Line::Release { .. }))
         {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
-            return Err("skipped:readonly_mode".into());
+            return Err("readonly_mode".into());
         }
         if matches!(line, Line::Type { .. }) && self.bound_text.is_some() {
             if self.bound_type_active() {
@@ -1631,6 +1829,14 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         if !line.posts_input() {
+            if let Line::Wait { ms } = line {
+                let _ = self.final_gate.evaluate_action(&ActionReviewContext {
+                    is_mutating: false,
+                    wait_ms: Some(ms),
+                    elapsed_credit_ms: c.elapsed_credit_ms,
+                    ..Default::default()
+                });
+            }
             return Ok(json!({ "via": "noop" }));
         }
         // Only run_private_click and run_bound_type may consume the chain/binding.
@@ -1666,6 +1872,73 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer clicks/drags.
+        let roi_point = match &line {
+            Line::Click { x, y, .. } | Line::Double { x, y } | Line::Drag { x1: x, y1: y, .. } => Some((*x, *y)),
+            _ => None,
+        };
+        if let Some((fx, fy)) = roi_point
+            && self.b.capture.check_roi_mutated(
+                seq,
+                fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
+            )
+        {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
+            return Err("stale_target".into());
+        }
+        // Gate 4 (50 ms local single-point UIA/AX high-risk review, strictly aligned
+        // with macOS `reviewAct = acting && config.confirmations`).
+        let direct_review = self.seed_live || c.epoch.is_some() || c.sensitive_intent == Some(true);
+        if self.cfg.confirm_risky && direct_review {
+            let held = self.b.input.held();
+            let chord = match &line {
+                Line::Press { keys } => ax_guard::match_risk_key_chord(keys, &held),
+                Line::Hold { key } => ax_guard::match_risk_key_chord(std::slice::from_ref(key), &held),
+                _ => None,
+            };
+            if chord.is_some() {
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate4HighRiskSemantic);
+                return Err("local_ax_guard_cancelled".into());
+            }
+            let sensitive = c.sensitive_intent == Some(true);
+            let review_click = matches!(line, Line::Click { .. } | Line::Double { .. });
+            let is_return_submit = ax_guard::is_return_submit(&line, &held);
+            let review_focus = !review_click && ax_guard::needs_focus_review(&line, &held);
+            if review_click {
+                if let Some((gx, gy)) = events.iter().find_map(|ev| match ev {
+                    plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                    _ => None,
+                }) {
+                    let outcome = self.b.ax.review_point(gx, gy, target);
+                    if let LocalRiskDecision::RequireReview { refusal_error, .. } =
+                        ax_guard::evaluate_outcome(&outcome, true, false, sensitive)
+                    {
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate4HighRiskSemantic);
+                        return Err(refusal_error.into());
+                    }
+                }
+            } else if review_focus {
+                let outcome = self.b.ax.review_focused(target);
+                if let LocalRiskDecision::RequireReview { refusal_error, .. } =
+                    ax_guard::evaluate_outcome(&outcome, false, is_return_submit, sensitive)
+                {
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate4HighRiskSemantic);
+                    return Err(refusal_error.into());
+                }
+            }
+        }
+        // Final sub-microsecond Gate 1 re-check right before OS dispatch in case
+        // an interrupt fired during the <= 50 ms Gate 4 UIA read.
+        if let Some(err) = self
+            .final_gate
+            .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, false)
+            .error_code()
+        {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            return Err(err.into());
+        }
         // Resolve standalone releases only. A complete click or drag owns its paired up event.
         let events = if let [plan::PlannedEvent::MouseUp { button }] = events.as_slice() {
             let bare = lines::bare_mouse_release(&c.line);
@@ -1981,6 +2254,10 @@ impl<T: Transport> Client<T> {
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
+        self.final_gate.record_interrupt(at, true);
+        if let Some(overlay) = self.b.overlay.as_mut() {
+            overlay.clear();
+        }
         self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
             cmd_id: id.clone(),
             ok: false,
@@ -2826,6 +3103,8 @@ mod tests {
             json!({"cmd_id":"m3","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","target":{"x":640,"y":400,"display":1}}),
             json!({"cmd_id":"m4","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","open_folder":{"table":"t1","n":1}}),
             json!({"cmd_id":"m5","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","after_click":"c0"}),
+            json!({"cmd_id":"m6","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_handoff":true}),
+            json!({"cmd_id":"m7","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_token":"cfm_test"}),
             json!({"cmd_id":"s1","line":"click 640 400","frame_seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"s2","line":"click 640 400","seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"s3","line":"click 640 400","seq":0,"frame_seq":0,"private_click_seq":3,"mode":"background"}),
@@ -4038,5 +4317,352 @@ mod tests {
         assert_eq!(frames[2]["type"], ev::INPUT_TEXT_APPEND);
         assert_eq!(frames[2]["data"]["text"], "blank spec");
         assert!(frames[2]["data"].get("live_provider").is_none());
+    }
+
+    #[test]
+    fn single_window_rejects_confirm_handoff_and_confirm_token() {
+        struct GuardedArrowInput(Box<dyn crate::backend::Input>, std::rc::Rc<std::cell::Cell<usize>>);
+        impl crate::backend::Input for GuardedArrowInput {
+            fn supports_guarded_keys(&self) -> bool {
+                true
+            }
+            fn guarded_arrow(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _target: TargetBinding,
+            ) -> Result<&'static str, String> {
+                self.1.set(self.1.get() + 1);
+                Ok("guarded-arrow")
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[plan::PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+        }
+
+        let (mut backends, handles) = fakes::backends(Some(APP));
+        handles.tree.borrow_mut().push(save(Some(0xA0)));
+        let arrows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        backends.input = Box::new(GuardedArrowInput(backends.input, arrows.clone()));
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Positive control: plain single_window arrow succeeds
+        let ok = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{"cmd_id":"sw_ok","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true}]),
+        );
+        assert_eq!(ok[0]["ok"], true);
+        assert_eq!(arrows.get(), 1);
+
+        // With confirm_handoff or confirm_token, single_window must reject with stale_target and post 0 events
+        let bad = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([
+                {"cmd_id":"sw_h","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_handoff":true},
+                {"cmd_id":"sw_t","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_token":"cfm_test"}
+            ]),
+        );
+        assert_eq!(bad[0]["ok"], false);
+        assert_eq!(bad[0]["error"], "stale_target");
+        assert_eq!(bad[1]["ok"], false);
+        assert_eq!(bad[1]["error"], "stale_target");
+        assert_eq!(arrows.get(), 1);
+    }
+
+    #[test]
+    fn live_activity_interrupt_clears_queue_releases_held_and_fences_gate() {
+        let (end, mut peer) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Hold shift, then queue wait 5000 + click so queue is non-empty and shift is held.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            10,
+            &json!({"cmds": [
+                {"cmd_id": "h1", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1},
+                {"cmd_id": "w1", "line": "wait 5000", "mode": "drive", "seq": 1, "frame_seq": 1},
+                {"cmd_id": "c1", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1}
+            ]}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        assert_eq!(h.held.borrow().names(), vec!["shift"]);
+        assert_eq!(c.queue.len(), 2);
+
+        // Playback-only interruption (interrupted=true, cancel_actions=false) must NOT clear queue,
+        // release held keys, or fence FinalReviewGate.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.1,
+            11,
+            &json!({"who": "agent", "active": false, "interrupted": true, "cancel_actions": false}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(h.held.borrow().names(), vec!["shift"]);
+        assert_eq!(c.queue.len(), 2);
+        assert_eq!(c.final_gate().last_interrupt_ts(), 0.0);
+
+        // manual_input acknowledgement must NOT fence or cancel queued actions either.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.15,
+            12,
+            &json!({"who": "user", "active": false, "manual_input": true, "cancel_actions": true}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(h.held.borrow().names(), vec!["shift"]);
+        assert_eq!(c.queue.len(), 2);
+        assert_eq!(c.final_gate().last_interrupt_ts(), 0.0);
+
+        // Full interrupt (interrupted=true, cancel_actions=true + epoch) clears queue, releases shift,
+        // and advances FinalReviewGate interrupt watermark and epoch floor.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.2,
+            13,
+            &json!({"who": "agent", "active": false, "interrupted": true, "cancel_actions": true, "epoch": 4}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert!(
+            h.held.borrow().is_empty(),
+            "held modifier must be released on live.activity interrupt"
+        );
+        assert!(
+            c.queue.is_empty(),
+            "queued commands must be cleared on live.activity interrupt"
+        );
+        assert!(c.wake.is_none());
+        let fence_ts = c.final_gate().last_interrupt_ts();
+        assert!(fence_ts > 0.0);
+        assert_eq!(c.final_gate().min_accepted_epoch(), 4);
+
+        // A stale command referencing pre-interrupt frame_ts or older epoch is vetoed with zero delivery.
+        drain(&mut peer);
+        let posted_before = h.posted.borrow().len();
+        let res = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([
+                {"cmd_id": "stale_ts", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": (fence_ts - 0.001).max(0.0), "epoch": 4},
+                {"cmd_id": "stale_ep", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": fence_ts + 1.0, "epoch": 3}
+            ]),
+        );
+        assert_eq!(res[0]["ok"], false);
+        assert_eq!(res[0]["error"], "stale_context");
+        assert_eq!(res[0]["observed"]["posted"], "0");
+        assert_eq!(res[1]["ok"], false);
+        assert_eq!(res[1]["error"], "stale_context");
+        assert_eq!(res[1]["observed"]["posted"], "0");
+        assert_eq!(h.posted.borrow().len(), posted_before);
+
+        // Capture a fresh post-interrupt frame, then hold ctrl; default cancel_actions (omitted)
+        // with interrupted=true also cancels actions & releases held keys.
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        let r_hold = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{"cmd_id": "h2", "line": "hold ctrl", "mode": "drive", "seq": 2, "frame_seq": 2, "frame_ts": fence_ts + 1.0, "epoch": 4}]),
+        );
+        assert_eq!(r_hold[0]["ok"], true);
+        assert_eq!(h.held.borrow().names(), vec!["ctrl"]);
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.3,
+            14,
+            &json!({"who": "agent", "active": false, "interrupted": true}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert!(h.held.borrow().is_empty());
+    }
+
+    #[test]
+    fn batch_readonly_blocks_regular_override_private_click_after_click_and_single_window() {
+        // 1. Regular command attempting readonly_mode: false inside readonly_mode: true batch.
+        let (end, mut peer) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [
+                    {"cmd_id": "override_try", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "readonly_mode": false}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert!(h.posted.borrow().is_empty());
+
+        // 2. Guarded private_click_seq inside readonly_mode: true batch.
+        let (mut c, mut peer, h, _) = private_click_client(true);
+        c.start_seed_live("Raixis-Qwen").unwrap();
+        assert!(c.capture_once().unwrap()); // seq 1
+        assert!(c.capture_once().unwrap()); // seq 2
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            2,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [
+                    {"cmd_id": "pc1", "line": "click 10 20", "mode": "background", "seq": 1, "frame_seq": 1, "private_click_seq": 2}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert!(h.posted.borrow().is_empty());
+
+        // 3. Bound after_click inside readonly_mode: true batch.
+        let (mut c, mut peer, _h, _, handle) = bind_at_seq1();
+        assert!(c.capture_once().unwrap()); // seq 2
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            3,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [btype("bt1", "hello", 2, "c1")]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert!(handle.inserted.borrow().is_empty());
+
+        // 4. single_window: true arrow inside readonly_mode: true batch.
+        struct SwInput(Box<dyn crate::backend::Input>, std::rc::Rc<std::cell::Cell<usize>>);
+        impl crate::backend::Input for SwInput {
+            fn supports_guarded_keys(&self) -> bool {
+                true
+            }
+            fn guarded_arrow(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _target: TargetBinding,
+            ) -> Result<&'static str, String> {
+                self.1.set(self.1.get() + 1);
+                Ok("guarded-arrow")
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[plan::PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+        }
+        let (mut backends, handles) = fakes::backends(Some(APP));
+        handles.tree.borrow_mut().push(save(Some(0xA0)));
+        let arrows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        backends.input = Box::new(SwInput(backends.input, arrows.clone()));
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            4,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [
+                    {"cmd_id": "sw_ro", "line": "press left", "seq": 1, "frame_seq": 1, "mode": "background", "single_window": true}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert_eq!(arrows.get(), 0);
     }
 }
