@@ -4,6 +4,7 @@ import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
+import FreefallCore
 import FreefallObjCBridge
 
 /// Converts Objective-C `NSException` throws (such as AVFAudio's
@@ -208,8 +209,20 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
     private let applyDevice: (UInt32) -> Void
     private let stopEngine: () -> Void
     private let resetEngine: () -> Void
+    private let configQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.starixs.StarDive.audio-input-config"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private let callbackLock = NSLock()
+    private var _onConfigurationChange: (() -> Void)?
     private var configObserver: NSObjectProtocol?
-    var onConfigurationChange: (() -> Void)?
+    var onConfigurationChange: (() -> Void)? {
+        get { callbackLock.withLock { _onConfigurationChange } }
+        set { callbackLock.withLock { _onConfigurationChange = newValue } }
+    }
     var permission: AVAuthorizationStatus { MicStreamer.permission }
     func requestAccess() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
 
@@ -238,8 +251,11 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
         self.resetEngine = resetEngine ?? {
             _ = try? tryObjC { engine.reset() }
         }
+        // Always deliver configuration changes on a dedicated serial OperationQueue
+        // (never `queue: nil`) so CoreAudio never synchronously re-enters
+        // `MicStreamer.lifecycle` on the same thread and deadlocks.
         self.configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: configQueue
         ) { [weak self] _ in
             self?.onConfigurationChange?()
         }
@@ -249,6 +265,7 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
         }
+        configQueue.cancelAllOperations()
     }
 
     func hasInputDevice(_ deviceID: UInt32?) -> Bool {
@@ -266,9 +283,8 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
             // vanished since Settings listed it: explicitly restore the default.
             target = defaultDeviceID()
         }
-        if appliedDeviceID != target {
-            resetEngine()
-        }
+        guard appliedDeviceID != target else { return }
+        resetEngine()
         if let target {
             applyDevice(target)
         }
@@ -323,6 +339,7 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
     func stop() {
         stopEngine()
         resetEngine()
+        appliedDeviceID = nil
     }
 
     func removeTap() {
@@ -335,26 +352,28 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
 /// callback must not hold up the audio engine's next tap.
 private final class MicRecording {
     private let lock = NSLock()
-    private let output = DispatchQueue(label: "com.starixs.StarDive.mic-output")
+    private let output: DispatchQueue
     private let onLevel: ((Double) -> Void)?
     private let onChunk: ((Data) -> Void)?
     private var converter: PCMConverter?
     private var chunker = PCMChunker()
+    private var cancelled = false
 
     // An engine may deliver a buffer before start() returns. Hold its value
     // until success, so a failed attempt never publishes audio on a retry.
     private typealias Batch = (level: Double, packets: [Data])
     private var starting: [Batch]? = []
 
-    init(format: AVAudioFormat, onLevel: ((Double) -> Void)?, onChunk: ((Data) -> Void)?) {
+    init(format: AVAudioFormat, output: DispatchQueue, onLevel: ((Double) -> Void)?, onChunk: ((Data) -> Void)?) {
         converter = PCMConverter(from: format)
+        self.output = output
         self.onLevel = onLevel
         self.onChunk = onChunk
     }
 
     func receive(_ buffer: AVAudioPCMBuffer) {
         lock.withLock {
-            guard let converter else { return }
+            guard !cancelled, let converter else { return }
             let samples = converter.convert(buffer)
             guard !samples.isEmpty else { return }
             let batch = (AudioLevel.level(samples), chunker.push(samples))
@@ -368,15 +387,23 @@ private final class MicRecording {
 
     func started() {
         lock.withLock {
+            guard !cancelled else {
+                starting = nil
+                return
+            }
             starting?.forEach(enqueue)
             starting = nil
         }
     }
 
     private func enqueue(_ batch: Batch) {
-        output.async { [onLevel, onChunk] in
+        output.async { [weak self, onLevel, onChunk] in
+            guard let self, !self.lock.withLock({ self.cancelled }) else { return }
             onLevel?(batch.level)
-            for packet in batch.packets { onChunk?(packet) }
+            for packet in batch.packets {
+                if self.lock.withLock({ self.cancelled }) { return }
+                onChunk?(packet)
+            }
         }
     }
 
@@ -392,6 +419,7 @@ private final class MicRecording {
 
     func cancel() {
         lock.withLock {
+            cancelled = true
             converter = nil
             chunker = PCMChunker()
             starting = nil
@@ -399,14 +427,16 @@ private final class MicRecording {
     }
 
     func finish() {
-        let tail = lock.withLock {
+        let tail = lock.withLock { () -> Data? in
+            starting = nil
             converter = nil
-            return chunker.flush()
+            return cancelled ? nil : chunker.flush()
         }
         // Never wait for the consumer with the capture lock held. AppState
         // sends endAudio immediately after stop() returns.
         output.sync {}
-        if let tail { onChunk?(tail) }
+        if let tail, !lock.withLock({ cancelled }) { onChunk?(tail) }
+        lock.withLock { cancelled = true }
     }
 }
 
@@ -416,23 +446,71 @@ public final class MicStreamer: MicrophoneStreaming {
     private let backend: any AudioInputBackend
     private let lifecycle = NSLock()
     private let state = NSLock()
+    private let outputQueue = DispatchQueue(label: "com.starixs.StarDive.mic-output")
+    private let recoveryQueue = DispatchQueue(label: "com.starixs.StarDive.mic-recovery")
     private var recording: MicRecording?
+    private var _wantRunning = false
+    private var isRebuilding = false
+    private var pendingConfigChange = false
+    private var activeRoute: (deviceID: UInt32?, sampleRate: Double, channels: AVAudioChannelCount)?
+    private var lastRebuildFinishedAt: TimeInterval = -.infinity
+    private var routeChangeGeneration: UInt64 = 0
+    private var routeChangeWork: DispatchWorkItem?
+    private var _onChunk: ((Data) -> Void)?
+    private var _onLevel: ((Double) -> Void)?
+    private var _deviceID: UInt32?
+
+    /// Debounce window before rebuilding on `.AVAudioEngineConfigurationChange`
+    /// so Bluetooth A2DP<->HFP bursts coalesce into one rebuild. Injectable for tests.
+    var routeChangeDebounceDelay: TimeInterval = 0.18
+    /// Initial exponential-backoff retry delay when transient hardware/format errors
+    /// occur during route switch (e.g. `sampleRate == 0` in Bluetooth HFP handoff).
+    var routeChangeRetryBaseDelay: TimeInterval = 0.2
+    /// Post-rebuild quiet window to ignore trailing self-triggered CoreAudio
+    /// notifications emitted by our own `reset()`/`selectDevice()` when device &
+    /// format still match the active stream.
+    var selfNotificationQuietWindow: TimeInterval = 0.25
+    /// Monotonic clock for `selfNotificationQuietWindow`; injectable for tests.
+    var clockNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Maximum bounded retries after a failed route-change rebuild.
+    var maxRouteChangeRetries: Int = 4
+    var logger: ClientLogStore = .shared
+    lazy var scheduleRecovery: (TimeInterval, DispatchWorkItem) -> Void = { [recoveryQueue] delay, work in
+        recoveryQueue.asyncAfter(deadline: .now() + max(0, delay), execute: work)
+    }
+
     public var running: Bool { state.withLock { recording != nil } }
-    public var onChunk: ((Data) -> Void)?
-    public var onLevel: ((Double) -> Void)?
-    public var deviceID: UInt32?
+    var wantRunning: Bool { state.withLock { _wantRunning } }
+    public var onChunk: ((Data) -> Void)? {
+        get { state.withLock { _onChunk } }
+        set { state.withLock { _onChunk = newValue } }
+    }
+    public var onLevel: ((Double) -> Void)? {
+        get { state.withLock { _onLevel } }
+        set { state.withLock { _onLevel = newValue } }
+    }
+    public var deviceID: UInt32? {
+        get { state.withLock { _deviceID } }
+        set { state.withLock { _deviceID = newValue } }
+    }
     public var hasInputDevice: Bool { backend.hasInputDevice(deviceID) }
 
     public convenience init() { self.init(backend: AVAudioEngineInputBackend()) }
     init(backend: any AudioInputBackend) {
         self.backend = backend
         self.backend.onConfigurationChange = { [weak self] in
-            self?.handleConfigurationChange()
+            self?.scheduleConfigurationChange()
         }
     }
 
     deinit {
         backend.onConfigurationChange = nil
+        state.withLock {
+            _wantRunning = false
+            routeChangeGeneration &+= 1
+            routeChangeWork?.cancel()
+            routeChangeWork = nil
+        }
     }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
@@ -467,51 +545,227 @@ public final class MicStreamer: MicrophoneStreaming {
         defer { lifecycle.unlock() }
         guard !running else { return }
         try Self.requireAccess(backend.permission, request: backend.requestAccess)
-        guard backend.hasInputDevice(deviceID) else { throw StartError.noInputDevice }
-        backend.selectDevice(deviceID)
+        let devID = deviceID
+        guard backend.hasInputDevice(devID) else { throw StartError.noInputDevice }
+        backend.selectDevice(devID)
         let format = backend.tapFormat()
         guard format.sampleRate > 0, format.channelCount > 0 else { throw StartError.noInputDevice }
-        let current = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
+        let (levelCb, chunkCb) = state.withLock { (_onLevel, _onChunk) }
+        let current = MicRecording(format: format, output: outputQueue, onLevel: levelCb, onChunk: chunkCb)
         try backend.installTap(format: format) { [weak current] in current?.receive($0) }
         do {
             try backend.start()
         } catch {
             // No started() call, so any early samples are discarded along
             // with this recording. Free bus 0 for a subsequent attempt.
+            current.cancel()
             backend.removeTap()
             throw error
         }
-        state.withLock { recording = current }
+        state.withLock {
+            routeChangeWork?.cancel()
+            routeChangeWork = nil
+            routeChangeGeneration &+= 1
+            isRebuilding = false
+            pendingConfigChange = false
+            activeRoute = (devID, format.sampleRate, format.channelCount)
+            lastRebuildFinishedAt = -.infinity
+            _wantRunning = true
+            recording = current
+        }
         current.started()
+    }
+
+    /// Debounced entry point triggered by CoreAudio's `.AVAudioEngineConfigurationChange`
+    /// notification. Coalesces rapid Bluetooth A2DP<->HFP transition bursts and suppresses
+    /// self-triggered notifications emitted while rebuilding.
+    func scheduleConfigurationChange() {
+        enum Decision {
+            case ignore
+            case checkQuietWindow(active: (deviceID: UInt32?, sampleRate: Double, channels: AVAudioChannelCount), currentDev: UInt32?)
+            case schedule(DispatchWorkItem)
+        }
+        let now = clockNow()
+        let first: Decision = state.withLock {
+            guard _wantRunning else { return .ignore }
+            if isRebuilding {
+                // Suppress self-triggered `.AVAudioEngineConfigurationChange` emitted by
+                // `backend.stop()` / `engine.reset()` / `selectDevice()` while rebuilding;
+                // record a follow-up check in case a real external switch raced us.
+                pendingConfigChange = true
+                return .ignore
+            }
+            if recording != nil, let active = activeRoute, now - lastRebuildFinishedAt < selfNotificationQuietWindow {
+                return .checkQuietWindow(active: active, currentDev: _deviceID)
+            }
+            routeChangeWork?.cancel()
+            routeChangeGeneration &+= 1
+            let gen = routeChangeGeneration
+            let work = DispatchWorkItem { [weak self] in
+                self?.recoverConfiguration(generation: gen, attempt: 0)
+            }
+            routeChangeWork = work
+            return .schedule(work)
+        }
+        let work: DispatchWorkItem
+        switch first {
+        case .ignore:
+            return
+        case .checkQuietWindow(let active, let currentDev):
+            let stillMatches: Bool
+            if backend.hasInputDevice(currentDev) {
+                let fmt = backend.tapFormat()
+                stillMatches = (currentDev == active.deviceID && fmt.sampleRate == active.sampleRate && fmt.channelCount == active.channels)
+            } else {
+                stillMatches = false
+            }
+            if stillMatches { return }
+            let next: DispatchWorkItem? = state.withLock {
+                guard _wantRunning, !isRebuilding else {
+                    if isRebuilding { pendingConfigChange = true }
+                    return nil
+                }
+                routeChangeWork?.cancel()
+                routeChangeGeneration &+= 1
+                let gen = routeChangeGeneration
+                let w = DispatchWorkItem { [weak self] in
+                    self?.recoverConfiguration(generation: gen, attempt: 0)
+                }
+                routeChangeWork = w
+                return w
+            }
+            guard let next else { return }
+            work = next
+        case .schedule(let scheduledWork):
+            work = scheduledWork
+        }
+        logger.log(.audio, "audio input configuration changed; debouncing rebuild (\(Int((routeChangeDebounceDelay * 1000).rounded()))ms)")
+        scheduleRecovery(routeChangeDebounceDelay, work)
     }
 
     /// Rebuilds the input tap and converter seamlessly when CoreAudio changes
     /// hardware route or sample rate (e.g. AirPods HFP switch or USB mic hot-plug).
+    /// Performs the initial attempt immediately and schedules bounded exponential
+    /// backoff retries if the hardware is still in a transient transition state.
     public func handleConfigurationChange() {
-        lifecycle.lock()
-        defer { lifecycle.unlock() }
-        let previous = state.withLock { () -> MicRecording? in
-            defer { recording = nil }
-            return recording
+        let gen: UInt64? = state.withLock {
+            guard _wantRunning else { return nil }
+            routeChangeWork?.cancel()
+            routeChangeWork = nil
+            pendingConfigChange = false
+            routeChangeGeneration &+= 1
+            return routeChangeGeneration
         }
-        guard let previous else { return }
-        previous.cancel()
-        backend.stop()
-        backend.removeTap()
-        guard backend.permission == .authorized, backend.hasInputDevice(deviceID) else { return }
-        backend.selectDevice(deviceID)
-        let format = backend.tapFormat()
-        guard format.sampleRate > 0, format.channelCount > 0 else { return }
-        let fresh = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
-        do {
-            try backend.installTap(format: format) { [weak fresh] in fresh?.receive($0) }
-            try backend.start()
-        } catch {
-            backend.removeTap()
+        guard let gen else { return }
+        logger.log(.audio, "audio input configuration change rebuild requested")
+        recoverConfiguration(generation: gen, attempt: 0)
+    }
+
+    private func recoverConfiguration(generation: UInt64, attempt: Int) {
+        var shouldTriggerFollowUp = false
+        lifecycle.withLock {
+            let (shouldRun, previous, devID, levelCb, chunkCb): (Bool, MicRecording?, UInt32?, ((Double) -> Void)?, ((Data) -> Void)?) = state.withLock {
+                guard _wantRunning, routeChangeGeneration == generation else {
+                    return (false, nil, nil, nil, nil)
+                }
+                isRebuilding = true
+                pendingConfigChange = false
+                let prev = recording
+                recording = nil
+                activeRoute = nil
+                return (true, prev, _deviceID, _onLevel, _onChunk)
+            }
+            guard shouldRun else { return }
+            defer { state.withLock { isRebuilding = false } }
+
+            if let previous {
+                previous.cancel()
+                backend.stop()
+                backend.removeTap()
+            }
+            guard backend.permission == .authorized else {
+                logger.log(.audio, level: .warning, "audio input rebuild aborted: microphone permission not authorized")
+                return
+            }
+            guard backend.hasInputDevice(devID) else {
+                scheduleRetryIfAllowed(generation: generation, attempt: attempt, reason: "no_input_device")
+                return
+            }
+            backend.selectDevice(devID)
+            let format = backend.tapFormat()
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                scheduleRetryIfAllowed(generation: generation, attempt: attempt,
+                                       reason: "invalid_format(rate=\(Int(format.sampleRate)),ch=\(format.channelCount))")
+                return
+            }
+            let fresh = MicRecording(format: format, output: outputQueue, onLevel: levelCb, onChunk: chunkCb)
+            do {
+                try backend.installTap(format: format) { [weak fresh] in fresh?.receive($0) }
+                try backend.start()
+            } catch {
+                fresh.cancel()
+                backend.stop()
+                backend.removeTap()
+                scheduleRetryIfAllowed(generation: generation, attempt: attempt,
+                                       reason: "start_error(\(error.localizedDescription))")
+                return
+            }
+            let (committed, hadPending, currentDev): (Bool, Bool, UInt32?) = state.withLock {
+                isRebuilding = false
+                guard _wantRunning, routeChangeGeneration == generation else {
+                    pendingConfigChange = false
+                    return (false, false, _deviceID)
+                }
+                recording = fresh
+                activeRoute = (devID, format.sampleRate, format.channelCount)
+                lastRebuildFinishedAt = clockNow()
+                routeChangeWork = nil
+                let pending = pendingConfigChange
+                pendingConfigChange = false
+                return (true, pending, _deviceID)
+            }
+            guard committed else {
+                fresh.cancel()
+                backend.stop()
+                backend.removeTap()
+                return
+            }
+            // Start buffered delivery inside `lifecycle` so a concurrent `stop()`
+            // cannot race `fresh.started()` against `MicRecording.finish()`.
+            fresh.started()
+            logger.log(.audio, "audio input rebuilt after route change attempt=\(attempt) rate=\(Int(format.sampleRate)) ch=\(format.channelCount)")
+            if hadPending {
+                if !backend.hasInputDevice(currentDev) {
+                    shouldTriggerFollowUp = true
+                } else {
+                    let liveFmt = backend.tapFormat()
+                    shouldTriggerFollowUp = (currentDev != devID || liveFmt.sampleRate != format.sampleRate || liveFmt.channelCount != format.channelCount)
+                }
+            }
+        }
+        if shouldTriggerFollowUp {
+            scheduleConfigurationChange()
+        }
+    }
+
+    private func scheduleRetryIfAllowed(generation: UInt64, attempt: Int, reason: String) {
+        let nextAttempt = attempt + 1
+        guard nextAttempt <= maxRouteChangeRetries else {
+            logger.log(.audio, level: .error, "audio input route recovery failed after \(attempt) retries reason=\(reason)")
             return
         }
-        state.withLock { recording = fresh }
-        fresh.started()
+        let delay = routeChangeRetryBaseDelay * pow(2.0, Double(attempt))
+        let item: DispatchWorkItem? = state.withLock {
+            guard _wantRunning, routeChangeGeneration == generation else { return nil }
+            let work = DispatchWorkItem { [weak self] in
+                self?.recoverConfiguration(generation: generation, attempt: nextAttempt)
+            }
+            routeChangeWork = work
+            return work
+        }
+        guard let item else { return }
+        logger.log(.audio, level: .warning, "audio input route recovery retry \(nextAttempt)/\(maxRouteChangeRetries) in \(Int((delay * 1000).rounded()))ms reason=\(reason)")
+        scheduleRecovery(delay, item)
     }
 
     /// The format the microphone tap is installed with: the input hardware's
@@ -530,7 +784,14 @@ public final class MicStreamer: MicrophoneStreaming {
 
     public func stop() {
         let current: MicRecording? = lifecycle.withLock {
-            let rec = state.withLock {
+            let rec = state.withLock { () -> MicRecording? in
+                _wantRunning = false
+                isRebuilding = false
+                pendingConfigChange = false
+                activeRoute = nil
+                routeChangeGeneration &+= 1
+                routeChangeWork?.cancel()
+                routeChangeWork = nil
                 defer { recording = nil }
                 return recording
             }

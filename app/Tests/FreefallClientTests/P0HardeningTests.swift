@@ -44,19 +44,46 @@ import Testing
     @Test func brainConnectionDropsVideoFramesUnderBackpressure() {
         let conn = BrainConnection(url: URL(string: "ws://127.0.0.1:8765/v1/session")!)
         conn.maxInFlightVideo = 2
-        // Without a live socket, `task` is nil so sends do not enqueue in-flight;
-        // verify counters stay thread-safe under concurrent calls.
+        // Without a live socket (`task == nil`), sends must return false and not increment `sentFrames`.
         let frame = MediaFrame(kind: .jpeg, ts: 1, seq: 1, payload: Data([0xFF, 0xD8]))
         let group = DispatchGroup()
         for _ in 0..<20 {
             group.enter()
             DispatchQueue.global().async {
-                conn.send(media: frame)
+                let queued = conn.send(media: frame)
+                #expect(!queued)
                 group.leave()
             }
         }
         group.wait()
-        #expect(conn.sentFrames == 20)
+        #expect(conn.sentFrames == 0)
+
+        // With a stalled transport, at most `maxInFlightVideo` frames are queued and the rest drop.
+        var pending: [(Error?) -> Void] = []
+        let pendingLock = NSLock()
+        conn.mediaSender = { _, done in
+            pendingLock.withLock { pending.append(done) }
+        }
+        var queuedCount = 0
+        for i in 1...5 {
+            if conn.send(media: MediaFrame(kind: .jpeg, ts: Double(i), seq: UInt32(i), payload: Data([0xFF, 0xD8]))) {
+                queuedCount += 1
+            }
+        }
+        #expect(queuedCount == 2)
+        #expect(conn.sentFrames == 2)
+        #expect(conn.droppedFrames == 3)
+
+        // Draining in-flight callbacks restores capacity.
+        let callbacks = pendingLock.withLock { () -> [(Error?) -> Void] in
+            let copy = pending
+            pending.removeAll()
+            return copy
+        }
+        for done in callbacks { done(nil) }
+        #expect(conn.send(media: MediaFrame(kind: .jpeg, ts: 6, seq: 6, payload: Data([0xFF, 0xD8]))))
+        #expect(conn.sentFrames == 3)
+        #expect(conn.droppedFrames == 3)
     }
 
     // #8: BuddyModel avoids redundant @Published pose updates when idle and hidden
@@ -153,7 +180,7 @@ import Testing
         let ex = Executor(mode: .background, poster: RecordingPoster())
         ex.launchWait = 2.0
         ex.runningPID = { _ in nil }
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(40)) {
             ex.cancel()
         }
         let t0 = Date()

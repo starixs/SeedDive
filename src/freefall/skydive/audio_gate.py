@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import Counter, deque
@@ -9,11 +10,13 @@ from statistics import median
 from dataclasses import dataclass
 from typing import Callable, Literal
 
-from ..audio.mic_calibration import GateProfile, db, percentile, _COUNTERS
-from ..audio.silero import SileroDetector
-from ..live.base import resample_pcm16
-from .audio import pcm_rms, pcm_zcr
+from freefall.audio.mic_calibration import GateProfile, db, percentile, _COUNTERS
+from freefall.audio.silero import SileroDetector
+from freefall.live.base import resample_pcm16
+from freefall.skydive.audio import pcm_rms, pcm_zcr
 
+_log = logging.getLogger(__name__)
+DEFAULT_PRODUCTION_MAX_UTTERANCE_MS = 600_000  # 10 min (~19.2 MiB @ 16kHz PCM16) OOM safety cap
 GateState = Literal["closed", "open"]
 
 
@@ -261,13 +264,22 @@ class AudioGate:
         self._pending_bytes = pending_bytes + len(pcm16)
         limit = self.max_pending_bytes if self.max_pending_bytes is not None else 25 * len(pcm16)
         if self._pending_bytes > limit or now > ts + 0.5:
-            event = self._event("overflow" if self._pending_bytes > limit else "drop_stale", reason="ingress")
+            kind = "overflow" if self._pending_bytes > limit else "drop_stale"
+            _log.warning(
+                "audio_gate_drop kind=%s pending_bytes=%d limit=%d age_ms=%.1f",
+                kind,
+                self._pending_bytes,
+                limit,
+                (now - ts) * 1000.0,
+            )
+            event = self._event(kind, reason="ingress")
             self.reset()
             return [event]
         events = []
         if self._last_ts is not None and (
             ts < self._last_ts or ts > self._last_ts + 0.5 or now < self._last_now or now > self._last_now + 0.5
         ):
+            _log.warning("audio_gate_reset reason=clock")
             events.append(self._event("reset", reason="clock"))
             self.reset()
         self._last_ts, self._last_now = ts, now
@@ -280,6 +292,7 @@ class AudioGate:
             if not self.allow_fallback:
                 self.reset()
                 raise
+            _log.warning("audio_gate_reset reason=inference")
             events.append(self._event("reset", reason="inference"))
             self.reset()
             return events
@@ -303,9 +316,21 @@ class AudioGate:
                 self.utterance_id += 1
                 self._speech_ts = ts - 0.08
                 self._start = self.sample_pos - len(self._pre) // 2
+                _log.info(
+                    "audio_gate_open utterance_id=%d floor=%.1f backend=%s",
+                    self.utterance_id,
+                    self._opening_floor,
+                    self.detector.backend,
+                )
                 events.append(self._event("open", bytes(self._pre)))
                 self._pre.clear()
                 if self.sample_pos - self._start == self.max_samples:
+                    _log.info(
+                        "audio_gate_close utterance_id=%d reason=limit samples=%d silent_ms=%d",
+                        self.utterance_id,
+                        self.sample_pos - self._start,
+                        self._silent,
+                    )
                     events.append(self._event("close", reason="limit"))
                     self._close()
             return events
@@ -320,6 +345,13 @@ class AudioGate:
             if self._escaped:
                 self._stats["steady_escapes"] += 1
             reason = "limit" if hard else "steady" if self._escaped else "silence"
+            _log.info(
+                "audio_gate_close utterance_id=%d reason=%s samples=%d silent_ms=%d",
+                self.utterance_id,
+                reason,
+                end - self._start,
+                self._silent,
+            )
             events.append(self._event("close", reason=reason, end=end))
             self._close()
         return events
