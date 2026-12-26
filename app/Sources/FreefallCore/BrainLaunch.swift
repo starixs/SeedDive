@@ -166,17 +166,44 @@ public enum BrainLaunch {
         "FREEFALL_\(vendor.uppercased().replacingOccurrences(of: "-", with: "_"))_BASE_URL"
     }
 
+    private static let strictAllowedBaseEnv: Set<String> = [
+        "HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+    ]
+
+    private static let generalAllowedBaseEnv: Set<String> = strictAllowedBaseEnv.union([
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    ])
+
+    private static func isAllowedInheritedEnv(_ name: String, strict: Bool) -> Bool {
+        guard !isInheritedAPIKeyEnv(name), name != ownerTokenEnv, name != appBaseURLsEnv else {
+            return false
+        }
+        if strict {
+            return strictAllowedBaseEnv.contains(name)
+        }
+        if generalAllowedBaseEnv.contains(name) { return true }
+        // Retain non-secret FREEFALL_* configuration variables for open-source/dev
+        // setups (including the explicitly documented pointer-server setting
+        // `FREEFALL_DEXTER_KEY`), while excluding ambient secrets and secret-like
+        // `FREEFALL_*_TOKEN` / `_SECRET` / `_KEY` variables.
+        guard name.hasPrefix("FREEFALL_") else { return false }
+        if name == "FREEFALL_DEXTER_KEY" { return true }
+        let upper = name.uppercased()
+        return !upper.hasSuffix("_TOKEN") && !upper.hasSuffix("_SECRET") && !upper.hasSuffix("_KEY")
+    }
+
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil, providerSpec: String = "",
                                         extraEnv: [String: String] = [:], edition: AppEdition = .current) -> [String: String] {
-        var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
-        env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
-        env.removeValue(forKey: appBaseURLsEnv)  // only set explicitly by the open-source app UI
-        if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") || providerSpec.hasPrefix("raixis:") {
-            let allowed = ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
-            env = env.filter { allowed.contains($0.key) }
-            if providerSpec.hasPrefix("bailian:") { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
-        }
+        let strict = edition == .official
+            || providerSpec.hasPrefix("bailian:")
+            || providerSpec.hasPrefix("ark:")
+            || providerSpec.hasPrefix("raixis:")
+        var env = base.filter { isAllowedInheritedEnv($0.key, strict: strict) }
+        if providerSpec.hasPrefix("bailian:") { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         let given = edition == .official || providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
@@ -303,17 +330,22 @@ public enum BrainLaunch {
     static let authSchemes = #"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)"#
 
     /// The same shapes as the brain's `redact.py` `_PATTERNS`, plus Groq
-    /// (`gsk_`) and xAI (`xai-`) keys: (pattern, template, case-insensitive).
+    /// (`gsk_`), xAI (`xai-`), GitHub (`ghp_`/`github_pat_`), AWS (`AKIA`),
+    /// cookies, and OAuth/password secrets: (pattern, template, case-insensitive).
     static let redactPatterns: [(String, String, Bool)] = [
         (#"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}"#, "$1 [redacted]", true),
         (#"(authorization"?\s*[:=]\s*"?"# + authSchemes + #"\s+)[^\s"',;&}]{6,}"#, "$1[redacted]", true),
         (#"(authorization"?\s*[:=]\s*"?)(?!\s*(?:(?:Bearer|Basic)|"# + authSchemes + #")\b)[^\r\n"']+"#,
          "$1[redacted]", true),
-        (#"([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret|sig|signature"#
+        (#"(\b(?:set-cookie|cookie)"?\s*[:=]\s*"?)[^\r\n"']+"#, "$1[redacted]", true),
+        (#"([?&;](?:key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|owner[_-]?token|client[_-]?secret|password|passwd|token|secret|sig|signature"#
             + #"|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential)=)"#
             + #"[^&\s"'<>]+"#, "$1[redacted]", true),
         (#"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)"?\s*[:=]\s*"?)"#
             + #"(?!Bearer\b|Basic\b|"# + authSchemes + #"\b)[^\s"',;&}]{6,}"#, "$1[redacted]", true),
+        (#"(\b(?:refresh[_-]?token|id[_-]?token|owner[_-]?token|client[_-]?secret|password|passwd)"?\s*[:=]\s*"?)[^\s"',;&}\r\n]+"#,
+         "$1[redacted]", true),
+        (#"(\btoken"?\s*[:=]\s*"?)[^\s"',;&}\r\n]{6,}"#, "$1[redacted]", true),
         (#"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"?\s*=\s*"?)[^\s"',;&}]{6,}"#,
          "$1[redacted]", true),
         (#"\bsk-[A-Za-z0-9_\-]{8,}"#, "[redacted]", false),
@@ -321,9 +353,18 @@ public enum BrainLaunch {
         (#"\bxai-[A-Za-z0-9]{16,}"#, "[redacted]", false),
         (#"\bxox[abposr]-[A-Za-z0-9\-]{8,}"#, "[redacted]", false),
         (#"\bvck_[A-Za-z0-9_\-]{16,}"#, "[redacted]", false),
+        (#"\bgh[pousr]_[A-Za-z0-9_]{20,}"#, "[redacted]", false),
+        (#"\bgithub_pat_[A-Za-z0-9_]{20,}"#, "[redacted]", false),
+        (#"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#, "[redacted]", false),
         (#"\bAIza[0-9A-Za-z_\-]{30,}"#, "[redacted]", false),
         (#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"#, "[redacted]", false),
     ]
+
+    // Cache only immutable rules, never the matched text or caller-supplied secrets.
+    private static let redactions = redactPatterns.map { pattern, replacement, insensitive in
+        let regex = try? NSRegularExpression(pattern: pattern, options: insensitive ? .caseInsensitive : [])
+        return (pattern, replacement, insensitive, regex)
+    }
 
     /// user:password@ in a URL (a proxy URL in a connection error): from the
     /// first "://" to the last "@" of the whitespace-free token, as the
@@ -362,8 +403,13 @@ public enum BrainLaunch {
             t = t.replacingOccurrences(of: s, with: "[redacted]")
         }
         t = scrubURLCredentials(t)
-        for (p, r, ci) in redactPatterns {
-            t = t.replacingOccurrences(of: p, with: r, options: ci ? [.regularExpression, .caseInsensitive] : .regularExpression)
+        for (p, r, ci, regex) in redactions {
+            if let regex {
+                let range = NSRange(location: 0, length: t.utf16.count)
+                t = regex.stringByReplacingMatches(in: t, range: range, withTemplate: r)
+            } else {
+                t = t.replacingOccurrences(of: p, with: r, options: ci ? [.regularExpression, .caseInsensitive] : .regularExpression)
+            }
         }
         return t
     }

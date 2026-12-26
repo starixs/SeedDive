@@ -535,6 +535,9 @@ def _remove_if_ours(path: Path, ours: os.stat_result) -> None:
 
 def _cleanup_stale_unix_socket(path: Path) -> None:
     """Remove a leftover dead Unix socket before binding; never overwrite a live listener or symlink."""
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return
+    path = Path(os.fsdecode(path))
     try:
         info = path.lstat()
     except FileNotFoundError:

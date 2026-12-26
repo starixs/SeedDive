@@ -348,6 +348,56 @@ def test_voice_task_to_text_task_retires_pinned_audio_and_pins_new_text_goal(mon
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize(
+    "code, matched", [("InternalError", True), ("item_not_found", False), ("item_not_found", True)]
+)
+def test_failed_voice_goal_eviction_retires_the_socket(monkeypatch, hosted, code, matched):
+    async def run():
+        peer, fresh = _Peer(), _Peer()
+        dial = AsyncMock(side_effect=[peer, fresh])
+        adapter = qwen_realtime.QwenRealtimeAdapter(
+            "", hosted_session="offline" if hosted else None, max_hot_ws_turns=2, prune_high_water=10
+        )
+        monkeypatch.setattr(adapter, "_dial", dial)
+        ctx = ContextManager("sys", policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
+        try:
+            await _step(adapter, ctx, 1, audio=True)
+            original = next(i for i in peer.live if i.startswith("aud_"))
+            for n in range(2, 11):
+                await _step(adapter, ctx, n)
+            send = peer.send
+            missing = code == "item_not_found" and matched
+
+            async def reject(raw):
+                event = json.loads(raw)
+                if event["type"] == "conversation.item.delete" and event["item_id"] == original:
+                    if missing:
+                        peer.live.pop(original)
+                    error = {"code": code, "item_id": original if matched else "unrelated"}
+                    peer._put({"type": "error", "error": error})
+                    return
+                await send(raw)
+
+            monkeypatch.setattr(peer, "send", reject)
+            _, reply = await _step(adapter, ctx, 11)
+            assert dial.await_count == 1
+            if missing:
+                assert reply and not adapter.last_telemetry.error and not peer.closed
+                assert original not in peer.live
+            else:
+                assert not reply and adapter.last_telemetry.error == code
+                assert peer.closed and original in peer.live
+                await _step(adapter, ctx, 12)
+                assert dial.await_count == 2
+                assert any("WS重连恢复" in text for text in _created(fresh))
+        finally:
+            await adapter.close()
+            ctx.store.close()
+
+    asyncio.run(run())
+
+
 def test_vfs_note_update_refreshes_snapshot_without_spam(monkeypatch):
     """Writing a newer VFS note refreshes snapshot immediately while avoiding redundant repeats."""
     peer = _Peer([_Turn() for _ in range(9)])

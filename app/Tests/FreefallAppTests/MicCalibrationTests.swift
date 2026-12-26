@@ -8,6 +8,7 @@ import Testing
 private final class CalibrationMic: MicrophoneStreaming {
     var onChunk: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
+    var onFailure: ((Error) -> Void)?
     var deviceID: UInt32?
     var stops = 0
     func start() throws {}
@@ -101,5 +102,17 @@ private final class CalibrationMic: MicrophoneStreaming {
             #expect(state.resolvedMicrophone?.id == 2)
             #expect(state.brainEnvironment["FREEFALL_MIC_UID"] == "usb")
         }
+    }
+
+    @Test func calibrationFailsImmediatelyWhenMicrophoneRouteFails() async throws {
+        let controller = MicCalibrationController()
+        let mic = CalibrationMic()
+        controller.makeMic = { mic }
+        controller.calibrate(device: 7, micUid: "usb", deviceName: "USB", alsoEnrollSpeaker: false)
+        #expect(controller.flow.phase == .recordingAmbient)
+        mic.onFailure?(MicStreamer.StartError.unavailable)
+        try await waitUntil { controller.flow.phase == .idle }
+        #expect(controller.flow.error != nil)
+        #expect(mic.stops == 1)
     }
 }
