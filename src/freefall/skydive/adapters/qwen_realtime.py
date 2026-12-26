@@ -33,6 +33,7 @@ from ..vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_imag
 from .base import ModelSessionAdapter, TurnTelemetry
 
 
+_AUTHORIZATION_TTL_S = 300
 hosted_connect = ws_connect
 WireObserver = Callable[[int, str, str | bytes], None]
 
@@ -253,13 +254,6 @@ def _check_error(error: object, stage: str) -> None:
         raise GatewayRefusal(realtime_error_message(error, hosted=True), stage, status, retry)
 
 
-def _authorize(base: str, model: str, token: str) -> None:
-    account = raixis_auth.fetch_account(api_base_url=base, access_token=token)
-    models = account.get("realtime_models")
-    if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
-        raise HostedError("当前锐识账号未开通千问实时语音。")
-
-
 class _ObservedSocket:
     def __init__(self, ws: ClientConnection, ordinal: int, observer: WireObserver) -> None:
         self._ws = ws
@@ -304,6 +298,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         max_hot_ws_turns: int | None = None,
     ) -> None:
         self.hosted_session = hosted_session
+        self._authorization: tuple[tuple, float] | None = None
         self.api_key = api_key.strip()
         self.model = model
         self.host = host
@@ -420,6 +415,20 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         except Exception:
             await self.close(abort=True)
 
+    async def _authorize(self, base: str, model: str, token: str) -> None:
+        fetch = raixis_auth.fetch_account
+        key = (base, model, hashlib.sha256(token.encode()).digest(), fetch)
+        cached = self._authorization
+        if cached and cached[0] == key and time.monotonic() < cached[1]:
+            return
+        # Drop the previous identity before I/O. A cancelled lookup cannot publish a late result.
+        self._authorization = None
+        account = await asyncio.to_thread(fetch, api_base_url=base, access_token=token)
+        models = account.get("realtime_models")
+        if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
+            raise HostedError("当前锐识账号未开通千问实时语音。")
+        self._authorization = (key, time.monotonic() + _AUTHORIZATION_TTL_S)
+
     async def _dial(self):
         if self.hosted_session is None:
             url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"
@@ -427,16 +436,21 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         base = raixis_auth.api_base()
         url = base.replace("http", "ws", 1) + f"/api/seeddive/v1/realtime?model={self.model}"
         env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip()
-        token = env_token or await asyncio.to_thread(
-            raixis_auth.get_access_token, api_base_url=base, use_env_token=False
-        )
+        try:
+            token = env_token or await asyncio.to_thread(
+                raixis_auth.get_access_token, api_base_url=base, use_env_token=False
+            )
+        except raixis_auth.RaixisAuthError:
+            self._authorization = None
+            raise
         if not token:
+            self._authorization = None
             raise HostedError("请先登录锐识账号。")
         can_refresh = not env_token
         while True:
             stage = "account"
             try:
-                await asyncio.to_thread(_authorize, base, self.model, token)
+                await self._authorize(base, self.model, token)
                 stage = "upgrade"
                 return await self._upgrade(
                     hosted_connect,
@@ -452,6 +466,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if refusal:
                     raise refusal from None
                 status = exc.response.status_code if isinstance(exc, InvalidStatus) else exc.status_code
+                if status in (401, 403):
+                    self._authorization = None
                 if status != 401 or not can_refresh:
                     raise
                 can_refresh = False

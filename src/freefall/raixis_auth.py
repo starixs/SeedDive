@@ -900,10 +900,7 @@ def _refresh_locked(
         reloaded = cred_store.load()
         if (
             reloaded is not None
-            and (
-                reloaded.refresh_token != session.refresh_token
-                or reloaded.access_token != session.access_token
-            )
+            and (reloaded.refresh_token != session.refresh_token or reloaded.access_token != session.access_token)
             and (failed_access_token is None or reloaded.access_token != failed_access_token)
             and not reloaded.is_expired(now=now, skew_s=skew_s)
         ):
@@ -1005,6 +1002,33 @@ def get_access_token(
         return refreshed.access_token
 
 
+_account_lock = threading.Lock()
+_idle_account_client: tuple[tuple, httpx.Client] | None = None
+
+
+@contextlib.contextmanager
+def _account_client(base: str, timeout: float) -> Iterator[httpx.Client]:
+    """Keep one idle connection for explicit bearer checks. Never share cookies or in-flight clients."""
+    global _idle_account_client
+    key = (base, timeout, _http_client)
+    with _account_lock:
+        idle, _idle_account_client = _idle_account_client, None
+    if idle and idle[0] == key:
+        client = idle[1]
+    else:
+        if idle:
+            idle[1].close()
+        client = _http_client(base, timeout=timeout)
+    try:
+        yield client
+    finally:
+        client.cookies.clear()
+        with _account_lock:
+            previous, _idle_account_client = _idle_account_client, (key, client)
+        if previous:
+            previous[1].close()
+
+
 def fetch_account(
     *,
     access_token: str | None = None,
@@ -1036,7 +1060,11 @@ def fetch_account(
 
     def _get(bearer: str) -> httpx.Response:
         try:
-            with _http_client(base, transport=transport, timeout=timeout) as client:
+            with (
+                _account_client(base, timeout)
+                if access_token is not None and transport is None
+                else _http_client(base, transport=transport, timeout=timeout)
+            ) as client:
                 return client.get(
                     f"{base}/api/seeddive/v1/account",
                     headers={"authorization": f"Bearer {bearer}"},
