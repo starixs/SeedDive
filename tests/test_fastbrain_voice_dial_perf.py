@@ -549,6 +549,47 @@ def pending_click():
     )
 
 
+@pytest.mark.parametrize("score", [0.33, 0.42])
+@pytest.mark.parametrize("reply", ["确认", "取消"])
+def test_short_confirmation_stays_local_through_speaker_verification(monkeypatch, score, reply):
+    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+
+    async def run():
+        peer = _Peer([_Turn("done 已完成")])
+        lock = make_lock(lambda _: embedding_at(score))
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, dial):
+            agent._pending_confirm = pending_click()
+            mic.text = reply
+            await mic.feed(8, tone(160))
+            await mic.feed(17)
+            assert agent.duplex.current.eou.voiced_ms == 340
+            assert not client.commands
+            dial.assert_not_called()
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            # Stop remains local and unconditional. It must never depend
+            # on an identity match or start a model turn.
+            if reply == "取消":
+                assert not lock.state.verified and lock.state.reason == "local_stop"
+                assert lock.state.status == "fast_stop" and agent._pending_confirm is None
+                assert client.answers == ["已取消该操作。"]
+                assert not client.commands and not uploaded(peer)
+                dial.assert_not_called()
+                return
+            if score == 0.33:
+                assert not lock.state.verified and lock.state.reason == "mismatch"
+                assert not client.commands and not uploaded(peer)
+                dial.assert_not_called()
+                return
+            await until(lambda: agent.turn and agent.turn.done())
+            assert lock.state.verified and agent._pending_confirm is None
+            assert client.commands == ["click 320 200"]
+            assert uploaded(peer) == bytes(1280)
+            assert dial.call_count == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("reply", ["好的", "确认"])
 def test_verified_short_approval_resumes_without_uploading_reply(monkeypatch, reply):
     async def run():
