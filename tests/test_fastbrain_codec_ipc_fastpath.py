@@ -294,6 +294,34 @@ def test_socket_validation_never_decodes_full_pixels_on_loop(mac, monkeypatch):
     assert (mac.ring.newest().width, mac.ring.newest().height) == (1088, 704)
 
 
+@pytest.mark.parametrize("inline", [False, True])
+def test_frame_age_includes_jpeg_validation(mac, monkeypatch, inline):
+    decoded = threading.Event()
+    validate = session._jpeg_size
+
+    def measured(payload):
+        size = validate(payload)
+        decoded.set()
+        return size
+
+    monkeypatch.setattr(mac.clock, "now", lambda: 0.325 if decoded.is_set() else 0.0)
+    monkeypatch.setattr(session, "_jpeg_size", measured)
+    msg = packet(1)
+    if inline:
+        mac.media(msg)
+    else:
+        asyncio.run(mac.receive(msg))
+    first = mac.ring.newest()
+    assert decoded.is_set() and first.t == 0.0
+    assert first.meta["client_ts"] == 1.0
+
+    # An identical JPEG is a new observation with its own receipt time.
+    asyncio.run(mac.receive(HEADER.pack(1, 2.0, 2) + msg[HEADER.size :]))
+    latest = mac.ring.newest()
+    assert latest.t == 0.325 and latest.jpeg == first.jpeg and not latest.changed
+    assert mac.ring.last_changed_t == first.t
+
+
 @pytest.mark.parametrize("boundary", ["stop", "hold"])
 def test_pending_validation_cannot_resume_an_invalidated_view(mac, monkeypatch, boundary):
     async def run():
