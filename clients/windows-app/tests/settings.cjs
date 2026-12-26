@@ -317,12 +317,19 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.evaluate(()=>window.shortcutSuspended.at(-1)),false);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"Ctrl+Alt+V");
   assert.equal(await page.evaluate(()=>window.shortcutCalls.at(-1)),"Ctrl+Alt+V");
-  // Blocking system shortcut must be refused without overwriting saved shortcut.
-  await page.click("#voiceShortcutCap");
-  await page.evaluate(()=>window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyC",ctrlKey:true,bubbles:true,cancelable:true})));
-  await page.waitForFunction(()=>!document.querySelector("#voiceShortcutNote").hidden);
-  assert.equal(await page.innerText("#voiceShortcutCap"),"Ctrl + Alt + V");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"Ctrl+Alt+V");
+  // Copy and Windows virtual desktop shortcuts must never replace the saved binding.
+  const bindings=await page.evaluate(()=>window.shortcutCalls);
+  for(const [code,metaKey] of [["KeyC",false],["ArrowLeft",true],["ArrowRight",true],["KeyD",true],["F4",true]]){
+    await page.click("#voiceShortcutCap");
+    await page.evaluate(({code,metaKey})=>window.dispatchEvent(new KeyboardEvent("keydown",{
+      code,ctrlKey:true,metaKey,bubbles:true,cancelable:true
+    })),{code,metaKey});
+    assert.equal(await page.isVisible("#voiceShortcutNote.blocking"),true,code);
+    assert.equal(await page.innerText("#voiceShortcutCap"),"Ctrl + Alt + V");
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"Ctrl+Alt+V");
+    assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),bindings);
+    assert.equal(await page.evaluate(()=>window.shortcutSuspended.at(-1)),false);
+  }
   // Re-record default Left Shift + Z by clicking the keycap again.
   await page.click("#voiceShortcutCap");
   await page.evaluate(()=>{
@@ -331,6 +338,14 @@ const assets=path.resolve(__dirname,"../ui");
   });
   await page.waitForFunction(()=>document.querySelector("#voiceShortcutCap").textContent==="左 Shift + Z");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"LeftShift+Z");
+  // A stored desktop shortcut must not reach the native hook on reload.
+  await page.evaluate(()=>{
+    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),voiceShortcut:"Ctrl+Win+D"});
+  });
+  await page.reload();
+  await page.click('[data-jump="1"]');
+  assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
+  assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
   await page.setViewportSize({width:750,height:550});
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
