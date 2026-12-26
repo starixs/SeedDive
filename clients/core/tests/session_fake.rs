@@ -1885,13 +1885,114 @@ fn readonly_mode_refuses_mutating_and_move_commands_but_allows_noop() {
         ]),
     );
     assert_eq!(r[0]["ok"], false);
-    assert_eq!(r[0]["error"], "skipped:readonly_mode");
+    assert_eq!(r[0]["error"], "readonly_mode");
+    assert_eq!(r[0]["observed"]["via"], "none");
     assert_eq!(r[1]["ok"], false);
-    assert_eq!(r[1]["error"], "skipped:readonly_mode");
+    assert_eq!(r[1]["error"], "readonly_mode");
+    assert_eq!(r[1]["observed"]["via"], "none");
     assert_eq!(r[2]["ok"], false);
-    assert_eq!(r[2]["error"], "skipped:readonly_mode");
+    assert_eq!(r[2]["error"], "readonly_mode");
+    assert_eq!(r[2]["observed"]["via"], "none");
     assert_eq!(r[3]["ok"], true);
     assert!(h.posted.borrow().is_empty(), "readonly_mode must never post input");
+}
+
+#[test]
+fn newer_epoch_command_preempts_queued_wait_and_releases_held_shift() {
+    let (mut c, mut brain, h) = drive_session();
+    // Turn 2: hold shift, wait 5000ms, press b, release shift.
+    brain.say(
+        "computer.commands",
+        json!({
+            "cmds": [
+                {"cmd_id": "e2_hold", "line": "hold shift", "frame_seq": 1, "mode": "drive", "epoch": 2},
+                {"cmd_id": "e2_wait", "line": "wait 5000", "frame_seq": 1, "mode": "drive", "epoch": 2},
+                {"cmd_id": "e2_b", "line": "press b", "frame_seq": 1, "mode": "drive", "epoch": 2},
+                {"cmd_id": "e2_rel", "line": "release shift", "frame_seq": 1, "mode": "drive", "epoch": 2}
+            ]
+        }),
+    );
+    c.pump(T).unwrap();
+    let r1 = brain.expect("computer.command.results")["results"].clone();
+    assert_eq!(r1.as_array().unwrap().len(), 1);
+    assert_eq!(r1[0]["cmd_id"], "e2_hold");
+    assert_eq!(r1[0]["ok"], true);
+
+    // While Turn 2 is paused in `wait 5000`, Turn 3 arrives with `press a`.
+    brain.say(
+        "computer.commands",
+        json!({
+            "cmds": [
+                {"cmd_id": "e3_a", "line": "press a", "frame_seq": 1, "mode": "drive", "epoch": 3}
+            ]
+        }),
+    );
+    c.pump(T).unwrap();
+    let r2 = brain.expect("computer.command.results")["results"].clone();
+    let rows = r2.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (idx, id) in [(0, "e2_wait"), (1, "e2_b"), (2, "e2_rel")] {
+        assert_eq!(rows[idx]["cmd_id"], id);
+        assert_eq!(rows[idx]["ok"], false);
+        assert_eq!(rows[idx]["error"], "stale_context");
+        assert_eq!(rows[idx]["observed"]["via"], "none");
+    }
+    assert_eq!(rows[3]["cmd_id"], "e3_a");
+    assert_eq!(rows[3]["ok"], true);
+
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(
+        posted,
+        vec!["key_down shift", "key_up shift", "key_down a", "key_up a"],
+        "stale Shift+B must never run and Shift must be released before Turn 3 runs"
+    );
+}
+
+#[test]
+fn newer_epoch_ink_draw_preempts_queued_wait_and_releases_held_shift() {
+    let (mut c, mut brain, h) = drive_session();
+    brain.say(
+        "computer.commands",
+        json!({
+            "cmds": [
+                {"cmd_id": "e2_hold", "line": "hold shift", "frame_seq": 1, "mode": "drive", "epoch": 2},
+                {"cmd_id": "e2_wait", "line": "wait 5000", "frame_seq": 1, "mode": "drive", "epoch": 2},
+                {"cmd_id": "e2_b", "line": "press b", "frame_seq": 1, "mode": "drive", "epoch": 2},
+                {"cmd_id": "e2_rel", "line": "release shift", "frame_seq": 1, "mode": "drive", "epoch": 2}
+            ]
+        }),
+    );
+    c.pump(T).unwrap();
+    let _ = brain.expect("computer.command.results");
+
+    // Turn 3 sends an annotation (`ink.draw`) advancing epoch to 3 while Turn 2 waits with Shift held.
+    brain.say(
+        "ink.draw",
+        json!({
+            "shape": "box",
+            "coord_space": "norm_1000",
+            "frame_seq": 1,
+            "params": {"x": 100, "y": 100, "w": 200, "h": 100},
+            "epoch": 3
+        }),
+    );
+    c.pump(T).unwrap();
+    let r2 = brain.expect("computer.command.results")["results"].clone();
+    let rows = r2.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (idx, id) in [(0, "e2_wait"), (1, "e2_b"), (2, "e2_rel")] {
+        assert_eq!(rows[idx]["cmd_id"], id);
+        assert_eq!(rows[idx]["ok"], false);
+        assert_eq!(rows[idx]["error"], "stale_context");
+        assert_eq!(rows[idx]["observed"]["via"], "none");
+    }
+
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(
+        posted,
+        vec!["key_down shift", "key_up shift"],
+        "advancing epoch via ink.draw must veto stale actions AND release held Shift"
+    );
 }
 
 #[test]

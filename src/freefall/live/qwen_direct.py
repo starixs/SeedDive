@@ -264,6 +264,8 @@ def _failure_reply_message(rcpt: str) -> str:
         return "敏感操作等待辅助功能核验超时，未执行操作。"
     if code == "local_ax_guard_cancelled":
         return "未通过本地安全确认，已取消操作。"
+    if code in ("readonly_mode", "skipped:readonly_mode"):
+        return "当前处于只读模式，未执行键鼠操作。"
     if code == "confirm_target_changed":
         return "等待确认期间目标窗口或控件已变化，未执行操作，请确认当前画面后再试。"
     if code == "stale_context":
@@ -2228,15 +2230,23 @@ class QwenDirectLiveAgent:
                     self._unconfirmed = f"{cmd.verb}->{step.error or 'effect_unknown'}"
             self.stats["last_error"] = step.error or "effect_unknown"
             await self._emit_reply(_failure_reply_message(step.error or "effect_unknown"), text_input=text_input)
-        elif not step.sent:
-            # Denied by SafetyGate or blocked before dispatch: never count as a hit and report clearly.
+        elif not step.sent or getattr(step, "not_executed", False):
+            # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
+            # never poison replay state and report the exact refusal cleanly.
             self.stats["last_error"] = step.error or "denied"
-            denied_msg = (
-                "该操作已被安全规则拦截，未执行。"
-                if any(isinstance(r, str) and "denied" in r.lower() for r in results)
-                or step.error in ("denied", "readonly_mode")
-                else "操作未执行，请确认当前画面后再试。"
-            )
+            if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
+                denied_msg = _failure_reply_message(step.error)
+            elif (
+                any(isinstance(r, str) and "denied" in r.lower() for r in results)
+                or step.error in ("denied", "readonly_mode", "skipped:readonly_mode")
+            ):
+                denied_msg = (
+                    _failure_reply_message("readonly_mode")
+                    if step.error in ("readonly_mode", "skipped:readonly_mode")
+                    else "该操作已被安全规则拦截，未执行。"
+                )
+            else:
+                denied_msg = "操作未执行，请确认当前画面后再试。"
             await self._emit_reply(denied_msg, text_input=text_input)
         else:
             self.stats["local_fast_lane_hits"] += 1
@@ -5232,6 +5242,10 @@ class QwenDirectLiveAgent:
             item["readonly_mode"] = ro_decision.wire_readonly_mode
         if wire_ts is not None:
             item["frame_ts"] = wire_ts
+        if parsed.verb == "wait":
+            raw_elapsed = (time.monotonic() - frame_ts) * 1000.0
+            if raw_elapsed > 0.0:
+                item["elapsed_credit_ms"] = round(raw_elapsed, 1)
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])
         self.stats["commands_dispatched"] += 1
         if reply and reply.get("ok") is True:

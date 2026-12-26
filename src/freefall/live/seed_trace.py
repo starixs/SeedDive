@@ -145,6 +145,10 @@ def error_code(error: object) -> str:
             return "post_permission_denied"
         if error.startswith("could not create ") and error.endswith(" event"):
             return "event_creation_failed"
+        # Legacy Windows clients returned `skipped:readonly_mode` before aligning
+        # with the canonical `readonly_mode` wire error code.
+        if error == "skipped:readonly_mode":
+            return "readonly_mode"
         code = error.partition(":")[0]
         if code in ERRORS:
             return code

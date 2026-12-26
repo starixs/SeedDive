@@ -1,8 +1,9 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
-import base64
 import asyncio
+import base64
 import json
+import math
 import os
 import re
 import sys
@@ -1641,6 +1642,16 @@ class WireSink(Executor):
             step.error = "no_ack"
             if self.gate is not None:
                 self.gate.ordinary_allow = None
+        if (
+            cmd.verb == "wait"
+            and "elapsed_credit_ms" not in item
+            and verified_private is None
+            and self.strategy_guard is None
+            and not (step and step.after_click and s.platform == "windows")
+        ):
+            raw_elapsed = (s.clock.now() - frame.t) * 1000.0
+            if math.isfinite(raw_elapsed) and raw_elapsed > 0.0:
+                item["elapsed_credit_ms"] = round(raw_elapsed, 1)
         s.sent_cmd_id = s.cmd_id
         if desktop:
             # Record only dispatched steps, with the checked target and no typed content.
@@ -1704,11 +1715,17 @@ class WireSink(Executor):
             if step and reply:
                 step.error = error_code(error)
                 observed_err = reply.get("observed")
-                if (
-                    reply.get("ok") is False
-                    and isinstance(observed_err, dict)
-                    and observed_err.get("via") == "none"
-                    and observed_err.get("posted", "0") == "0"
+                if reply.get("ok") is False and (
+                    (
+                        isinstance(observed_err, dict)
+                        and observed_err.get("via") == "none"
+                        and observed_err.get("posted", "0") == "0"
+                    )
+                    or (
+                        observed_err is None
+                        and step.error
+                        in ("readonly_mode", "stale_context", "local_ax_guard_cancelled", "local_ax_guard_timeout")
+                    )
                 ):
                     step.not_executed = True
             if _windows_desktop(s):

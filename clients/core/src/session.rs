@@ -1055,12 +1055,17 @@ impl<T: Transport> Client<T> {
                     return Ok(());
                 }
                 let captured_ts = self.captured_ts_for(ink.frame_seq);
+                let prior_epoch = self.final_gate.min_accepted_epoch();
                 if !self
                     .final_gate
                     .evaluate_annotation(ink.frame_ts, captured_ts, ink.epoch)
                     .is_allowed()
                 {
                     return Ok(());
+                }
+                if let Some(ep) = ink.epoch {
+                    self.preempt_stale_queue_for_epoch(ep, prior_epoch);
+                    self.send_results()?;
                 }
                 let mapped = ink
                     .frame_seq
@@ -1076,6 +1081,10 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if let Some(incoming_epoch) = c.cmds.iter().filter_map(|cmd| cmd.epoch).max() {
+                    let prior_epoch = self.final_gate.min_accepted_epoch();
+                    self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
+                }
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
@@ -1223,6 +1232,51 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// When a newer turn/epoch arrives (either via `computer.commands` or `ink.draw`),
+    /// preempt any queued commands belonging to older epochs, cancel any active `wait`
+    /// belonging to an older epoch, and unconditionally release held keys/buttons so
+    /// a vetoed `release` can never leave a stuck modifier (e.g. `Shift`).
+    fn preempt_stale_queue_for_epoch(&mut self, incoming_epoch: u64, prior_min_epoch: u64) {
+        if incoming_epoch == u64::MAX {
+            return;
+        }
+        let has_stale_queued = self
+            .queue
+            .iter()
+            .any(|cmd| cmd.epoch.is_some_and(|e| e < incoming_epoch));
+        let epoch_advanced = incoming_epoch > prior_min_epoch && prior_min_epoch > 0;
+        if !has_stale_queued && !epoch_advanced {
+            return;
+        }
+        if has_stale_queued {
+            self.wake = None;
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            self.release_input();
+        }
+        if !has_stale_queued {
+            return;
+        }
+        let at = self.now();
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(cmd) = self.queue.pop_front() {
+            if cmd.epoch.is_some_and(|e| e < incoming_epoch) {
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+                self.lose_bound_text();
+                self.finished.push(CommandResult {
+                    cmd_id: cmd.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("stale_context".into()),
+                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                });
+            } else {
+                kept.push_back(cmd);
+            }
+        }
+        self.queue = kept;
+    }
+
     fn send_results(&mut self) -> Result<(), String> {
         if self.finished.is_empty() {
             return Ok(());
@@ -1285,13 +1339,23 @@ impl<T: Transport> Client<T> {
                     observed: Some(observed),
                 }
             }
-            Err(error) => CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: false,
-                at,
-                error: Some(error),
-                observed: None,
-            },
+            Err(error) => {
+                // Report explicit zero-delivery receipt on FinalReviewGate vetoes
+                // so the brain distinguishes guaranteed non-delivery from unknown outcomes.
+                let zero_delivery = input_posted.is_none()
+                    && ax_posted.is_none()
+                    && matches!(
+                        error.as_str(),
+                        "readonly_mode" | "stale_context" | "local_ax_guard_cancelled" | "local_ax_guard_timeout"
+                    );
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: false,
+                    at,
+                    error: Some(error),
+                    observed: zero_delivery.then(|| json!({ "via": "none", "posted": "0" })),
+                }
+            }
         }
     }
 
@@ -1405,8 +1469,9 @@ impl<T: Transport> Client<T> {
             return (Err("focus_unverified".into()), None);
         }
         if c.readonly_mode == Some(true) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
-            return (Err("skipped:readonly_mode".into()), None);
+            return (Err("readonly_mode".into()), None);
         }
         if self.stopped {
             return (Err("bad_command: stopped by the user".into()), None);
@@ -1515,8 +1580,9 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         if c.readonly_mode == Some(true) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
-            return Err("skipped:readonly_mode".into());
+            return Err("readonly_mode".into());
         }
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
@@ -1683,6 +1749,11 @@ impl<T: Transport> Client<T> {
         if let Some(err) = gate1.error_code() {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
             self.lose_bound_text();
+            // Never leave a held modifier or mouse button stuck if a stale release
+            // or superseded turn command is vetoed by Gate 1.
+            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+                self.release_input();
+            }
             return Err(err.into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
@@ -1691,7 +1762,7 @@ impl<T: Transport> Client<T> {
         {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
-            return Err("skipped:readonly_mode".into());
+            return Err("readonly_mode".into());
         }
         if matches!(line, Line::Type { .. }) && self.bound_text.is_some() {
             if self.bound_type_active() {
