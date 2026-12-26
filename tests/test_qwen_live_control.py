@@ -488,19 +488,49 @@ def test_fast_click_forwards_first_meaningful_frame_with_zero_settle_delay(tmp_p
     asyncio.run(run())
 
 
-def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_path):
+def _frame_with_corner_tick(tick: bool) -> bytes:
     from io import BytesIO
     from PIL import Image, ImageDraw
 
-    def _frame_with_corner_tick(tick: bool) -> bytes:
-        im = Image.new("RGB", (640, 400), (240, 240, 240))
-        if tick:
-            # Tiny 10x10 clock tick in top-right corner (< 1.5% of screen tiles, far from click 500,500)
-            ImageDraw.Draw(im).rectangle((620, 2, 630, 12), fill=(20, 20, 20))
-        buf = BytesIO()
-        im.save(buf, format="JPEG", quality=80)
-        return buf.getvalue()
+    im = Image.new("RGB", (640, 400), (240, 240, 240))
+    if tick:
+        # A clock tick in the top-right corner, far from the intended click.
+        ImageDraw.Draw(im).rectangle((620, 2, 630, 12), fill=(20, 20, 20))
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
 
+
+def test_corner_tick_before_dispatch_vetoes_the_stale_click(tmp_path):
+    async def run():
+        client = Client("frozen")
+        s = client.session
+
+        class Adapter(_StubAdapter):
+            async def stream_turn(self, **kwargs):
+                if not self.turn_texts:
+                    # The model saw frame 1, but the target changed before it answered.
+                    s.media(HEADER.pack(1, 2.0, 2) + _frame_with_corner_tick(True))
+                async for delta in super().stream_turn(**kwargs):
+                    yield delta
+
+        adapter = Adapter(["click 500 500\n", "done ok\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.06, flywheel_dir=tmp_path)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 1.0, 1) + _frame_with_corner_tick(False))
+            await agent._run_utterance(bytes(640))
+            assert client.commands == []
+            assert agent.stats["commands_dispatched"] == 0
+            assert "stale_target" in adapter.turn_texts[1]
+            assert not agent._unknown_lines
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_path, monkeypatch):
     tiers = []
 
     class Adapter(_StubAdapter):
@@ -521,19 +551,35 @@ def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_
         await agent.start()
         s.media(HEADER.pack(1, 1.0, 1) + _frame_with_corner_tick(False))
 
-        async def push_noise():
-            await asyncio.sleep(0.01)
-            s.media(HEADER.pack(1, 2.0, 2) + _frame_with_corner_tick(True))
+        # Anchor the repaint to the actual acknowledgement. A fixed timer
+        # can instead fire during preparation, testing a pre-dispatch veto.
+        observed = []
+        wait_for_change = s.ring.wait_change_after
+        tick = HEADER.pack(1, 2.0, 2) + _frame_with_corner_tick(True)
 
-        noise_task = asyncio.create_task(push_noise())
+        async def after_ack(*args, **kwargs):
+            if not observed and client.commands:
+                asyncio.get_running_loop().call_soon(s.media, tick)
+            changed = await wait_for_change(*args, **kwargs)
+            if changed is not None:
+                observed.append(changed.seq)
+            return changed
+
+        monkeypatch.setattr(s.ring, "wait_change_after", after_ack)
         try:
             await agent._run_utterance(bytes(640))
-            await noise_task
+            assert client.commands == ["click 320 200"]
+            assert observed == [2]
             assert agent.stats["last_error"] == "effect_unknown"
             assert "no_visual_change@500,500" in agent._unconfirmed
             assert "click 320 200" in agent._unknown_lines
+            pending = agent._inspect_next_turn
+            assert pending is not None and pending.focus == (500, 500)
+            assert pending.frame.seq == 1
             # An unrelated voice turn needs the whole screen and the unconfirmed receipt.
             await agent._run_utterance(bytes(640))
+            assert agent._inspect_next_turn is None
+            assert client.commands == ["click 320 200"]
             assert tiers[0][0] == "cruise"
             assert tiers[1][0] == "cruise"
             assert "no_visual_change@500,500" in tiers[1][1]

@@ -200,4 +200,4 @@ def test_windows_tauri_settings_window_is_capturable():
     # can open Settings and toggle floating overlay visibility (#286).
     assert windows["main"]["contentProtected"] is False
     assert windows["island"]["contentProtected"] is True
-    assert windows["ink"]["contentProtected"] is True
+    assert "ink" not in windows

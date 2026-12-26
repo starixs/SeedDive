@@ -1,34 +1,27 @@
 #![windows_subsystem = "windows"]
 
-#[allow(dead_code)]
-#[path = "../../../windows/src/audio.rs"]
-mod audio;
-#[allow(dead_code)]
-#[path = "../../../windows/src/draw.rs"]
-mod draw;
+mod brain_manager;
+mod desktop_enum;
 mod island;
 mod journal;
+mod session_host;
 mod voice_shortcut;
-#[allow(dead_code)]
-#[path = "../../../windows/src/win/audio.rs"]
-mod native_audio;
-#[allow(dead_code)]
-#[path = "../../../windows/src/win/overlay.rs"]
-mod native_overlay;
+
+use freefall_windows::win::audio as native_audio;
+use freefall_windows::win::overlay as native_overlay;
 
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
     io::{BufRead, BufReader, Write},
     os::windows::io::AsRawHandle,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Default)]
@@ -51,7 +44,7 @@ impl ActiveChild {
     }
 
     /// Last-resort kill used only when `Running.0` is stuck behind a full 4 KB pipe
-    /// on a hung child during `stop()`, breaking the pipe so the audio writer unblocks.
+    /// on a hung child during `stop()`, breaking the pipe so the control writer unblocks.
     fn terminate_if_running(&self) {
         let pid = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(pid) = pid else { return };
@@ -94,8 +87,7 @@ impl ChildJob {
         unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             if SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -132,129 +124,6 @@ impl Drop for ChildJob {
 
 struct ChildJobState(Option<ChildJob>);
 
-/// Bounded audio PCM forwarding queue decoupled from `Running.0` so WASAPI's
-/// `on_packet` callback never blocks on a 4 KB stdin pipe or deadlocks `stop()`.
-const AUDIO_QUEUE_CAP: usize = 12;
-
-#[derive(Default)]
-struct AudioQueue {
-    frames: VecDeque<(u64, String)>,
-    dropped: u64,
-    generation: u64,
-    closed: bool,
-}
-
-impl AudioQueue {
-    fn push(&mut self, line: String) {
-        if self.closed {
-            return;
-        }
-        while self.frames.len() >= AUDIO_QUEUE_CAP {
-            self.frames.pop_front();
-            self.dropped = self.dropped.saturating_add(1);
-        }
-        let gen_id = self.generation;
-        self.frames.push_back((gen_id, line));
-    }
-
-    fn clear_and_take_dropped(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.frames.clear();
-        std::mem::replace(&mut self.dropped, 0)
-    }
-}
-
-struct AudioPipeForwarder {
-    queue: Arc<(Mutex<AudioQueue>, Condvar)>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl Default for AudioPipeForwarder {
-    fn default() -> Self {
-        Self {
-            queue: Arc::new((Mutex::new(AudioQueue::default()), Condvar::new())),
-            worker: Mutex::new(None),
-        }
-    }
-}
-
-impl AudioPipeForwarder {
-    fn ensure_worker(&self, app: &AppHandle) {
-        let mut w = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if w.is_some() {
-            return;
-        }
-        let queue = Arc::clone(&self.queue);
-        let app = app.clone();
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("stardive-audio-pipe-writer".into())
-            .spawn(move || {
-                let (lock, cv) = &*queue;
-                loop {
-                    let item = {
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.frames.is_empty() && !q.closed {
-                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if q.closed {
-                            return;
-                        }
-                        q.frames.pop_front().map(|(gen_id, line)| (gen_id, q.generation, line))
-                    };
-                    let Some((frame_gen, cur_gen, line)) = item else {
-                        continue;
-                    };
-                    if frame_gen != cur_gen || !app.state::<NativeMicGate>().open.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    write_line_to_running(&app, &line, true);
-                }
-            })
-        {
-            *w = Some(handle);
-        }
-    }
-
-    /// Non-blocking enqueue from `on_packet` (drops oldest frame when full).
-    fn enqueue(&self, app: &AppHandle, line: String) {
-        self.ensure_worker(app);
-        let (lock, cv) = &*self.queue;
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(line);
-        cv.notify_one();
-    }
-
-    /// Discard queued PCM frames immediately and log any drops.
-    fn clear(&self) {
-        let (lock, cv) = &*self.queue;
-        let dropped = {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let d = q.clear_and_take_dropped();
-            cv.notify_all();
-            d
-        };
-        if dropped > 0 {
-            log_bridge_note("WARNING", "audio_pipe_dropped", None, None, Some(dropped as i64));
-        }
-    }
-
-    fn shutdown(&self) {
-        let (lock, cv) = &*self.queue;
-        {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            q.closed = true;
-            q.frames.clear();
-            cv.notify_all();
-        }
-    }
-}
-
-impl Drop for AudioPipeForwarder {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
 /// RAII guard ensuring `Running.0` and `ActiveChild` are always cleared even if
 /// `execute()` returns early or unwinds via panic.
 struct RunningSlotGuard<'a> {
@@ -278,22 +147,6 @@ struct NativeMicGate {
     stream: Mutex<Option<String>>,
 }
 
-// Python exits after each submitted task. Keep recent outcomes in the native
-// process only. Never expose them to the webviews or include them in progress.
-#[derive(Default)]
-struct Context(Mutex<Option<(Value, Value)>>);
-
-fn context_scope(req: &Value) -> Value {
-    json!([
-        req["provider"],
-        req["model"],
-        req["baseUrl"],
-        req["scope"],
-        req["target"]
-    ])
-}
-
-static MOTION: AtomicU64 = AtomicU64::new(0);
 static ASR_INSTALL: Mutex<()> = Mutex::new(());
 static UPDATE_DOWNLOAD: Mutex<()> = Mutex::new(());
 
@@ -313,44 +166,6 @@ fn key_operation(op: &str) -> bool {
     )
 }
 
-// Samples stay in this process. Never substitute a projection edge for a
-// cursor outside the shared region, or expose positions in model requests.
-fn local_cursor(app: &AppHandle, region: &Value) -> Option<[i32; 2]> {
-    let p = app.cursor_position().ok()?;
-    relative_pixel(p.x, p.y, region)
-}
-
-fn relative_pixel(x: f64, y: f64, region: &Value) -> Option<[i32; 2]> {
-    let at = |i: usize| region.get(i)?.as_f64().map(f64::round);
-    let w = at(2)?;
-    let h = at(3)?;
-    if w < 1. || h < 1. {
-        return None;
-    }
-    let (x, y) = (x.floor() - at(0)?, y.floor() - at(1)?);
-    ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some([x as i32, y as i32])
-}
-
-fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
-    std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_secs(30) {
-            std::thread::sleep(std::time::Duration::from_millis(8));
-            if MOTION.load(Ordering::Acquire) != id {
-                return;
-            }
-            let pos = local_cursor(&app, &region);
-            if pos != last {
-                let _ = app.emit_to("ink", "motion", json!({"serial":id,"pos":pos}));
-                last = pos;
-            }
-        }
-        if MOTION.load(Ordering::Acquire) == id {
-            notify(&app, json!({"ink":"ink_follow_elapsed","serial":id}));
-        }
-    });
-}
-
 fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
     use windows::Win32::{
         Foundation::HWND,
@@ -359,11 +174,7 @@ fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
     let Ok(raw) = window.hwnd() else {
         return false;
     };
-    let affinity = if exclude {
-        WDA_EXCLUDEFROMCAPTURE
-    } else {
-        WDA_NONE
-    };
+    let affinity = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
     unsafe { SetWindowDisplayAffinity(HWND(raw.0), affinity).is_ok() }
 }
 
@@ -378,7 +189,7 @@ fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) {
     sync_overlay_visibility(app);
 }
 
-/// Apply capture visibility to StarDive's floating island and annotation overlays.
+/// Apply capture visibility to StarDive's floating island and native DirectComposition overlay.
 /// The Settings (`main`) window intentionally remains capturable for feedback screenshots
 /// and remote desktop / streaming sessions.
 fn sync_overlay_visibility(app: &AppHandle) -> bool {
@@ -392,9 +203,6 @@ fn sync_overlay_visibility(app: &AppHandle) -> bool {
     }
     if let Some(island) = app.get_webview_window("island") {
         ok &= set_window_capture_excluded(&island, exclude);
-    }
-    if let Some(ink) = app.get_webview_window("ink") {
-        ok &= set_window_capture_excluded(&ink, exclude);
     }
     overlay.set_exclude_capture(exclude);
     ok
@@ -484,11 +292,7 @@ fn sanitize_log_token(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         .take(40)
         .collect();
-    if cleaned.is_empty() {
-        "unknown".into()
-    } else {
-        cleaned
-    }
+    if cleaned.is_empty() { "unknown".into() } else { cleaned }
 }
 
 fn append_bridge_log_line(line: &str) {
@@ -526,33 +330,18 @@ fn log_bridge_note(level: &str, stage: &str, op: Option<&str>, os_err: Option<i3
 }
 
 pub(crate) fn log_bridge_error(stage: &str, op: Option<&str>, os_err: Option<i32>, exit_code: Option<i32>) {
-    log_bridge_note(
-        "ERROR",
-        stage,
-        op,
-        os_err,
-        exit_code.map(i64::from),
-    );
-}
-
-fn write_line_to_running(app: &AppHandle, line: &str, is_audio: bool) {
-    let running = app.state::<Running>();
-    let mut lock = running.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pipe) = lock.as_mut() {
-        if let Err(err) = writeln!(pipe, "{line}").and_then(|()| pipe.flush()) {
-            log_bridge_note(
-                "WARNING",
-                if is_audio { "audio_pipe_write" } else { "control_pipe_write" },
-                None,
-                err.raw_os_error(),
-                None,
-            );
-        }
-    }
+    log_bridge_note("ERROR", stage, op, os_err, exit_code.map(i64::from));
 }
 
 fn notify(app: &AppHandle, msg: Value) {
-    write_line_to_running(app, &msg.to_string(), false);
+    let line = msg.to_string();
+    let running = app.state::<Running>();
+    let mut lock = running.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pipe) = lock.as_mut()
+        && let Err(err) = writeln!(pipe, "{line}").and_then(|()| pipe.flush())
+    {
+        log_bridge_note("WARNING", "control_pipe_write", None, err.raw_os_error(), None);
+    }
 }
 
 fn notify_stop(app: &AppHandle) {
@@ -562,10 +351,10 @@ fn notify_stop(app: &AppHandle) {
     loop {
         match running.0.try_lock() {
             Ok(mut lock) => {
-                if let Some(pipe) = lock.as_mut() {
-                    if let Err(err) = writeln!(pipe, "{payload}").and_then(|()| pipe.flush()) {
-                        log_bridge_note("WARNING", "stop_pipe_write", None, err.raw_os_error(), None);
-                    }
+                if let Some(pipe) = lock.as_mut()
+                    && let Err(err) = writeln!(pipe, "{payload}").and_then(|()| pipe.flush())
+                {
+                    log_bridge_note("WARNING", "stop_pipe_write", None, err.raw_os_error(), None);
                 }
                 return;
             }
@@ -578,7 +367,7 @@ fn notify_stop(app: &AppHandle) {
             }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
-                    // The audio writer thread is blocked on a full 4 KB pipe to a hung child.
+                    // The control writer is blocked on a full 4 KB pipe to a hung child.
                     // Terminate the child so the pipe breaks immediately without freezing the UI thread.
                     log_bridge_note("WARNING", "stop_pipe_stalled_kill", None, None, None);
                     app.state::<ActiveChild>().terminate_if_running();
@@ -591,20 +380,14 @@ fn notify_stop(app: &AppHandle) {
 }
 
 fn stop(app: &AppHandle) {
-    MOTION.fetch_add(1, Ordering::AcqRel);
-    // Stop order breaks any UI <-> capture-thread pipe deadlock:
-    // 1) close mic gate and clear/wake the bounded audio forwarder first;
-    // 2) join WASAPI capture & loopback threads (on_packet never blocks on Running.0);
-    // 3) deliver {"stop": true} (with stalled-pipe fallback kill if bridge froze).
+    // Gate new samples before joining the capture threads and stopping the WS session.
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
-    app.state::<AudioPipeForwarder>().clear();
     app.state::<native_audio::NativeAudioService>().stop(None);
+    app.state::<session_host::SessionHost>().stop_active();
     notify_stop(app);
+    let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit("cancel", ());
     clear_overlay(app);
-    if let Some(ink) = app.get_webview_window("ink") {
-        let _ = ink.hide();
-    }
 }
 
 fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
@@ -636,21 +419,17 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             app.state::<island::FocusTracker>().restore_external_focus(None);
         }
         "clear" | "dismiss-ink" | "fade" => {
-            MOTION.fetch_add(1, Ordering::AcqRel);
             if action != "fade" {
                 clear_overlay(&app);
-                let _ = app.emit_to("ink", "reset-ink", ());
             }
             if action == "dismiss-ink" {
                 notify(&app, json!({"action":"clear"}));
             }
-            if let Some(ink) = app.get_webview_window("ink") {
-                let _ = ink.hide();
-            }
         }
         "quit" => {
             stop(&app);
-            app.state::<AudioPipeForwarder>().shutdown();
+            app.state::<session_host::SessionHost>().shutdown();
+            app.state::<brain_manager::BrainManager>().shutdown();
             app.exit(0);
         }
         _ => return Err("未知命令".into()),
@@ -660,43 +439,19 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn panel(app: AppHandle, window: WebviewWindow, action: &str) -> Result<(), String> {
-    let allowed = match window.label() {
-        "main" | "island" => true,
-        "ink" => action == "fade",
-        _ => false,
-    };
-    if !allowed {
+    if !matches!(window.label(), "main" | "island") {
         return Err("拒绝请求".into());
     }
     panel_inner(app, action)
 }
 
 #[tauri::command]
-async fn ink_trace(app: AppHandle, window: WebviewWindow, serial: u64, stage: String) {
-    if window.label() == "ink" && stage != "ink_bound" && stage.len() <= 32 {
-        notify(&app, json!({"ink":stage,"serial":serial}));
+fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, approved: bool) -> Result<(), String> {
+    if window.label() != "island" || confirm_id.is_empty() || confirm_id.len() > 128 {
+        return Err("拒绝请求".into());
     }
-}
-
-#[tauri::command]
-fn painted(app: AppHandle, window: WebviewWindow, id: String, ok: bool) {
-    if window.label() == "ink" {
-        notify(&app, json!({"draw":id,"ok":ok}));
-    }
-}
-
-fn project(app: &AppHandle, event: &Value) -> Option<()> {
-    let ink = app.get_webview_window("ink")?;
-    let r = event["region"].as_array()?;
-    let n = |i: usize| r.get(i)?.as_f64().map(|x| x.round() as i32);
-    let (w, h) = (n(2)?, n(3)?);
-    if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) {
-        return None;
-    }
-    ink.set_position(PhysicalPosition::new(n(0)?, n(1)?)).ok()?;
-    ink.set_size(PhysicalSize::new(w as u32, h as u32)).ok()?;
-    ink.show().ok()?;
-    app.emit_to("ink", "draw", event).ok()
+    app.state::<session_host::SessionHost>()
+        .reply_confirm(confirm_id, approved)
 }
 
 fn open_bridge_stderr(home: &std::path::Path) -> Stdio {
@@ -769,6 +524,38 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     }
     let operation = req["op"].clone();
     let op = operation.as_str().ok_or("缺少操作")?;
+    if op == "screens" {
+        return desktop_enum::screens_json();
+    }
+    if op == "apps" {
+        return desktop_enum::apps_json();
+    }
+    if op == "task" {
+        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
+            && app
+                .state::<session_host::SessionHost>()
+                .cached_raixis_profile()
+                .is_none_or(|p| !p.signed)
+            && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}))
+        {
+            app.state::<session_host::SessionHost>()
+                .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
+        }
+        return app.state::<session_host::SessionHost>().run_task(app.clone(), req);
+    }
+    if op == "live" {
+        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
+            && app
+                .state::<session_host::SessionHost>()
+                .cached_raixis_profile()
+                .is_none_or(|p| !p.signed)
+        {
+            let val = execute(app.clone(), json!({"op": "whoami"}))?;
+            app.state::<session_host::SessionHost>()
+                .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
+        }
+        return app.state::<session_host::SessionHost>().run_live(app.clone(), req);
+    }
     let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
         Some(ASR_INSTALL.try_lock().map_err(|_| "已有模型正在下载")?)
@@ -810,10 +597,10 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     // An automatic account lookup must not occupy the island's task/stop pipe.
     let memory_op = matches!(op, "memory" | "notes");
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
-    let job = !read_memory
-        && !(key_op && op.ends_with("_status"))
-        && !(op == "voice_profile" && req["action"] == "status")
-        && !matches!(
+    let job = !(read_memory
+        || (key_op && op.ends_with("_status"))
+        || (op == "voice_profile" && req["action"] == "status")
+        || matches!(
             op,
             "screens"
                 | "apps"
@@ -825,7 +612,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 | "history"
                 | "diagnostic_report"
                 | "feedback_qr"
-        );
+        ));
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let use_boot = !matches!(
@@ -833,7 +620,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         "version_info" | "update_check" | "update_apply" | "update_download" | "feedback_qr"
     );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
-    let journal_id = if matches!(op, "live" | "task" | "voice") {
+    let journal_id = if op == "voice" {
         req.get("journalId").and_then(Value::as_str).unwrap_or("").to_owned()
     } else {
         String::new()
@@ -841,44 +628,9 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     if journal::append(&journal_id, json!({"event":"bridge_start","mode":op})) {
         cmd.env("STARDIVE_JOURNAL", "1");
     }
-    if matches!(op, "task" | "live") {
-        cmd.env("STARDIVE_ISLAND_INPUT", "1");
-    }
-    // Only our own click-through indicator can be excluded from the native window proof.
-    if op == "live"
-        && let Some(ink) = app.get_webview_window("ink").and_then(|w| w.hwnd().ok())
-    {
-        cmd.env(
-            "STARDIVE_INK_WINDOW",
-            format!("{}:{}", std::process::id(), ink.0 as isize),
-        );
-    }
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
-    if job && lock.is_some() {
+    if job && (lock.is_some() || app.state::<session_host::SessionHost>().is_busy()) {
         return Err("请先停止当前任务".into());
-    }
-    let context = app.state::<Context>();
-    let task = matches!(op, "task" | "live");
-    let scope = context_scope(&req);
-    if task || (memory_op && !read_memory) || (key_op && job) || matches!(op, "login" | "logout") {
-        let mut cache = context.0.lock().map_err(|_| "记忆状态异常")?;
-        if task && let Some((previous_scope, state)) = cache.as_ref() {
-            if previous_scope == &scope {
-                req["_previous"] = state.clone();
-            } else {
-                *cache = None;
-            }
-        } else {
-            *cache = None;
-        }
-    }
-    if task && req["mode"] == "drive" {
-        if let Some(island_win) = app.get_webview_window("island") {
-            island::set_no_activate(&island_win, true);
-        }
-        if let Some(required_pid) = island::restore_target_pid(&req) {
-            app.state::<island::FocusTracker>().restore_external_focus(required_pid);
-        }
     }
     let mut child = cmd.spawn().map_err(|err| {
         log_bridge_error("bridge_spawn", Some(op), err.raw_os_error(), None);
@@ -922,7 +674,6 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         }
     };
     drop(lock);
-    let mut active: Option<(u64, Value, Option<Value>)> = None;
     let mut result = Err("操作已停止或本机服务意外退出".to_string());
     if let Some(stdout) = child.stdout.take() {
         let mut reader = BufReader::new(stdout);
@@ -941,90 +692,15 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                         Some("journal") => {
                             journal::append(&journal_id, msg["row"].clone());
                         }
-                        Some("private_context") if task => {
-                            if let Ok(mut cache) = context.0.lock() {
-                                *cache = Some((scope.clone(), msg["value"].clone()));
-                            }
-                        }
                         Some("asr_progress") if op == "asr_model" => {
                             let _ = app.emit_to("main", "asr-progress", &msg);
                         }
                         Some("update_progress") if op == "update_download" => {
                             let _ = app.emit_to("main", "update-progress", &msg);
                         }
-                        Some("live") if op == "live" => {
-                            let _ = app.emit_to("island", "live", &msg);
-                        }
                         Some("result") => result = Ok(msg["value"].clone()),
                         Some("failure") => result = Err(msg["text"].as_str().unwrap_or("操作失败").to_string()),
-                        Some("draw") => {
-                            MOTION.fetch_add(1, Ordering::AcqRel);
-                            active = None;
-                            let ev = &msg["drawing"];
-                            let ok = draw::RawDrawEvent::from_desktop(ev).is_ok_and(|raw| {
-                                app.try_state::<native_overlay::NativeOverlayService>()
-                                    .is_some_and(|overlay| overlay.draw(raw))
-                            });
-                            notify(&app, json!({"draw":ev["id"],"ok":ok}));
-                        }
-                        Some("pointer_end") => {
-                            if let Some((_, command, _)) = &active
-                                && (msg["ok"] == true || !msg["cmd_id"].is_null())
-                                && (*command != msg["cmd_id"] || !command.is_string())
-                            {
-                                continue;
-                            }
-                            if let Some((id, _, region)) = active.take() {
-                                if MOTION
-                                    .compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire)
-                                    .is_ok()
-                                {
-                                    // Direct jumps can finish before the first poll.
-                                    let pos = region.as_ref().and_then(|r| local_cursor(&app, r));
-                                    let sent = app.emit_to(
-                                        "ink",
-                                        "arrival",
-                                        json!({
-                                            "serial":id, "ok":msg["ok"], "verb":msg["verb"], "pos":pos
-                                        }),
-                                    );
-                                    if sent.is_err() {
-                                        notify(&app, json!({"ink":"ink_delivery_failed","serial":id}));
-                                    }
-                                } else {
-                                    notify(&app, json!({"ink":"ink_superseded","serial":id}));
-                                }
-                            }
-                        }
-                        Some("status" | "answer" | "step") => {
-                            if req["pointer"] == true && msg["point"].is_object() && msg["verb"] != "inspect" {
-                                let mut point = msg["surface"].clone();
-                                if point.is_object() {
-                                    let id = MOTION.fetch_add(1, Ordering::AcqRel) + 1;
-                                    let live = req["mode"] == "drive"
-                                        && matches!(
-                                            msg["verb"].as_str(),
-                                            Some("click" | "double" | "move" | "drag" | "scroll")
-                                        );
-                                    let start = live.then(|| local_cursor(&app, &point["region"])).flatten();
-                                    point["serial"] = json!(id);
-                                    point["origin"] = json!(start);
-                                    point["live"] = json!(live);
-                                    point["verb"] = msg["verb"].clone();
-                                    point["mode"] = req["mode"].clone();
-                                    point["shape"] = json!("point");
-                                    point["args"] = msg["point"].clone();
-                                    notify(&app, json!({"ink":"ink_bound","serial":id,"cmd_id":msg["cmd_id"]}));
-                                    if project(&app, &point).is_some() {
-                                        active = Some((id, msg["cmd_id"].clone(), live.then(|| point["region"].clone())));
-                                        if live {
-                                            follow(app.clone(), point["region"].clone(), id, start);
-                                        }
-                                    } else {
-                                        notify(&app, json!({"ink":"ink_projection_failed","serial":id}));
-                                    }
-                                }
-                            }
+                        Some("status") => {
                             let _ = app.emit("progress", msg);
                         }
                         _ => {}
@@ -1036,9 +712,6 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 }
             }
         }
-    }
-    if let Some((id, _, _)) = active {
-        let _ = MOTION.compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire);
     }
     let status = child.wait().ok().and_then(|s| s.code());
     // Clear the tracked child PID immediately after wait() reaps it so a recycled
@@ -1054,8 +727,41 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         json!({"event":"bridge_exit","exit_code":status,"ok":result.is_ok()}),
     );
     drop(_running_guard);
-    if task {
-        let _ = app.emit_to("main", "memory-changed", ());
+    if op == "memory"
+        && !read_memory
+        && let Ok(ref snapshot) = result
+    {
+        let action = req["action"].as_str().unwrap_or("");
+        let (ctx_text, enabled) = session_host::LocalMemory::format_from_snapshot(snapshot);
+        if action == "clear" {
+            // Cascade-clear short-term history, VoiceContext, and Skydive 4-table store.
+            app.state::<session_host::SessionHost>()
+                .sync_memory(String::new(), Some(enabled), Some(true));
+        } else if !enabled {
+            // Memory toggled off: send memory.set("", enabled=false) to revoke all layers in resident Brain.
+            app.state::<session_host::SessionHost>()
+                .sync_memory(String::new(), Some(false), None);
+        } else {
+            app.state::<session_host::SessionHost>()
+                .sync_memory(ctx_text, Some(true), None);
+        }
+    }
+    if matches!(op, "whoami" | "login")
+        && let Ok(ref val) = result
+    {
+        app.state::<session_host::SessionHost>()
+            .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(val)));
+    }
+    if op == "logout" && result.is_ok() {
+        app.state::<session_host::SessionHost>().update_raixis_profile(None);
+        app.state::<session_host::SessionHost>().disconnect();
+    }
+    if key_op && job && result.is_ok() {
+        app.state::<session_host::SessionHost>().disconnect();
+    }
+    if op == "update_apply" && result.is_ok() {
+        app.state::<session_host::SessionHost>().disconnect();
+        let _ = app.state::<brain_manager::BrainManager>().restart_for_hotfix();
     }
     result
 }
@@ -1081,16 +787,49 @@ fn voice_played(app: AppHandle, window: WebviewWindow, stream: String) {
 
 #[tauri::command]
 async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: String) -> Result<(), String> {
-    if window.label() != "island"
-        || stream.len() != 36
-        || pcm.len() != 2732
-        || !pcm.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-    {
+    if window.label() != "island" || stream.len() != 36 {
         return Err("实时音频格式不符".into());
     }
-    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"pcm":pcm})))
-        .await
-        .map_err(|_| "实时音频传输失败".to_string())
+    let raw = decode_base64_pcm(&pcm).ok_or("实时音频格式不符")?;
+    app.state::<session_host::SessionHost>()
+        .push_live_pcm20ms(&stream, &raw);
+    Ok(())
+}
+
+fn decode_base64_pcm(input: &str) -> Option<Vec<u8>> {
+    // A single 960-byte frame encodes without padding.
+    if input.len() != freefall_windows::audio::LIVE_PACKET_BYTES / 3 * 4 || input.contains('=') {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for quad in bytes.chunks_exact(4) {
+        let a = val(quad[0])?;
+        let b = val(quad[1])?;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if quad[2] != b'=' {
+            let c = val(quad[2])?;
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            if quad[3] != b'=' {
+                let d = val(quad[3])?;
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+    }
+    Some(out)
 }
 
 #[tauri::command]
@@ -1098,9 +837,11 @@ async fn live_audio(app: AppHandle, window: WebviewWindow, stream: String, activ
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
-    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"live_audio":active})))
-        .await
-        .map_err(|_| "实时语音控制失败".to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<session_host::SessionHost>().set_live_audio(stream, active)
+    })
+    .await
+    .map_err(|_| "实时语音控制失败".to_string())?
 }
 
 #[tauri::command]
@@ -1115,9 +856,11 @@ async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: 
         return Err("拒绝请求".into());
     }
     let payload = trimmed.to_string();
-    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"text":payload})))
-        .await
-        .map_err(|_| "实时文本传输失败".to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<session_host::SessionHost>().send_live_text(stream, payload)
+    })
+    .await
+    .map_err(|_| "实时文本传输失败".to_string())?
 }
 
 #[tauri::command]
@@ -1151,7 +894,6 @@ async fn native_mic_start(
     tauri::async_runtime::spawn_blocking(move || {
         let gate_state = app.state::<NativeMicGate>();
         gate_state.open.store(false, Ordering::Release);
-        app.state::<AudioPipeForwarder>().clear();
         if let Ok(mut s) = gate_state.stream.lock() {
             *s = Some(stream.clone());
         }
@@ -1167,15 +909,13 @@ async fn native_mic_start(
             echo_cancel: echo_cancel.unwrap_or(true),
             process_loopback: None,
         };
-        let on_packet: native_audio::PacketCallback = Arc::new(move |sid, b64, rms| {
+        let on_pcm: native_audio::RawPcmCallback = Arc::new(move |sid, pcm, rms| {
             if !gate_open.load(Ordering::Acquire) {
                 return;
             }
-            // Non-blocking enqueue onto dedicated audio writer thread: never acquire
-            // `Running.0` or block on the 4 KB child stdin pipe from the WASAPI thread.
             app_pkt
-                .state::<AudioPipeForwarder>()
-                .enqueue(&app_pkt, json!({"stream": sid, "pcm": b64}).to_string());
+                .state::<session_host::SessionHost>()
+                .push_live_pcm20ms(sid, &pcm);
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
             let prev = last_emit.load(Ordering::Relaxed);
             if elapsed_ms.saturating_sub(prev) >= 85 {
@@ -1196,7 +936,7 @@ async fn native_mic_start(
         });
         match app
             .state::<native_audio::NativeAudioService>()
-            .start(cfg, on_packet, Some(on_status))
+            .start_raw_20ms(cfg, on_pcm, Some(on_status))
         {
             Ok(info) => Ok(json!({
                 "ok": true,
@@ -1225,9 +965,6 @@ fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: 
     let gate = app.state::<NativeMicGate>();
     if gate.stream.lock().ok().and_then(|s| s.clone()).as_deref() == Some(stream.as_str()) {
         gate.open.store(open, Ordering::Release);
-        if !open {
-            app.state::<AudioPipeForwarder>().clear();
-        }
     }
 }
 
@@ -1248,7 +985,6 @@ async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<S
             if let Ok(mut s) = gate.stream.lock() {
                 *s = None;
             }
-            app.state::<AudioPipeForwarder>().clear();
         }
         app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
     })
@@ -1347,7 +1083,7 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
     {
         let runtime = app.state::<Running>();
         let lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
-        if lock.is_some() {
+        if lock.is_some() || app.state::<session_host::SessionHost>().is_busy() {
             return Err("请先停止当前任务或通话后再安装更新".into());
         }
     }
@@ -1406,13 +1142,15 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
         "无法启动安装向导".to_string()
     })?;
     stop(&app);
+    app.state::<session_host::SessionHost>().shutdown();
+    app.state::<brain_manager::BrainManager>().shutdown();
     app.exit(0);
     Ok(())
 }
 
 #[tauri::command]
 async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
-    if window.label() == "ink"
+    if !matches!(window.label(), "main" | "island")
         || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
         || (req["op"] == "live" && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
         || (req["op"] == "task"
@@ -1450,17 +1188,19 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 }
 
 fn main() {
-    tauri::Builder::default()
+    let overlay_service = native_overlay::NativeOverlayService::spawn(true, 0);
+    let app = tauri::Builder::default()
         .manage(Running::default())
         .manage(ActiveChild::default())
         .manage(ChildJobState(ChildJob::create()))
-        .manage(AudioPipeForwarder::default())
-        .manage(NativeMicGate::default())
+        .manage(brain_manager::BrainManager::for_desktop(official_build()))
         .manage(OverlayVisibility::default())
+        .manage(overlay_service.clone())
+        .manage(session_host::SessionHost::new(official_build(), overlay_service))
+        .manage(NativeMicGate::default())
         .manage(native_audio::NativeAudioService::new())
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
-        .manage(Context::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -1476,13 +1216,12 @@ fn main() {
             journal::journal_ui,
             journal_enabled,
             panel,
+            confirm_reply,
             set_overlay_visible,
             set_voice_shortcut,
             set_voice_shortcut_suspended,
             island::island_shape,
             island::island_focus,
-            painted,
-            ink_trace,
             confirmation_default,
             official_build,
             launch_at_login,
@@ -1499,12 +1238,6 @@ fn main() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
-            let ink = app.get_webview_window("ink").unwrap();
-            ink.set_ignore_cursor_events(true)?;
-            app.manage(native_overlay::NativeOverlayService::spawn(
-                true,
-                ink.hwnd()?.0 as isize,
-            ));
             let island = app.get_webview_window("island").unwrap();
             if let Some(m) = island.primary_monitor()? {
                 island.set_position(PhysicalPosition::new(
@@ -1567,8 +1300,14 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("StarDive WebView2");
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+            app_handle.state::<session_host::SessionHost>().shutdown();
+            app_handle.state::<brain_manager::BrainManager>().shutdown();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1609,40 +1348,25 @@ mod overlay_tests {
         };
         assert_eq!(protected("main"), Some(false));
         assert_eq!(protected("island"), Some(true));
-        assert_eq!(protected("ink"), Some(true));
+        assert_eq!(protected("ink"), None);
     }
 }
 
 #[cfg(test)]
-mod pointer_tests {
+mod shell_tests {
     use super::*;
 
     #[test]
-    fn negative_origin_and_edges_do_not_invent_positions() {
-        let region = json!([-1920, -150, 1920, 1080]);
-        assert_eq!(relative_pixel(-1920., -150., &region), Some([0, 0]));
-        assert_eq!(relative_pixel(-1., 929., &region), Some([1919, 1079]));
-        assert_eq!(relative_pixel(0., 100., &region), None);
-        assert_eq!(relative_pixel(-100., 930., &region), None);
-        assert_eq!(relative_pixel(-1921., 0., &region), None);
-        assert_eq!(relative_pixel(-1., 0., &Value::Null), None);
-    }
-
-    #[test]
-    fn audio_queue_bounds_frames_drops_oldest_and_resets_generation() {
-        let mut q = AudioQueue::default();
-        for i in 0..(AUDIO_QUEUE_CAP + 5) {
-            q.push(format!("frame-{i}"));
-        }
-        assert_eq!(q.frames.len(), AUDIO_QUEUE_CAP);
-        assert_eq!(q.dropped, 5);
-        assert_eq!(q.frames.front().unwrap().1, "frame-5");
-        assert_eq!(q.frames.back().unwrap().1, format!("frame-{}", AUDIO_QUEUE_CAP + 4));
-        let prev_gen = q.generation;
-        assert_eq!(q.clear_and_take_dropped(), 5);
-        assert_eq!(q.frames.len(), 0);
-        assert_eq!(q.dropped, 0);
-        assert_eq!(q.generation, prev_gen + 1);
+    fn webview_pcm_accepts_only_one_complete_live_frame() {
+        let packet = "A".repeat(1280);
+        assert_eq!(
+            decode_base64_pcm(&packet).unwrap(),
+            vec![0; freefall_windows::audio::LIVE_PACKET_BYTES]
+        );
+        assert!(decode_base64_pcm(&"A".repeat(2732)).is_none());
+        assert!(decode_base64_pcm(&packet[..1276]).is_none());
+        assert!(decode_base64_pcm(&format!("{}=", &packet[..1279])).is_none());
+        assert!(decode_base64_pcm(&format!("!{}", &packet[1..])).is_none());
     }
 
     #[test]
@@ -1665,7 +1389,10 @@ mod pointer_tests {
             }
         });
         assert_eq!(fallback.unwrap(), "fallback");
-        assert_eq!(seen, vec![CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW]);
+        assert_eq!(
+            seen,
+            vec![CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW]
+        );
 
         let mut seen = Vec::new();
         let other_err = spawn_breakaway_with(0, |flags| -> std::io::Result<()> {

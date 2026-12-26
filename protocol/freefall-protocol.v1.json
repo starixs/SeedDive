@@ -367,9 +367,24 @@
         "captured": {"type": "number", "description": "When the frame's pixels were captured, on the same client clock as the frame's ts and a command result's at (never later than ts). The brain counts a frame captured after an input's at as showing that input, even when it arrives before the acknowledgement, and never one captured before. Without it the brain counts frames that arrive after the acknowledgement."},
         "tile_grid": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Base64-encoded 32x32 RGB tile grid (3072 raw bytes) computed from the privacy-masked frame on the client (e.g. Swift Metal). Never computed from unmasked secure fields or out-of-scope private windows."},
         "tile_diff_ratio": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of 32x32 luma tiles differing by at least 12 from the client's previous emitted frame."},
-        "tile_rgb_diff_ratio": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of 32x32 RGB tiles whose max channel delta is at least 12 from the client's previous emitted frame."}
+        "tile_rgb_diff_ratio": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of 32x32 RGB tiles whose max channel delta is at least 12 from the client's previous emitted frame."},
+        "diff_tiles": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 5,
+            "maxItems": 5,
+            "items": {"type": "integer", "minimum": 0}
+          },
+          "description": "Optional sparse lossless 32x32 changed tile summaries computed from privacy-masked raw pixels against the client's previous committed baseline. Each entry is [tile_idx, changed_px, max_delta, span_w, span_h] sorted by changed_px descending (capped at 32 tiles). Empty array with diff_tile_overflow=false confirms zero pixel change."
+        },
+        "diff_tile_overflow": {
+          "type": "boolean",
+          "description": "True when more than 32 tiles changed in this frame (or on an initial/resized frame without a prior baseline)."
+        }
       },
-      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483, "mapping_floor": 3, "tile_grid": "AAAA", "tile_diff_ratio": 0.03125, "tile_rgb_diff_ratio": 0.046875}]
+      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483, "mapping_floor": 3, "tile_grid": "AAAA", "tile_diff_ratio": 0.03125, "tile_rgb_diff_ratio": 0.046875, "diff_tiles": [[34, 142, 210, 14, 36]], "diff_tile_overflow": false}]
     },
     "LiveStart": {
       "x-events": ["live.start"], "x-direction": "client-to-brain", "x-swift": "LiveStart",

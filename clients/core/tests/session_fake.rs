@@ -2070,6 +2070,8 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
                 fine_changed_tiles: 1,
                 changed: true,
                 changed_rect: Some([10, 20, 60, 34]),
+                diff_tiles: vec![[34, 64, 20, 8, 8]],
+                diff_tile_overflow: false,
                 backend: TileDiffBackendKind::Cpu,
             })
         }
@@ -2144,6 +2146,8 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     assert_eq!(meta_raw["data"]["tile_grid"].as_str().unwrap().len(), 4096);
     assert_eq!(meta_raw["data"]["tile_diff_ratio"], 0.125);
     assert_eq!(meta_raw["data"]["changed_rect"], json!([10, 20, 60, 34]));
+    assert_eq!(meta_raw["data"]["diff_tiles"], json!([[34, 64, 20, 8, 8]]));
+    assert_eq!(meta_raw["data"]["diff_tile_overflow"], json!(false));
 
     // Gate 4 with confirm_risky = true blocks click on "立即支付" (epoch present -> direct review).
     let r = command(
