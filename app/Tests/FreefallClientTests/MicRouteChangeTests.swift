@@ -221,14 +221,19 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         }
         #expect(enqueuedOld)
 
-        // Start discardPendingAudio() on another thread and release captureQueue so
-        // discardPending() bumps the epoch and drains stale queued slots before returning.
+        // Start discardPendingAudio() on another thread and wait until discardPending()
+        // advances the discard epoch before releasing captureQueue to drain stale slots.
+        let epochBefore = try #require(context.currentDiscardEpochNonBlocking())
         let discarded = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             mic.discardPendingAudio()
             discarded.signal()
         }
-        Thread.sleep(forTimeInterval: 0.02)
+        let epochDeadline = Date().addingTimeInterval(2.0)
+        while context.currentDiscardEpochNonBlocking() == epochBefore && Date() < epochDeadline {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        #expect(context.currentDiscardEpochNonBlocking() != epochBefore)
         gate.signal()
         #expect(discarded.wait(timeout: .now() + 2) == .success)
 

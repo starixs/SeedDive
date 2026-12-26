@@ -20,9 +20,11 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -60,6 +62,66 @@ const TASK_TIMEOUT: Duration = Duration::from_secs(150);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 const HISTORY_LIMIT: usize = 60;
 const MEMORY_ENTRY_LIMIT: usize = 12;
+const MAX_DPAPI_MEMORY_BYTES: u64 = 256 * 1024;
+const MAX_TASK_HISTORY_BYTES: u64 = 512 * 1024;
+const MAX_SPEAKER_PROFILE_BYTES: u64 = 64 * 1024;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const WINDOWS_SPEAKER_PROFILE_FILE: &str = "speaker-eres2netv2-v1.bin";
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Fail-closed hard defense ensuring `local-live` (on-device offline transcription)
+/// can NEVER enter `SessionHost::execute_live` and stream raw audio to the cloud.
+pub(crate) fn validate_live_speech_mode(speech: &str) -> Result<(), String> {
+    match speech.trim() {
+        "raixis-live" => Ok(()),
+        "local-live" => Err("本机离线转写模式禁止经由云端直连通道上传音频。".into()),
+        _ => Err("StarDive 仅支持通过锐识网关使用连续语音。".into()),
+    }
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+}
+
+/// Zero a byte slice using volatile stores + compiler fence so LTO / dead-store
+/// elimination cannot optimize away scrubbing of decrypted secrets or memory payloads.
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid mutable reference to an element of `buf`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Validate `req["speaker"]` (`"off"` / `"session"` / `"saved"`) consistently with `bridge.py`.
+/// Python `session.py:_windows_speaker_encoder` dynamically reads `profile.enabled` from the
+/// DPAPI profile on each `live.start`, so speaker changes never require restarting the resident Brain.
+pub(crate) fn validate_speaker_mode(req: &Value, service_home: &Path) -> Result<String, String> {
+    let speaker = match req.get("speaker") {
+        None | Some(Value::Null) => "off",
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => return Err("请重新选择说话人校验模式。".into()),
+    };
+    if !matches!(speaker, "off" | "session" | "saved") {
+        return Err("请重新选择说话人校验模式。".into());
+    }
+    if speaker == "saved" {
+        let dir = service_home.join(".stardive");
+        let profile = dir.join(WINDOWS_SPEAKER_PROFILE_FILE);
+        if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&profile) {
+            return Err("声纹文件目录异常，请重新录入声纹。".into());
+        }
+        let Ok(meta) = fs::symlink_metadata(&profile) else {
+            return Err("请先在语音设置里录入声纹，或改为仅本次通话。".into());
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SPEAKER_PROFILE_BYTES {
+            return Err("请先在语音设置里录入声纹，或改为仅本次通话。".into());
+        }
+    }
+    Ok(speaker.to_string())
+}
 
 /// Cached Raixis account status synced from `whoami` / `login` / `logout`.
 #[derive(Debug, Clone, Default)]
@@ -100,13 +162,16 @@ impl RaixisProfile {
 }
 
 /// Active direct 20 ms WS binary audio uplink handle used by the WASAPI capture thread.
+/// Uses a dedicated per-live-run bounded error channel (`SyncSender<String>`) instead of
+/// cloning `HostCmd`'s `cmd_tx`, so dropping `SessionHost.cmd_tx` on shutdown always closes
+/// the worker command channel cleanly without deadlocking.
 struct LiveAudioBridge {
     stream_id: String,
     sender: PrioritizedSender,
     started: Instant,
     seq: AtomicU32,
     active: AtomicBool,
-    error_tx: mpsc::Sender<HostCmd>,
+    error_tx: mpsc::SyncSender<String>,
 }
 
 impl LiveAudioBridge {
@@ -121,10 +186,7 @@ impl LiveAudioBridge {
         let ts = self.started.elapsed().as_secs_f64();
         if let Err(err) = self.sender.send_audio_pcm16(ts, seq, pcm) {
             self.active.store(false, Ordering::Release);
-            let _ = self.error_tx.send(HostCmd::AudioUplinkFailed {
-                stream_id: self.stream_id.clone(),
-                error: err,
-            });
+            let _ = self.error_tx.try_send(err);
         }
     }
 }
@@ -158,10 +220,6 @@ enum HostCmd {
         enabled: Option<bool>,
         clear: Option<bool>,
     },
-    AudioUplinkFailed {
-        stream_id: String,
-        error: String,
-    },
     Disconnect,
     Shutdown,
 }
@@ -194,6 +252,7 @@ pub struct SessionHost {
     worker_done: Arc<(Mutex<bool>, Condvar)>,
     busy: Arc<AtomicBool>,
     confirmations_cancelled: AtomicBool,
+    shutdown_flag: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -203,6 +262,7 @@ pub struct SessionHost {
 impl SessionHost {
     pub fn new(official: bool, overlay: NativeOverlayService) -> Self {
         let busy = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
@@ -210,8 +270,8 @@ impl SessionHost {
         let raixis_profile = Arc::new(Mutex::new(None));
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
-        let tx_worker = tx.clone();
         let busy_w = Arc::clone(&busy);
+        let shutdown_w = Arc::clone(&shutdown_flag);
         let done_w = Arc::clone(&worker_done);
         let live_w = Arc::clone(&live_audio);
         let vp_w = Arc::clone(&voice_player);
@@ -221,7 +281,7 @@ impl SessionHost {
         let handle = thread::Builder::new()
             .name("stardive-session-host".into())
             .spawn(move || {
-                run_session_worker(official, overlay, rx, tx_worker, busy_w, live_w, vp_w, ve_w, prof_w);
+                run_session_worker(official, overlay, rx, busy_w, shutdown_w, live_w, vp_w, ve_w, prof_w);
                 let (lock, cv) = &*done_w;
                 if let Ok(mut done) = lock.lock() {
                     *done = true;
@@ -237,6 +297,7 @@ impl SessionHost {
             worker_done,
             busy,
             confirmations_cancelled: AtomicBool::new(false),
+            shutdown_flag,
             live_audio,
             voice_player,
             voice_enabled,
@@ -246,6 +307,14 @@ impl SessionHost {
 
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
+    }
+
+    pub fn has_live_stream(&self, stream_id: &str) -> bool {
+        self.live_audio
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.stream_id == stream_id))
+            .unwrap_or(false)
     }
 
     pub fn update_raixis_profile(&self, profile: Option<RaixisProfile>) {
@@ -260,6 +329,9 @@ impl SessionHost {
 
     /// Execute a desktop `task` request over the persistent WS session.
     pub fn run_task(&self, app: AppHandle, req: Value) -> Result<Value, String> {
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return Err("本机桌面会话已关闭。".into());
+        }
         if self.busy.swap(true, Ordering::AcqRel) {
             return Err("请先停止当前任务".into());
         }
@@ -281,6 +353,15 @@ impl SessionHost {
 
     /// Execute a desktop `live` voice call over the persistent WS session.
     pub fn run_live(&self, app: AppHandle, req: Value) -> Result<Value, String> {
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return Err("本机桌面会话已关闭。".into());
+        }
+        let speech = match req.get("speech") {
+            None | Some(Value::Null) => "raixis-live",
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => "",
+        };
+        validate_live_speech_mode(speech)?;
         if self.busy.swap(true, Ordering::AcqRel) {
             return Err("请先停止当前任务".into());
         }
@@ -301,11 +382,16 @@ impl SessionHost {
     }
 
     /// Forward one raw 20 ms (960 B) PCM16LE mic frame straight to the WS audio lane.
-    pub fn push_live_pcm20ms(&self, stream_id: &str, pcm: &[u8]) {
+    /// Returns `true` if `stream_id` is currently owned by `SessionHost`.
+    pub fn push_live_pcm20ms(&self, stream_id: &str, pcm: &[u8]) -> bool {
         let bridge = self.live_audio.lock().ok().and_then(|g| g.clone());
-        if let Some(b) = bridge {
+        if let Some(b) = bridge
+            && b.stream_id == stream_id
+        {
             b.send_20ms(stream_id, pcm);
+            return true;
         }
+        false
     }
 
     /// Invalidate queued decisions before a stop waits for the audio thread.
@@ -371,6 +457,7 @@ impl SessionHost {
 
     /// Shut down the worker thread and native voice player cleanly on app exit.
     pub fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         self.stop_active();
         let _ = self.send_cmd(HostCmd::Shutdown);
         if let Ok(mut tx) = self.cmd_tx.lock() {
@@ -418,8 +505,8 @@ fn run_session_worker(
     official: bool,
     overlay: NativeOverlayService,
     rx: mpsc::Receiver<HostCmd>,
-    tx: mpsc::Sender<HostCmd>,
     _busy: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -430,8 +517,21 @@ fn run_session_worker(
     let mut session: Option<PersistentSession> = None;
 
     loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            if let Ok(mut g) = live_audio.lock() {
+                *g = None;
+            }
+            session.take();
+            // SAFETY: worker thread owns `STARDIVE_DISPLAY` lifetime for embedded sessions.
+            unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(HostCmd::Shutdown) => {
+                shutdown_flag.store(true, Ordering::Release);
+                if let Ok(mut g) = live_audio.lock() {
+                    *g = None;
+                }
                 session.take();
                 // SAFETY: worker thread owns `STARDIVE_DISPLAY` lifetime for embedded sessions.
                 unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
@@ -465,10 +565,7 @@ fn run_session_worker(
                     session = None;
                 }
             }
-            Ok(HostCmd::LiveAudio { .. })
-            | Ok(HostCmd::LiveText { .. })
-            | Ok(HostCmd::ConfirmDecision { .. })
-            | Ok(HostCmd::AudioUplinkFailed { .. }) => {
+            Ok(HostCmd::LiveAudio { .. }) | Ok(HostCmd::LiveText { .. }) | Ok(HostCmd::ConfirmDecision { .. }) => {
                 // Late control messages arriving after a run already exited are safely ignored.
             }
             Ok(HostCmd::RunTask { app, req, reply }) => {
@@ -480,7 +577,7 @@ fn run_session_worker(
                     &app,
                     &req,
                     &rx,
-                    &tx,
+                    &shutdown_flag,
                     &voice_player,
                     &voice_enabled,
                     &raixis_profile,
@@ -513,6 +610,11 @@ fn run_session_worker(
                 }
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
+                if shutdown_flag.load(Ordering::Acquire) {
+                    session.take();
+                    unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
+                    break;
+                }
             }
             Ok(HostCmd::RunLive { app, req, reply }) => {
                 let res = execute_live(
@@ -522,7 +624,7 @@ fn run_session_worker(
                     &app,
                     &req,
                     &rx,
-                    &tx,
+                    &shutdown_flag,
                     &live_audio,
                     &voice_player,
                     &voice_enabled,
@@ -539,6 +641,11 @@ fn run_session_worker(
                 voice_player.flush();
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
+                if shutdown_flag.load(Ordering::Acquire) {
+                    session.take();
+                    unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
+                    break;
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Idle keepalive: drain pings or detect disconnected resident Brain cleanly.
@@ -548,7 +655,11 @@ fn run_session_worker(
                     session = None;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                session.take();
+                unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
+                break;
+            }
         }
     }
 }
@@ -574,9 +685,13 @@ fn ensure_connected_session<'a>(
     app: &AppHandle,
     req: &Value,
     service: &ResolvedService,
+    shutdown_flag: &AtomicBool,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
 ) -> Result<(&'a mut PersistentSession, ResolvedScope), String> {
+    if shutdown_flag.load(Ordering::Acquire) {
+        return Err("已停止。".into());
+    }
     let mode_str = req["mode"].as_str().unwrap_or("drive");
     let mode = Mode::parse(mode_str).ok_or_else(|| "请检查操作模式。".to_string())?;
     let confirm_risky = confirmation::enabled(req);
@@ -608,7 +723,7 @@ fn ensure_connected_session<'a>(
         let clamped = pace.min(2);
         fp.extra_env.insert("STARDIVE_PACE".into(), clamped.to_string());
     }
-    if req["speech"].as_str() == Some("local-live") {
+    if req["op"].as_str() == Some("live") && req["speech"].as_str().map(str::trim) == Some("local-live") {
         let asr_spec = resolve_windows_asr_model(req)?;
         fp.extra_env.insert("STARDIVE_LIVE".into(), "1".into());
         fp.extra_env.insert("STARDIVE_WINDOWS_ASR".into(), asr_spec);
@@ -630,6 +745,10 @@ fn ensure_connected_session<'a>(
         None,
         Some(i64::from(endpoint.port)),
     );
+
+    if shutdown_flag.load(Ordering::Acquire) {
+        return Err("已停止。".into());
+    }
 
     let desired_key = SessionKey {
         brain_pid: endpoint.pid,
@@ -735,7 +854,7 @@ fn execute_task(
     app: &AppHandle,
     req: &Value,
     rx: &mpsc::Receiver<HostCmd>,
-    _tx: &mpsc::Sender<HostCmd>,
+    shutdown_flag: &AtomicBool,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
     raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
@@ -760,8 +879,17 @@ fn execute_task(
         None
     };
 
-    let (session, scope) =
-        ensure_connected_session(slot, official, overlay, app, req, &service, voice_player, voice_enabled)?;
+    let (session, scope) = ensure_connected_session(
+        slot,
+        official,
+        overlay,
+        app,
+        req,
+        &service,
+        shutdown_flag,
+        voice_player,
+        voice_enabled,
+    )?;
     session.client.reset_stopped_for_new_run();
 
     let _ = app.emit(
@@ -806,6 +934,12 @@ fn execute_task(
     let mut pending_confirm: Option<Card> = None;
 
     let outcome: Result<(), String> = loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = session.client.send_user_stop();
+            drop_session = true;
+            break Err("已停止。".into());
+        }
         if started.elapsed() >= TASK_TIMEOUT {
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             let _ = session.client.send_user_stop();
@@ -815,34 +949,44 @@ fn execute_task(
         let mut decision = None;
         // Drain urgent host commands without blocking.
         let mut stop_err: Option<String> = None;
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                HostCmd::Stop => {
+        loop {
+            match rx.try_recv() {
+                Ok(HostCmd::Stop) => {
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     let _ = session.client.send_user_stop();
                     stop_err = Some("已停止。".into());
                     break;
                 }
-                HostCmd::ConfirmDecision { confirm_id, approved } => {
+                Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
                     if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
                         decision.get_or_insert((confirm_id, approved));
                     }
                 }
-                HostCmd::MemorySync {
+                Ok(HostCmd::MemorySync {
                     text: m,
                     enabled,
                     clear,
-                } => {
+                }) => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
-                HostCmd::Disconnect | HostCmd::Shutdown => {
+                Ok(HostCmd::Disconnect) => {
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     let _ = session.client.send_user_stop();
                     drop_session = true;
                     stop_err = Some("已停止。".into());
                     break;
                 }
-                _ => {}
+                Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                    // Propagate shutdown via `shutdown_flag` so outer `run_session_worker` exits immediately.
+                    shutdown_flag.store(true, Ordering::Release);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.send_user_stop();
+                    drop_session = true;
+                    stop_err = Some("已停止。".into());
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(_) => {}
             }
         }
         if let Some(err) = stop_err {
@@ -1061,7 +1205,7 @@ fn execute_live(
     app: &AppHandle,
     req: &Value,
     rx: &mpsc::Receiver<HostCmd>,
-    tx: &mpsc::Sender<HostCmd>,
+    shutdown_flag: &AtomicBool,
     live_audio: &Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
@@ -1076,10 +1220,16 @@ fn execute_live(
     if provider_name != "raixis" {
         return Err("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。".into());
     }
-    let speech = req["speech"].as_str().unwrap_or("raixis-live");
-    if !matches!(speech, "raixis-live" | "local-live") {
-        return Err("StarDive 仅支持通过锐识网关使用连续语音。".into());
-    }
+    let speech = match req.get("speech") {
+        None | Some(Value::Null) => "raixis-live",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => "",
+    };
+    // Second hard defense (fail-closed): never allow `local-live` on the raw-audio WS host.
+    validate_live_speech_mode(speech)?;
+
+    let paths = BrainRuntimePaths::discover_desktop()?;
+    let _speaker = validate_speaker_mode(req, &paths.service_home)?;
 
     let profile = raixis_profile.lock().ok().and_then(|g| g.clone());
     if let Some(ref p) = profile {
@@ -1107,8 +1257,17 @@ fn execute_live(
     );
 
     let service = resolve_service(req, official)?;
-    let (session, scope) =
-        ensure_connected_session(slot, official, overlay, app, req, &service, voice_player, voice_enabled)?;
+    let (session, scope) = ensure_connected_session(
+        slot,
+        official,
+        overlay,
+        app,
+        req,
+        &service,
+        shutdown_flag,
+        voice_player,
+        voice_enabled,
+    )?;
     session.client.reset_stopped_for_new_run();
 
     if let Err(err) = session.client.capture_once() {
@@ -1120,14 +1279,16 @@ fn execute_live(
         return Err("已连续按两次 Esc 停止。".into());
     }
 
-    // Bind 20 ms raw WASAPI capture directly to `PrioritizedSender` (kind 2 binary frames).
+    // Bind 20 ms raw WASAPI capture directly to `PrioritizedSender` (kind 2 binary frames)
+    // with a dedicated per-run error channel decoupled from `HostCmd`.
+    let (audio_err_tx, audio_err_rx) = mpsc::sync_channel::<String>(1);
     let bridge = Arc::new(LiveAudioBridge {
         stream_id: stream_id.clone(),
         sender: session.sender.clone(),
         started: session.client.started_at(),
         seq: AtomicU32::new(0),
         active: AtomicBool::new(false),
-        error_tx: tx.clone(),
+        error_tx: audio_err_tx,
     });
     if let Ok(mut g) = live_audio.lock() {
         *g = Some(Arc::clone(&bridge));
@@ -1160,9 +1321,25 @@ fn execute_live(
     let mut pending_confirm: Option<Card> = None;
 
     loop {
-        if !saw_live_state && started.elapsed() >= LIVE_START_TIMEOUT {
+        if shutdown_flag.load(Ordering::Acquire) {
+            bridge.active.store(false, Ordering::Release);
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = session.client.stop_live(false);
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err("已停止。".into());
+        }
+        if let Ok(error) = audio_err_rx.try_recv() {
+            bridge.active.store(false, Ordering::Release);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err(format!("实时音频通道已断开：{error}"));
+        }
+        if !saw_live_state && started.elapsed() >= LIVE_START_TIMEOUT {
             crate::log_bridge_note("WARNING", "live_start_timeout", Some("live"), None, None);
+            bridge.active.store(false, Ordering::Release);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             let _ = session.client.stop_live(false);
             let _ = session.client.release_input();
             *slot = None;
@@ -1179,9 +1356,9 @@ fn execute_live(
         let mut decision = None;
         // Process urgent host commands (`Stop`, `LiveAudio`, `LiveText`, `ConfirmDecision`, `MemorySync`).
         let mut stop_now = false;
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                HostCmd::Stop => {
+        loop {
+            match rx.try_recv() {
+                Ok(HostCmd::Stop) => {
                     bridge.active.store(false, Ordering::Release);
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     let _ = session.client.stop_live(false);
@@ -1190,9 +1367,9 @@ fn execute_live(
                     stop_now = true;
                     break;
                 }
-                HostCmd::LiveAudio { stream_id: sid, active } if sid == stream_id => {
-                    muted = !active;
+                Ok(HostCmd::LiveAudio { stream_id: sid, active }) if sid == stream_id => {
                     if !active {
+                        muted = true;
                         resuming_audio = false;
                         bridge.active.store(false, Ordering::Release);
                         bridge.sender.clear_pending_media();
@@ -1222,8 +1399,10 @@ fn execute_live(
                             break;
                         }
                     } else if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
+                        // Roll back muted state when resuming audio fails so UI and host stay in sync.
                         muted = true;
                         resuming_audio = false;
+                        bridge.active.store(false, Ordering::Release);
                         let _ = app.emit_to(
                             "island",
                             "live",
@@ -1236,10 +1415,11 @@ fn execute_live(
                         );
                     } else {
                         // Wait for Brain `live.state(on=True)` before enabling uplink PCM frames.
+                        muted = false;
                         resuming_audio = true;
                     }
                 }
-                HostCmd::LiveText { stream_id: sid, text } if sid == stream_id => {
+                Ok(HostCmd::LiveText { stream_id: sid, text }) if sid == stream_id => {
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     if let Err(err) = session.client.send_text(&text) {
                         let _ = session.client.release_input();
@@ -1247,32 +1427,38 @@ fn execute_live(
                         return Err(format!("实时文本发送失败：{err}"));
                     }
                 }
-                HostCmd::ConfirmDecision { confirm_id, approved } => {
+                Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
                     if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
                         decision.get_or_insert((confirm_id, approved));
                     }
                 }
-                HostCmd::MemorySync {
+                Ok(HostCmd::MemorySync {
                     text: m,
                     enabled,
                     clear,
-                } => {
+                }) => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
-                HostCmd::AudioUplinkFailed { stream_id: sid, error } if sid == stream_id => {
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-                    let _ = session.client.release_input();
-                    *slot = None;
-                    return Err(format!("实时音频通道已断开：{error}"));
-                }
-                HostCmd::Disconnect | HostCmd::Shutdown => {
+                Ok(HostCmd::Disconnect) => {
+                    bridge.active.store(false, Ordering::Release);
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     let _ = session.client.stop_live(false);
                     let _ = session.client.release_input();
                     *slot = None;
                     return Err("已停止。".into());
                 }
-                _ => {}
+                Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                    // Propagate shutdown via `shutdown_flag` so outer `run_session_worker` exits immediately.
+                    shutdown_flag.store(true, Ordering::Release);
+                    bridge.active.store(false, Ordering::Release);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.stop_live(false);
+                    let _ = session.client.release_input();
+                    *slot = None;
+                    return Err("已停止。".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(_) => {}
             }
         }
         if stop_now {
@@ -1887,6 +2073,9 @@ fn verify_disclosure(created: &SessionCreated, service: &ResolvedService) -> Res
 // ---------------------------------------------------------------------------
 
 pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
+    if encrypted.is_empty() {
+        return Err("DPAPI 密文为空".into());
+    }
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(encrypted.len()).map_err(|_| "DPAPI 数据过大".to_string())?,
         pbData: encrypted.as_ptr() as *mut u8,
@@ -1904,9 +2093,20 @@ pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
             &mut out_blob,
         )
         .map_err(|_| "无法解密本机 DPAPI 数据".to_string())?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let result = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
+        let result = if out_blob.cbData > 0 && !out_blob.pbData.is_null() {
+            let len = out_blob.cbData as usize;
+            let copied = std::slice::from_raw_parts(out_blob.pbData, len).to_vec();
+            for idx in 0..len {
+                std::ptr::write_volatile(out_blob.pbData.add(idx), 0);
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            copied
+        } else {
+            Vec::new()
+        };
+        if !out_blob.pbData.is_null() {
+            let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
+        }
         Ok(result)
     }
 }
@@ -1914,7 +2114,11 @@ pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
 pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plain.len()).map_err(|_| "DPAPI 数据过大".to_string())?,
-        pbData: plain.as_ptr() as *mut u8,
+        pbData: if plain.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            plain.as_ptr() as *mut u8
+        },
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
     // SAFETY: valid input buffer and out-blob; Windows allocates `out_blob.pbData` freed via `LocalFree`.
@@ -1929,9 +2133,18 @@ pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
             &mut out_blob,
         )
         .map_err(|_| "无法加密本机 DPAPI 数据".to_string())?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let result = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
+        let result = if out_blob.cbData > 0 && !out_blob.pbData.is_null() {
+            let len = out_blob.cbData as usize;
+            std::slice::from_raw_parts(out_blob.pbData, len).to_vec()
+        } else {
+            Vec::new()
+        };
+        if !out_blob.pbData.is_null() {
+            let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
+        }
+        if result.is_empty() {
+            return Err("DPAPI 加密输出为空".into());
+        }
         Ok(result)
     }
 }
@@ -1939,33 +2152,27 @@ pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 fn read_dpapi_api_key(service_home: &Path, provider: &str) -> Result<Option<String>, String> {
     let dir = service_home.join(".stardive");
     let path = dir.join(format!("{provider}_key.bin"));
-    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink())
-        || fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-    {
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
         return Err("密钥目录异常。".into());
     }
-    if !path.is_file() {
+    let Ok(meta) = fs::symlink_metadata(&path) else {
         return Ok(None);
-    }
-    let meta = fs::metadata(&path).map_err(|_| "无法读取密钥文件".to_string())?;
-    if meta.len() > 8192 {
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 8192 {
         return Ok(None);
     }
     let bytes = fs::read(&path).map_err(|_| "无法读取密钥文件".to_string())?;
-    let Ok(raw) = dpapi_unprotect(&bytes) else {
+    let Ok(mut raw) = dpapi_unprotect(&bytes) else {
         return Ok(None);
     };
     let prefix = format!("stardive-{provider}-v1\0");
-    let Some(rest) = raw.strip_prefix(prefix.as_bytes()) else {
-        return Ok(None);
-    };
-    let Ok(key) = std::str::from_utf8(rest) else {
-        return Ok(None);
-    };
-    if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
-        return Ok(None);
-    }
-    Ok(Some(key.to_string()))
+    let parsed = raw
+        .strip_prefix(prefix.as_bytes())
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+        .filter(|key| !key.is_empty() && key.len() <= 4096 && key.bytes().all(|b| (0x21..=0x7E).contains(&b)))
+        .map(str::to_string);
+    zeroize_bytes(&mut raw);
+    Ok(parsed)
 }
 
 // ---------------------------------------------------------------------------
@@ -2088,18 +2295,76 @@ fn clean_memory_text(text: &str, limit: usize) -> String {
     words.join(" ").chars().take(limit).collect()
 }
 
+fn unique_temp_path(dir: &Path, stem: &str) -> PathBuf {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{stem}-{}-{seq}.tmp", std::process::id()))
+}
+
+fn atomic_write_file_no_symlink(dir: &Path, path: &Path, stem: &str, bytes: &[u8]) -> Result<(), String> {
+    if dir.parent().is_some_and(is_symlink_or_reparse) || is_symlink_or_reparse(dir) || is_symlink_or_reparse(path) {
+        return Err("目标路径包含符号链接，已拒绝写入".into());
+    }
+    fs::create_dir_all(dir).map_err(|_| "无法创建数据目录".to_string())?;
+    if dir.parent().is_some_and(is_symlink_or_reparse) || is_symlink_or_reparse(dir) || is_symlink_or_reparse(path) {
+        return Err("目标路径包含符号链接，已拒绝写入".into());
+    }
+    let tmp = unique_temp_path(dir, stem);
+    if is_symlink_or_reparse(&tmp) {
+        return Err("临时路径异常".into());
+    }
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.flush()
+        });
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err("无法写入临时文件".into());
+    }
+    if is_symlink_or_reparse(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err("目标路径包含符号链接，已拒绝替换".into());
+    }
+    if fs::rename(&tmp, path).is_err() {
+        if is_symlink_or_reparse(path) {
+            let _ = fs::remove_file(&tmp);
+            return Err("目标路径包含符号链接，已拒绝替换".into());
+        }
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err("无法替换目标文件".into());
+        }
+    }
+    Ok(())
+}
+
 fn load_dpapi_memory(service_home: &Path, provider: &str) -> Result<LocalMemory, String> {
-    let path = service_home.join(".stardive").join(format!("memory-{provider}.bin"));
-    if !path.is_file() {
-        return Ok(LocalMemory::default());
+    let dir = service_home.join(".stardive");
+    let path = dir.join(format!("memory-{provider}.bin"));
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
+        return Err("记忆目录或文件异常".into());
+    }
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LocalMemory::default()),
+        Err(_) => return Err("无法读取本机记忆".into()),
+    };
+    if !meta.is_file() || meta.len() > MAX_DPAPI_MEMORY_BYTES {
+        return Err("本机记忆文件异常或超出大小上限".into());
     }
     let bytes = fs::read(&path).map_err(|_| "无法读取本机记忆".to_string())?;
-    let raw = dpapi_unprotect(&bytes)?;
+    let mut raw = dpapi_unprotect(&bytes)?;
     let tag = format!("stardive-memory-{provider}-v1\0");
-    let body = raw
+    let parsed = raw
         .strip_prefix(tag.as_bytes())
-        .ok_or_else(|| "记忆校验标记不符".to_string())?;
-    let val: Value = serde_json::from_slice(body).map_err(|_| "记忆格式异常".to_string())?;
+        .ok_or_else(|| "记忆校验标记不符".to_string())
+        .and_then(|body| serde_json::from_slice::<Value>(body).map_err(|_| "记忆格式异常".to_string()));
+    zeroize_bytes(&mut raw);
+    let val = parsed?;
     let to_vec = |arr: &Value| -> Vec<String> {
         arr.as_array()
             .map(|a| {
@@ -2120,27 +2385,29 @@ fn load_dpapi_memory(service_home: &Path, provider: &str) -> Result<LocalMemory,
 fn save_dpapi_memory(service_home: &Path, provider: &str, mem: &LocalMemory) -> Result<(), String> {
     let dir = service_home.join(".stardive");
     let path = dir.join(format!("memory-{provider}.bin"));
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
+        return Err("记忆目录或文件异常".into());
+    }
     if mem.enabled && mem.tasks.is_empty() && mem.preferences.is_empty() {
         let _ = fs::remove_file(&path);
         return Ok(());
     }
-    fs::create_dir_all(&dir).map_err(|_| "无法创建记忆目录".to_string())?;
     let mut payload = format!("stardive-memory-{provider}-v1\0").into_bytes();
-    let json_bytes = serde_json::to_vec(&json!({
+    let mut json_bytes = serde_json::to_vec(&json!({
         "enabled": mem.enabled,
         "tasks": mem.tasks,
         "preferences": mem.preferences,
     }))
     .map_err(|_| "无法序列化记忆".to_string())?;
     payload.extend_from_slice(&json_bytes);
-    let encrypted = dpapi_protect(&payload)?;
-    let tmp = dir.join(format!(".memory-{provider}-{}.tmp", std::process::id()));
-    fs::write(&tmp, &encrypted).map_err(|_| "无法写入本机记忆".to_string())?;
-    if fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path).map_err(|_| "无法替换本机记忆".to_string())?;
+    zeroize_bytes(&mut json_bytes);
+    let encrypted = dpapi_protect(&payload);
+    zeroize_bytes(&mut payload);
+    let encrypted = encrypted?;
+    if encrypted.len() as u64 > MAX_DPAPI_MEMORY_BYTES {
+        return Err("本机记忆超出大小上限".into());
     }
-    Ok(())
+    atomic_write_file_no_symlink(&dir, &path, &format!("memory-{provider}"), &encrypted)
 }
 
 // ---------------------------------------------------------------------------
@@ -2291,23 +2558,24 @@ fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &
         "startedAt": started_ms,
         "durationMs": duration_ms,
     });
-    let path = service_home.join(".stardive").join("task-history.json");
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let dir = service_home.join(".stardive");
+    let path = dir.join("task-history.json");
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
+        return;
     }
-    let mut items: Vec<Value> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut items: Vec<Value> = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_TASK_HISTORY_BYTES => fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
     items.insert(0, entry);
     items.truncate(HISTORY_LIMIT);
-    let tmp = path.with_extension("tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(&items)
-        && fs::write(&tmp, bytes).is_ok()
-        && fs::rename(&tmp, &path).is_err()
+        && bytes.len() as u64 <= MAX_TASK_HISTORY_BYTES
     {
-        let _ = fs::remove_file(&path);
-        let _ = fs::rename(&tmp, &path);
+        let _ = atomic_write_file_no_symlink(&dir, &path, "task-history", &bytes);
     }
 }
 
@@ -2405,7 +2673,7 @@ mod tests {
         use freefall_client_core::transport::{Incoming, Transport, mem_pair};
         let (client, mut peer) = mem_pair();
         let transport = PrioritizedWsTransport::from_transport(client, BackpressureConfig::default());
-        let (error_tx, errors) = mpsc::channel();
+        let (error_tx, errors) = mpsc::sync_channel(1);
         let bridge = LiveAudioBridge {
             stream_id: "current".into(),
             sender: transport.sender(),
@@ -2429,6 +2697,67 @@ mod tests {
         assert_eq!(bytes, pcm);
         assert_eq!(bridge.seq.load(Ordering::Relaxed), 1);
         assert!(errors.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_live_is_explicitly_rejected_fail_closed_by_session_host() {
+        assert!(validate_live_speech_mode("raixis-live").is_ok());
+        let err = validate_live_speech_mode("local-live").unwrap_err();
+        assert!(err.contains("禁止"), "unexpected error: {err}");
+        assert!(validate_live_speech_mode("whisper-local").is_err());
+        assert!(validate_live_speech_mode("").is_err());
+    }
+
+    #[test]
+    fn speaker_mode_validation_matches_bridge_contract() {
+        let temp = std::env::temp_dir().join(format!("stardive-sh-spk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(temp.join(".stardive")).unwrap();
+
+        assert_eq!(validate_speaker_mode(&json!({}), &temp).unwrap(), "off");
+        assert_eq!(validate_speaker_mode(&json!({"speaker": "off"}), &temp).unwrap(), "off");
+        assert_eq!(
+            validate_speaker_mode(&json!({"speaker": "session"}), &temp).unwrap(),
+            "session"
+        );
+        assert!(validate_speaker_mode(&json!({"speaker": "invalid"}), &temp).is_err());
+        assert!(validate_speaker_mode(&json!({"speaker": 123}), &temp).is_err());
+
+        // `saved` fails closed until the profile file exists and is non-empty.
+        assert!(validate_speaker_mode(&json!({"speaker": "saved"}), &temp).is_err());
+        fs::write(temp.join(".stardive").join(WINDOWS_SPEAKER_PROFILE_FILE), b"profile").unwrap();
+        assert_eq!(
+            validate_speaker_mode(&json!({"speaker": "saved"}), &temp).unwrap(),
+            "saved"
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn shutdown_signal_propagates_out_of_nested_drain_without_deadlock() {
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<HostCmd>();
+        let flag_w = Arc::clone(&shutdown_flag);
+        let worker = thread::spawn(move || {
+            // Simulate an active inner run loop consuming HostCmd::Shutdown, then returning
+            // to the outer worker loop which checks `shutdown_flag` instead of blocking on `rx`.
+            let inner_stopped = loop {
+                match rx.try_recv() {
+                    Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                        flag_w.store(true, Ordering::Release);
+                        break true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                    Ok(_) => {}
+                }
+            };
+            assert!(inner_stopped);
+            assert!(flag_w.load(Ordering::Acquire));
+        });
+        tx.send(HostCmd::Shutdown).unwrap();
+        drop(tx);
+        worker.join().unwrap();
+        assert!(shutdown_flag.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2481,6 +2810,20 @@ mod tests {
         assert!(!mem.record_task("记住我的密码是123456"));
         assert!(mem.record_task("整理今天会议纪要"));
         assert_eq!(mem.tasks, vec!["整理今天会议纪要"]);
+
+        // Empty ciphertext is rejected cleanly without UB; empty plaintext round-trips safely.
+        assert!(dpapi_unprotect(&[]).is_err());
+        let protected_empty = dpapi_protect(&[]).unwrap();
+        assert!(dpapi_unprotect(&protected_empty).unwrap().is_empty());
+
+        // Oversized memory file is rejected cleanly.
+        let temp = std::env::temp_dir().join(format!("stardive-sh-mem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(temp.join(".stardive")).unwrap();
+        let huge = vec![0u8; MAX_DPAPI_MEMORY_BYTES as usize + 16];
+        fs::write(temp.join(".stardive").join("memory-ark.bin"), huge).unwrap();
+        assert!(load_dpapi_memory(&temp, "ark").is_err());
+        let _ = fs::remove_dir_all(&temp);
     }
 
     #[test]

@@ -20,6 +20,7 @@ printf '%s\n' "$plan" | grep -q '/mypy '
 check ci-types python
 check fmt python
 check ci-secrets gitleaks
+printf '%s\n' "$plan" | grep -q -- '--log-opts="--full-history HEAD"'
 check ci-deps 'cargo-deny python'
 check ci-workflows 'actionlint python'
 stdlib_scans='leaks conflicts'

@@ -23,9 +23,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,13 +44,22 @@ pub const OWNER_TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 pub const EXIT_WITH_APP_ENV: &str = "FREEFALL_EXIT_WITH_APP";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const KEEP_LOG_LINES: usize = 200;
+const BRAIN_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const BRAIN_LOG_BACKUPS: u8 = 2;
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 const MAX_ACTIVE_JSON_BYTES: u64 = 64 * 1024;
 const MAX_HOTFIX_FAILURES: i64 = 2;
+
+fn is_raixis_vendor(vendor: &str) -> bool {
+    let v = vendor.trim();
+    v.eq_ignore_ascii_case("raixis") || v.eq_ignore_ascii_case("raixis-realtime")
+}
 
 /// Fallback Python one-liner when `brain/boot.py` and `stardive.exe` are absent,
 /// still entering through the `stardive` `console_scripts` entry point from `pyproject.toml`.
@@ -112,10 +123,7 @@ impl BrainFingerprint {
         let ip = parse_loopback_host(&self.host)?;
         let is_official = forced_official || self.edition.trim().eq_ignore_ascii_case("official");
         let provider_spec = self.provider_spec.trim().to_string();
-        let is_raixis = provider_spec
-            .split(':')
-            .next()
-            .is_some_and(|v| v.eq_ignore_ascii_case("raixis"));
+        let is_raixis = is_raixis_vendor(provider_spec.split(':').next().unwrap_or(""));
         let base_url = if is_official || is_raixis {
             None
         } else {
@@ -300,6 +308,7 @@ pub struct BrainManager {
     probe: ProbeFn,
     command_hook: Option<CommandHook>,
     child_assign: Option<ChildAssignHook>,
+    shutting_down: Arc<AtomicBool>,
     inner: Mutex<ManagerInner>,
 }
 
@@ -316,6 +325,7 @@ impl BrainManager {
             probe: Arc::new(probe_listener),
             command_hook: None,
             child_assign: None,
+            shutting_down: Arc::new(AtomicBool::new(false)),
             inner: Mutex::new(ManagerInner {
                 running: None,
                 last_launch: None,
@@ -351,6 +361,7 @@ impl BrainManager {
             probe,
             command_hook: Some(command_hook),
             child_assign: None,
+            shutting_down: Arc::new(AtomicBool::new(false)),
             inner: Mutex::new(ManagerInner {
                 running: None,
                 last_launch: None,
@@ -433,9 +444,26 @@ impl BrainManager {
         Ok(Some(endpoint))
     }
 
+    /// Stop the currently running resident Brain (e.g. after login, logout, or API key
+    /// changes) WITHOUT latching app-exit shutdown, so the next [`Self::ensure_running`]
+    /// spawns a fresh Brain picking up the updated credentials.
+    pub fn stop_resident(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(&mut inner);
+    }
+
+    /// Lock-free shutdown request that immediately aborts any in-flight startup wait loop
+    /// without contending on `self.inner`. Call before joining `SessionHost` on app exit.
+    pub fn request_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
     /// Release the child's `stdin` write handle (signaling `FREEFALL_EXIT_WITH_APP=1` EOF),
     /// wait up to the graceful timeout, and force-kill if still alive. Idempotent.
+    /// Sets `shutting_down` BEFORE acquiring `self.inner` so any in-flight 30 s startup
+    /// wait aborts promptly instead of blocking app exit.
     pub fn shutdown(&self) {
+        self.request_shutdown();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.stop_locked(&mut inner);
     }
@@ -446,6 +474,9 @@ impl BrainManager {
         fingerprint: BrainFingerprint,
         keys: &BTreeMap<String, String>,
     ) -> Result<BrainEndpoint, String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("StarDive 正在退出，已取消启动本机服务。".into());
+        }
         let paths = self.runtime_paths()?;
         let detected_hotfix = read_active_hotfix_version(&paths.root_dir.join("brain"), &paths.patch_root);
         let (target_fp, ip) = fingerprint.normalized(self.official, detected_hotfix, keys)?;
@@ -460,6 +491,10 @@ impl BrainManager {
 
         // Fingerprint changed, hotfix changed, or previous child exited -> stop cleanly first.
         self.stop_locked(inner);
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("StarDive 正在退出，已取消启动本机服务。".into());
+        }
 
         let selected = select_port(ip, target_fp.port, self.fallback_ports, &|addr| {
             (self.probe)(addr, self.probe_timeout)
@@ -488,7 +523,8 @@ impl BrainManager {
         let pid = child.id();
         let stdin = child.stdin.take();
         let output_tail = Arc::new(Mutex::new(VecDeque::with_capacity(KEEP_LOG_LINES)));
-        let log_file = open_rotated_brain_log(&paths.log_dir);
+        let log_file = RotatingBrainLog::open(paths.log_dir.clone(), BRAIN_LOG_MAX_BYTES, BRAIN_LOG_BACKUPS)
+            .map(|log| Arc::new(Mutex::new(log)));
         let secrets = collect_redaction_secrets(keys, &token);
         let mut readers = Vec::new();
         if let Some(out) = child.stdout.take() {
@@ -532,6 +568,10 @@ impl BrainManager {
 
         let deadline = Instant::now() + self.start_timeout;
         loop {
+            if self.shutting_down.load(Ordering::Acquire) {
+                stop_running(running, Duration::from_millis(500));
+                return Err("StarDive 正在退出，已停止本机服务。".into());
+            }
             if let Ok(Some(status)) = running.child.try_wait() {
                 let tail = format_tail(&running.output_tail);
                 stop_running(running, self.graceful_stop_timeout);
@@ -543,6 +583,10 @@ impl BrainManager {
                 ));
             }
             if tcp_listening(selected.addr) {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    stop_running(running, Duration::from_millis(500));
+                    return Err("StarDive 正在退出，已停止本机服务。".into());
+                }
                 inner.running = Some(running);
                 inner.last_launch = Some((target_fp, keys.clone()));
                 inner.active_hotfix_epoch = inner.hotfix_epoch;
@@ -1006,7 +1050,7 @@ pub fn build_child_env(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let is_raixis = vendor == "raixis";
+        let is_raixis = is_raixis_vendor(&vendor);
         if !is_raixis {
             let mut key_names = Vec::new();
             for (k, v) in keys {
@@ -1163,29 +1207,220 @@ pub fn read_active_hotfix_version(brain_dir: &Path, patch_root: &Path) -> Option
     Some(patch_version.to_string())
 }
 
-fn open_rotated_brain_log(log_dir: &Path) -> Option<Arc<Mutex<File>>> {
-    if std::fs::create_dir_all(log_dir).is_err() {
-        return None;
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+}
+
+const BRAIN_LOG_ROTATE_COOLDOWN: Duration = Duration::from_secs(5);
+const BRAIN_LOG_ROTATE_RETRY_BYTES: u64 = 64 * 1024;
+
+struct RotatingBrainLog {
+    log_dir: PathBuf,
+    max_bytes: u64,
+    backups: u8,
+    file: Option<File>,
+    written_bytes: u64,
+    next_rotate_retry_at: Option<Instant>,
+    next_rotate_retry_bytes: u64,
+    suppressed_lines: u64,
+    #[cfg(test)]
+    rotate_attempts: u64,
+    #[cfg(test)]
+    fail_rotate_for_test: bool,
+}
+
+impl RotatingBrainLog {
+    fn open(log_dir: PathBuf, max_bytes: u64, backups: u8) -> Option<Self> {
+        Self::open_at(log_dir, max_bytes, backups, Instant::now(), false)
     }
-    let primary = log_dir.join("stardive-brain.log");
-    let backup = |n: u8| log_dir.join(format!("stardive-brain.{n}.log"));
-    let _ = std::fs::remove_file(backup(3));
-    for n in (1..=2).rev() {
-        let src = backup(n);
-        if src.exists() {
-            let _ = std::fs::rename(src, backup(n + 1));
+
+    fn open_at(
+        log_dir: PathBuf,
+        max_bytes: u64,
+        backups: u8,
+        now: Instant,
+        fail_rotate_for_test: bool,
+    ) -> Option<Self> {
+        if is_symlink_or_reparse(&log_dir) {
+            return None;
+        }
+        if std::fs::create_dir_all(&log_dir).is_err() || is_symlink_or_reparse(&log_dir) {
+            return None;
+        }
+        let capped = max_bytes.max(1024);
+        #[cfg(not(test))]
+        let _ = fail_rotate_for_test;
+        let mut this = Self {
+            log_dir,
+            max_bytes: capped,
+            backups,
+            file: None,
+            written_bytes: 0,
+            next_rotate_retry_at: None,
+            next_rotate_retry_bytes: capped,
+            suppressed_lines: 0,
+            #[cfg(test)]
+            rotate_attempts: 0,
+            #[cfg(test)]
+            fail_rotate_for_test,
+        };
+        if !this.rotate_and_reopen(true, now) {
+            return None;
+        }
+        Some(this)
+    }
+
+    fn primary_path(&self) -> PathBuf {
+        self.log_dir.join("stardive-brain.log")
+    }
+
+    fn backup_path(&self, n: u8) -> PathBuf {
+        self.log_dir.join(format!("stardive-brain.{n}.log"))
+    }
+
+    fn rotate_and_reopen(&mut self, startup: bool, now: Instant) -> bool {
+        #[cfg(test)]
+        {
+            self.rotate_attempts = self.rotate_attempts.saturating_add(1);
+        }
+        self.file = None;
+        if is_symlink_or_reparse(&self.log_dir) {
+            return false;
+        }
+        let primary = self.primary_path();
+        if is_symlink_or_reparse(&primary) {
+            return false;
+        }
+        for n in 1..=self.backups.saturating_add(1) {
+            if is_symlink_or_reparse(&self.backup_path(n)) {
+                return false;
+            }
+        }
+        // Clean up any legacy `.3.log` or excess backup beyond `self.backups`.
+        let excess = self.backup_path(self.backups.saturating_add(1));
+        if excess.exists() && !is_symlink_or_reparse(&excess) {
+            let _ = std::fs::remove_file(&excess);
+        }
+        let oldest = self.backup_path(self.backups);
+        if self.backups > 0 && oldest.exists() && !is_symlink_or_reparse(&oldest) {
+            let _ = std::fs::remove_file(&oldest);
+        }
+        for n in (1..self.backups).rev() {
+            let src = self.backup_path(n);
+            let dst = self.backup_path(n + 1);
+            if src.exists() && !is_symlink_or_reparse(&src) && !is_symlink_or_reparse(&dst) {
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+        let mut rotated = true;
+        if primary.exists() {
+            #[cfg(test)]
+            let forced_fail = self.fail_rotate_for_test;
+            #[cfg(not(test))]
+            let forced_fail = false;
+            if forced_fail {
+                rotated = false;
+            } else if self.backups > 0 {
+                let dst = self.backup_path(1);
+                if is_symlink_or_reparse(&dst) {
+                    return false;
+                }
+                if std::fs::rename(&primary, &dst).is_err() {
+                    rotated = false;
+                }
+            } else if std::fs::remove_file(&primary).is_err() {
+                rotated = false;
+            }
+        }
+        if is_symlink_or_reparse(&primary) {
+            return false;
+        }
+        let existing_len = std::fs::symlink_metadata(&primary).map(|m| m.len()).unwrap_or(0);
+        // On startup, if rotation failed (e.g. `.1.log` briefly locked by AV/diagnostic report),
+        // preserve the previous crash log by appending unless it already exceeds `max_bytes`.
+        let should_truncate = rotated || (startup && existing_len > self.max_bytes);
+        let opened = if should_truncate {
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&primary)
+        } else {
+            OpenOptions::new().create(true).append(true).open(&primary)
+        };
+        match opened {
+            Ok(mut file) => {
+                self.written_bytes = if should_truncate {
+                    0
+                } else {
+                    file.metadata().map(|m| m.len()).unwrap_or(existing_len)
+                };
+                if should_truncate {
+                    self.next_rotate_retry_at = None;
+                    self.next_rotate_retry_bytes = self.max_bytes;
+                    let suppressed = std::mem::take(&mut self.suppressed_lines);
+                    if suppressed > 0 {
+                        let note = format!("[stardive] log rotation recovered after suppressing {suppressed} line(s)");
+                        if writeln!(file, "{note}").is_ok() {
+                            self.written_bytes =
+                                self.written_bytes.saturating_add((note.len() as u64).saturating_add(1));
+                        }
+                    }
+                } else if !startup || self.written_bytes >= self.max_bytes {
+                    self.next_rotate_retry_at = Some(now + BRAIN_LOG_ROTATE_COOLDOWN);
+                    self.next_rotate_retry_bytes = self.written_bytes.saturating_add(BRAIN_LOG_ROTATE_RETRY_BYTES);
+                } else {
+                    self.next_rotate_retry_at = None;
+                    self.next_rotate_retry_bytes = self.max_bytes;
+                }
+                self.file = Some(file);
+                true
+            }
+            Err(_) => {
+                self.next_rotate_retry_at = Some(now + BRAIN_LOG_ROTATE_COOLDOWN);
+                self.next_rotate_retry_bytes = self.written_bytes.saturating_add(BRAIN_LOG_ROTATE_RETRY_BYTES);
+                false
+            }
         }
     }
-    if primary.exists() {
-        let _ = std::fs::rename(&primary, backup(1));
+
+    fn write_line(&mut self, line: &str) {
+        self.write_line_at(line, Instant::now());
     }
-    OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&primary)
-        .ok()
-        .map(|f| Arc::new(Mutex::new(f)))
+
+    fn write_line_at(&mut self, line: &str, now: Instant) {
+        let incoming = (line.len() as u64).saturating_add(1);
+        let hard_cap = self.max_bytes.saturating_mul(2);
+        if self.written_bytes > 0 && self.written_bytes.saturating_add(incoming) > self.max_bytes {
+            let cooldown_ready = match self.next_rotate_retry_at {
+                None => true,
+                Some(retry_at) => {
+                    now >= retry_at || self.written_bytes.saturating_add(incoming) >= self.next_rotate_retry_bytes
+                }
+            };
+            if cooldown_ready {
+                let _ = self.rotate_and_reopen(false, now);
+            }
+        }
+        if self.written_bytes.saturating_add(incoming) > hard_cap {
+            if self.suppressed_lines == 0
+                && let Some(ref mut file) = self.file
+            {
+                let _ = writeln!(
+                    file,
+                    "[stardive] log rotation blocked; pausing writes at hard cap until file unlocks"
+                );
+            }
+            self.suppressed_lines = self.suppressed_lines.saturating_add(1);
+            return;
+        }
+        if let Some(ref mut file) = self.file
+            && writeln!(file, "{line}").is_ok()
+        {
+            self.written_bytes = self.written_bytes.saturating_add(incoming);
+        }
+    }
 }
 
 fn collect_redaction_secrets(keys: &BTreeMap<String, String>, owner_token: &str) -> Vec<String> {
@@ -1198,33 +1433,260 @@ fn collect_redaction_secrets(keys: &BTreeMap<String, String>, owner_token: &str)
     secrets
 }
 
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=' | b'~')
+}
+
+fn is_b64url_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 7 <= bytes.len()
+            && &lbytes[i..i + 6] == b"bearer"
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i + 6].is_ascii_whitespace()
+        {
+            let mut j = i + 6;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let tok_start = j;
+            while j < bytes.len() && is_token_char(bytes[j]) {
+                j += 1;
+            }
+            if j.saturating_sub(tok_start) >= 8 && &input[tok_start..j] != "[redacted]" {
+                out.push_str(&input[i..tok_start]);
+                out.push_str("[redacted]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_jwt_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"eyJ" && (i == 0 || !is_b64url_char(bytes[i - 1])) {
+            let mut j = i;
+            let mut dots = 0usize;
+            let mut seg_len = 0usize;
+            let mut valid = true;
+            while j < bytes.len() {
+                if bytes[j] == b'.' {
+                    if seg_len < 4 {
+                        valid = false;
+                        break;
+                    }
+                    dots += 1;
+                    seg_len = 0;
+                    j += 1;
+                } else if is_b64url_char(bytes[j]) {
+                    seg_len += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if valid && dots == 2 && seg_len >= 4 && j - i >= 20 {
+                out.push_str("[redacted]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_sk_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 3 <= bytes.len()
+            && &bytes[i..i + 3] == b"sk-"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-')) {
+                j += 1;
+            }
+            if j - (i + 3) >= 8 {
+                out.push_str("[redacted]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    const KEYS: [&str; 9] = [
+        "refresh_token",
+        "access_token",
+        "owner_token",
+        "owner_proof",
+        "private_key",
+        "secret_key",
+        "api_key",
+        "apikey",
+        "authorization",
+    ];
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched: Option<usize> = None;
+        if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            for key in KEYS {
+                let klen = key.len();
+                if i + klen <= lbytes.len() && &lbytes[i..i + klen] == key.as_bytes() {
+                    matched = Some(klen);
+                    break;
+                }
+            }
+        }
+        if let Some(klen) = matched {
+            let mut j = i + klen;
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                let val_start = j;
+                if let Some(q) = quote {
+                    while j < bytes.len() && bytes[j] != q {
+                        j += 1;
+                    }
+                } else {
+                    while j < bytes.len()
+                        && !bytes[j].is_ascii_whitespace()
+                        && !matches!(bytes[j], b',' | b';' | b'}' | b']' | b')' | b'&')
+                    {
+                        j += 1;
+                    }
+                }
+                if j > val_start && &input[val_start..j] != "[redacted]" {
+                    out.push_str(&input[i..val_start]);
+                    out.push_str("[redacted]");
+                    if let Some(q) = quote
+                        && j < bytes.len()
+                        && bytes[j] == q
+                    {
+                        out.push(q as char);
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn redact_line(mut line: String, secrets: &[String]) -> String {
     for secret in secrets {
         if line.contains(secret.as_str()) {
             line = line.replace(secret.as_str(), "[redacted]");
         }
     }
-    line
+    line = redact_bearer_tokens(&line);
+    line = redact_jwt_tokens(&line);
+    line = redact_sk_keys(&line);
+    redact_kv_secrets(&line)
+}
+
+/// Read one newline-delimited record while capping buffered memory at `max_bytes`
+/// per line (streaming and discarding any excess bytes up to `\n`).
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize, buf: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if saw_any { Some(truncated) } else { None });
+        }
+        saw_any = true;
+        let nl = chunk.iter().position(|&b| b == b'\n');
+        let take_end = nl.map_or(chunk.len(), |pos| pos + 1);
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining > 0 {
+            let copy_len = take_end.min(remaining);
+            buf.extend_from_slice(&chunk[..copy_len]);
+            if copy_len < take_end && !(copy_len + 1 == take_end && nl.is_some()) {
+                truncated = true;
+            }
+        } else if !(take_end == 1 && nl == Some(0)) {
+            truncated = true;
+        }
+        reader.consume(take_end);
+        if nl.is_some() {
+            return Ok(Some(truncated));
+        }
+    }
 }
 
 fn spawn_log_reader(
     thread_name: &'static str,
     stream: impl Read + Send + 'static,
     tail: Arc<Mutex<VecDeque<String>>>,
-    log_file: Option<Arc<Mutex<File>>>,
+    log_file: Option<Arc<Mutex<RotatingBrainLog>>>,
     secrets: Vec<String>,
 ) -> JoinHandle<()> {
     let spawn = std::thread::Builder::new().name(thread_name.into()).spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
-        while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
-            let raw = String::from_utf8_lossy(&buf).trim_end().to_string();
+        while let Ok(Some(truncated)) = read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES, &mut buf) {
+            let mut raw = String::from_utf8_lossy(&buf).trim_end().to_string();
             buf.clear();
+            if truncated {
+                raw.push_str(" [truncated]");
+            }
             let clean = redact_line(raw, &secrets);
             if let Some(file) = &log_file
                 && let Ok(mut guard) = file.lock()
             {
-                let _ = writeln!(guard, "{clean}");
+                guard.write_line(&clean);
             }
             if let Ok(mut lines) = tail.lock() {
                 if lines.len() >= KEEP_LOG_LINES {
@@ -1963,5 +2425,200 @@ mod tests {
             format_ws_url(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8766)),
             "ws://[::1]:8766/v1/session"
         );
+    }
+
+    #[test]
+    fn raixis_realtime_is_treated_as_raixis_and_strips_third_party_keys_and_base_url() {
+        let (tmp, paths) = temp_runtime("raixis-rt");
+        let mut fp = BrainFingerprint::new("raixis-realtime:qwen3.8-omni-flash-realtime", false);
+        fp.base_url = Some("https://override.example/v1".into());
+        let mut keys = BTreeMap::new();
+        keys.insert("OPENAI_API_KEY".into(), ["sk", "-synthetic-ignored-key-1234"].concat());
+
+        let (norm, _) = fp.normalized(false, None, &keys).unwrap();
+        assert!(norm.base_url.is_none());
+        assert!(norm.keys_digest.is_none());
+
+        let token = generate_owner_token().unwrap();
+        let env = build_child_env(&[], &paths, &norm, &token, &keys, false);
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        assert!(!env.contains_key("FREEFALL_APP_BASE_URLS"));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn log_redaction_and_bounded_rotation_scrub_tokens_and_limit_size() {
+        let bearer_val = ["tok", "_bearer_secret_value_998877"].concat();
+        let jwt_val = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.",
+            "eyJ",
+            "zdWIiOiIxMjM0NTY3ODkwIn0.",
+            "signature123456",
+        ]
+        .concat();
+        let sk_val = ["sk", "-syntheticTestKey12345678"].concat();
+        let ref_val = ["ref", "_secret_token_alpha999"].concat();
+        let acc_val = ["acc", "_secret_token_beta888"].concat();
+        let own_val = ["own", "_secret_token_gamma777"].concat();
+
+        let line = format!(
+            "Authorization: Bearer {bearer_val} jwt={jwt_val} key={sk_val} \
+             refresh_token={ref_val} \"access_token\": \"{acc_val}\" owner_token={own_val}"
+        );
+        let clean = redact_line(line, &[]);
+        for secret in [&bearer_val, &jwt_val, &sk_val, &ref_val, &acc_val, &own_val] {
+            assert!(!clean.contains(secret), "secret leaked in redacted line: {clean}");
+        }
+        assert!(clean.contains("[redacted]"));
+
+        // Single-line 16 KiB truncation discards overflow without growing buffer.
+        let huge = format!("{}\nnext\n", "A".repeat(MAX_LOG_LINE_BYTES + 2048));
+        let mut cursor = std::io::Cursor::new(huge.into_bytes());
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut cursor, MAX_LOG_LINE_BYTES, &mut buf).unwrap(),
+            Some(true)
+        );
+        assert_eq!(buf.len(), MAX_LOG_LINE_BYTES);
+        assert_eq!(
+            read_bounded_line(&mut cursor, MAX_LOG_LINE_BYTES, &mut buf).unwrap(),
+            Some(false)
+        );
+        assert_eq!(buf, b"next\n");
+
+        // Runtime rolling rotation caps active file and retains at most 2 backups.
+        let (tmp, paths) = temp_runtime("log-rotate");
+        let mut log = RotatingBrainLog::open(paths.log_dir.clone(), 1024, BRAIN_LOG_BACKUPS).unwrap();
+        for i in 0..40 {
+            log.write_line(&format!("line-{i:02}-{}", "X".repeat(120)));
+        }
+        drop(log);
+        assert!(paths.log_dir.join("stardive-brain.log").is_file());
+        assert!(paths.log_dir.join("stardive-brain.1.log").is_file());
+        assert!(paths.log_dir.join("stardive-brain.2.log").is_file());
+        assert!(!paths.log_dir.join("stardive-brain.3.log").exists());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn rotating_log_cooldown_hard_cap_and_startup_crash_preservation() {
+        // 1. Startup with rotation failure preserves crash log <= max_bytes via append.
+        let (tmp, paths) = temp_runtime("log-startup-keep");
+        std::fs::create_dir_all(&paths.log_dir).unwrap();
+        let primary = paths.log_dir.join("stardive-brain.log");
+        std::fs::write(&primary, "previous crash traceback\n").unwrap();
+        let t0 = Instant::now();
+        let mut log = RotatingBrainLog::open_at(paths.log_dir.clone(), 1024, BRAIN_LOG_BACKUPS, t0, true).unwrap();
+        log.write_line_at("fresh startup line", t0);
+        drop(log);
+        let content = std::fs::read_to_string(&primary).unwrap();
+        assert!(content.contains("previous crash traceback"));
+        assert!(content.contains("fresh startup line"));
+
+        // Startup with rotation failure truncates only when existing file already exceeds max_bytes.
+        std::fs::write(&primary, "Z".repeat(2048)).unwrap();
+        let mut log = RotatingBrainLog::open_at(paths.log_dir.clone(), 1024, BRAIN_LOG_BACKUPS, t0, true).unwrap();
+        log.write_line_at("after oversized startup", t0);
+        drop(log);
+        let content = std::fs::read_to_string(&primary).unwrap();
+        assert!(!content.contains("ZZZZZZZZ"));
+        assert!(content.contains("after oversized startup"));
+
+        // 2. Runtime rotation failure cools down (no per-line retry storm), pauses at 2 * max_bytes,
+        //    and recovers once unlocked after cooldown.
+        let _ = std::fs::remove_file(&primary);
+        let mut log = RotatingBrainLog::open_at(paths.log_dir.clone(), 1024, BRAIN_LOG_BACKUPS, t0, true).unwrap();
+        assert_eq!(log.rotate_attempts, 1);
+        for i in 0..40 {
+            log.write_line_at(&format!("burst-{i:02}-{}", "Y".repeat(120)), t0);
+        }
+        // Only one runtime rotation attempt (plus initial open) within the 5 s cooldown window.
+        assert_eq!(log.rotate_attempts, 2);
+        assert!(log.suppressed_lines > 0);
+        let capped_len = std::fs::metadata(&primary).unwrap().len();
+        assert!(
+            capped_len <= 1024 * 2 + 128,
+            "log grew past hard cap while rotation was locked: {capped_len}"
+        );
+
+        // Once unlocked and cooldown expires, rotation recovers and logs suppressed count.
+        log.fail_rotate_for_test = false;
+        let t1 = t0 + BRAIN_LOG_ROTATE_COOLDOWN + Duration::from_millis(10);
+        log.write_line_at("recovered-after-unlock", t1);
+        assert_eq!(log.rotate_attempts, 3);
+        assert_eq!(log.suppressed_lines, 0);
+        drop(log);
+        let recovered = std::fs::read_to_string(&primary).unwrap();
+        assert!(recovered.contains("log rotation recovered after suppressing"));
+        assert!(recovered.contains("recovered-after-unlock"));
+        assert!(paths.log_dir.join("stardive-brain.1.log").is_file());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn shutdown_cancels_startup_wait_promptly() {
+        let (tmp, paths) = temp_runtime("shutdown-abort");
+        let port = allocate_free_port_range(2);
+        // Hook spawns a process that never listens on `port`, simulating a slow/stalled Brain boot.
+        let hook: CommandHook = Arc::new(|_, _, _, _, _, _| {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .creation_flags(CREATE_NO_WINDOW);
+            Ok(cmd)
+        });
+        let mgr = Arc::new(BrainManager::for_test(
+            false,
+            paths,
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            Arc::new(|_, _| PortListener::Nothing),
+            hook,
+        ));
+        let mgr_bg = Arc::clone(&mgr);
+        let starter = std::thread::spawn(move || {
+            let mut fp = BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false);
+            fp.port = port;
+            mgr_bg.ensure_running(fp)
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        let t0 = Instant::now();
+        mgr.shutdown();
+        let res = starter.join().unwrap();
+        assert!(res.is_err());
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "shutdown blocked for {:?} waiting on startup loop",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn stop_resident_does_not_latch_permanent_shutdown() {
+        let (tmp, paths) = temp_runtime("stop-resident");
+        let hook: CommandHook = Arc::new(|_, _, _, _, _, _| Err("spawn-hook-reached".into()));
+        let mgr = BrainManager::for_test(
+            false,
+            paths,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            Arc::new(|_, _| PortListener::Nothing),
+            hook,
+        );
+        mgr.stop_resident();
+        // After stop_resident() (e.g. login/logout/key update), ensure_running still attempts spawn.
+        let err = mgr
+            .ensure_running(BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false))
+            .unwrap_err();
+        assert_eq!(err, "spawn-hook-reached");
+
+        // After permanent shutdown(), ensure_running refuses immediately without invoking spawn.
+        mgr.shutdown();
+        let err = mgr
+            .ensure_running(BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false))
+            .unwrap_err();
+        assert!(err.contains("正在退出"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }
