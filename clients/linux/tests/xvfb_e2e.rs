@@ -220,6 +220,7 @@ fn xvfb_end_to_end() {
             .arg(root.join("clients/scripts/fake_brain.py"))
             .args(["--provider", "fake:scripted", "--data-dir"])
             .arg(&data)
+            .env("HOME", &data)
             .env("FREEFALL_FAKE_SCRIPT_FILE", &script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -263,6 +264,7 @@ fn xvfb_end_to_end() {
         wait_for("the scripted AT-SPI press", || {
             status("FREEFALL_FIXTURE_STATUS")["pressed"] == 2
         });
+        assert_eq!(status("FREEFALL_OTHER_STATUS")["pressed"], 0);
         assert_eq!(
             x.pointer().unwrap(),
             pointer_before,

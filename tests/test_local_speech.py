@@ -562,13 +562,31 @@ def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
     for name, content in files.items():
         (seed / name).write_bytes(content)
 
+    # Supply both required VAD files locally. A missing cache entry must not
+    # silently turn this offline packaging test into a model download.
+    from freefall.audio import speaker_embedding
+
+    vad = {speaker_embedding.FIRERED: b"offline-vad", speaker_embedding.CMVN: b"{}"}
+    vad_cache = cache / "models" / speaker_embedding.BUNDLED_FIRERED_DIR
+    vad_cache.mkdir()
+    for name, content in vad.items():
+        digest = hashlib.sha256(content).hexdigest()
+        monkeypatch.setitem(speaker_embedding.MODELS, name, (digest, "https://example.invalid/" + name))
+        (vad_cache / name).write_bytes(content)
+    monkeypatch.setattr(speaker_embedding, "model_urls", lambda name: pytest.fail(f"unexpected download: {name}"))
+
     brain = tmp_path / "StarDive.app" / "Contents" / "Resources" / "brain"
     brain.mkdir(parents=True)
     report = tmp_path / "models.json"
     args = ["stage-models", "--brain", str(brain), "--cache", str(cache), "--report", str(report)]
     assert dmg_brain.main(args) == 0
     rows = json.loads(report.read_text(encoding="utf-8"))
-    speech_rows = [row for row in rows if row["spec"] == SPEC]
-    assert len(speech_rows) == 1
+    assert [row["spec"] for row in rows] == [SPEC, "firered-vad:v1"]
+    assert rows[1]["folder"] == speaker_embedding.BUNDLED_FIRERED_DIR
+    assert rows[1]["files"] == [
+        {"name": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        for name, content in vad.items()
+    ]
+    assert all((brain / "models" / rows[1]["folder"] / name).read_bytes() == data for name, data in vad.items())
     dest = brain / "models" / bundled_model.folder
     assert all((dest / name).read_bytes() == content for name, content in files.items())

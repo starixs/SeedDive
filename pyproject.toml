@@ -115,9 +115,10 @@ local-stt = [
   "tqdm==4.70.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
   "truststore==0.10.5; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
 ]
-# coverage: the CI gate's coverage floor (make ci-python); no dependencies of its own.
+# Python 3.11 needs the last supported NumPy series. The default test suite
+# exercises speaker verification even without the optional speech models.
 dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", "pygments==2.21.0",
-       "coverage==7.18.0"]
+       "coverage==7.18.0", "numpy==2.4.6; python_version == '3.11'", "numpy==2.5.5; python_version >= '3.12'"]
 
 [project.scripts]
 stardive = "freefall.cli:main"

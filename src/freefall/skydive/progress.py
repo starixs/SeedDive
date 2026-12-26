@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from .dsl import ActionCommand
-from .vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
+from .vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TILE_GRID_ROWS, TileDiffDetector
 
 AVOID_RADIUS_PX = 16
 AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
@@ -41,6 +41,7 @@ _PURE_OBSERVE_VERBS = frozenset({"inspect", "load_history"})
 DEFAULT_STALL_LIMIT = 5.0
 DEFAULT_WATCHDOG_THRESHOLD = 3.0
 DEFAULT_MAX_PRODUCTIVE_SCROLLS = 12
+_SCROLLS_WITHOUT_MOTION_PROOF = 6
 DEFAULT_MAX_CONSECUTIVE_OBS = 2
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 
@@ -200,6 +201,35 @@ def _screen_changed(
     if before_jpeg is None or after_jpeg is None:
         return False
     return before_jpeg != after_jpeg
+
+
+def _scroll_displaced(before: bytes | None, after: bytes | None, delta: tuple[int, int]) -> bool:
+    """Check whether content moved along the requested axis using the existing tile grids."""
+    if before is None or after is None or not any(delta):
+        return False
+    dx, dy = delta
+    vertical = abs(dy) >= abs(dx)
+
+    def profile(grid: bytes) -> list[int]:
+        if vertical:
+            return [sum(grid[i : i + TILE_GRID_COLS]) for i in range(0, TILE_GRID_LUMA_BYTES, TILE_GRID_COLS)]
+        return [sum(grid[i::TILE_GRID_COLS]) for i in range(TILE_GRID_COLS)]
+
+    a, b = profile(before), profile(after)
+    if (dy if vertical else dx) < 0:
+        a, b = b, a
+    length = TILE_GRID_ROWS if vertical else TILE_GRID_COLS
+    error = sum(abs(x - y) for x, y in zip(a, b))
+    if not error:
+        return False
+    # Require at least half the viewport to overlap and a twofold reduction
+    # in mean error after translation. A whole-screen repaint alone is not
+    # evidence that scrolling advanced through a document.
+    for shift in range(1, length // 2 + 1):
+        shifted = sum(abs(x - y) for x, y in zip(a[shift:], b))
+        if 2 * shifted * length <= error * (length - shift):
+            return True
+    return False
 
 
 def _fine_frame_hash(jpeg: bytes | None) -> str:
@@ -620,6 +650,11 @@ class TaskProgress:
             self.stall_reason = ""
             progressed = True
         else:
+            check_scroll = (
+                self.scrolls > _SCROLLS_WITHOUT_MOTION_PROOF and norm_verbs == ("scroll",) and not novel_note_written
+            )
+            if check_scroll:
+                before_luma = _resolve_luma(before_jpeg, before_luma)
             coarse_changed = _screen_changed(
                 before_jpeg,
                 after_jpeg,
@@ -644,7 +679,14 @@ class TaskProgress:
                 stall_delta = 1.5
                 self.stall_score += stall_delta
                 self.stall_reason = "scroll_no_displacement"
-            elif self.scrolls > self.max_productive_scrolls and not novel_note_written:
+            elif not novel_note_written and (
+                self.scrolls > self.max_productive_scrolls
+                or (
+                    check_scroll
+                    and not page_changed
+                    and not _scroll_displaced(before_luma, resolved_after_luma, self.last_delta)
+                )
+            ):
                 # Anti-pseudo-progress Defense A: bounded cap on monotonic infinite scrolling.
                 stall_delta = 1.0
                 self.stall_score += stall_delta

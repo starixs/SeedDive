@@ -520,7 +520,7 @@ def test_pure_voice_checkpoint_resume_via_click_and_spoken_continue_without_asr(
     asyncio.run(run())
 
 
-def test_mid_task_transient_ws_retry_and_checkpoint_fallback_vs_permanent_44xx(monkeypatch):
+def test_mid_task_transient_ws_retry_and_checkpoint_fallback_vs_permanent_44xx(monkeypatch, caplog):
     """Hosted mid-task retries up to 2 transient WS drops/timeouts, never retries 4402, and checkpoints on exhaustion."""
     from websockets.exceptions import ConnectionClosedError
     from websockets.frames import Close
@@ -623,6 +623,9 @@ def test_mid_task_transient_ws_retry_and_checkpoint_fallback_vs_permanent_44xx(m
         )
 
     asyncio.run(run())
+    assert "qwen_direct_ws_retry" in caplog.text and "qwen_direct_turn_error" in caplog.text
+    for reason in ("net blip", "server hiccup", "blip1", "blip2", "blip3"):
+        assert reason not in caplog.text
 
 
 def test_input_takeover_pauses_goal_for_resume_while_escape_hard_cancels(monkeypatch):
@@ -962,7 +965,12 @@ def test_completed_short_command_not_cancelled_by_short_noise_during_final_verif
                 await asyncio.sleep(0)
 
             # First command's inference finishes -> must NOT be cancelled by the 100ms noise
+            assert lock.state.status == "verifying" and first.permit is None
             release.set()
+            # The five noise packets arrived during verification. Drain that
+            # handoff before advancing the simulated mic by another 600 ms.
+            await agent.duplex.events.join()
+            assert first.permit is not None
             await mic.feed(30, SILENCE)
             await until(lambda: agent.turn and agent.turn.done())
             await agent.duplex.events.join()

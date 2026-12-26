@@ -8,6 +8,7 @@ import json
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_text, memory_hint
 
+from brain_host import as_brain_host
 from test_server import ack, client, send, until
 
 
@@ -330,18 +331,39 @@ def test_reactivation_keeps_the_original_origin(monkeypatch):
     asyncio.run(run())
 
 
-def test_insert_limit_matches_the_app():
+def test_insert_limit_matches_the_app(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     # The app caps Insert at 2000 Unicode scalars (Python code points): exactly
     # that is accepted, one more is refused.
     thumb = "\U0001f44d\U0001f3fd"  # 1 grapheme, 2 code points
     assert len(insert_text(thumb * 1000)) == 2000
 
     async def run():
-        async with client() as (ws, s):
+        async with client(platform="macos") as (ws, s):
             await send(ws, "answer.insert", text=thumb * 1000 + "x")
             await until(ws, "error", code="bad_event")
             await send(ws, "answer.insert", text=thumb * 1000)
             c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c)
+            assert await s.job == [c["line"] + " (ok)"]
+
+    asyncio.run(run())
+
+
+def test_windows_insert_respects_the_stricter_drive_limit(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    thumb = "\U0001f44d\U0001f3fd"
+
+    async def run():
+        async with client(platform="windows") as (ws, s):
+            serial = s.serial
+            await send(ws, "answer.insert", text=thumb * 500 + "x")
+            await until(ws, "error", code="insert")
+            assert await s.job == ["type (1001 characters) (refused: too long for Windows Drive)"]
+            assert s.serial == serial
+            await send(ws, "answer.insert", text=thumb * 500)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'type "' + thumb * 500 + '"'
             await ack(ws, c)
             assert await s.job == [c["line"] + " (ok)"]
 

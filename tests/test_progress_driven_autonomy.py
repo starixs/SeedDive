@@ -313,21 +313,41 @@ def test_empty_ab_oscillation_keeps_watchdog_full_screen_then_halts_early(monkey
 # ---------------------------------------------------------------------------
 
 
-def test_anti_pseudo_progress_monotonic_scroll_decay_halts_infinite_feed(monkeypatch):
+@pytest.mark.parametrize("moving", [False, True], ids=["repaint", "translated"])
+def test_anti_pseudo_progress_monotonic_scroll_decay_halts_infinite_feed(monkeypatch, moving):
+    from random import Random
+
     brain_host.as_brain_host(monkeypatch, "macos")
 
+    # In the scrolling feed, the same content moves up by 25 px (two
+    # grid rows) per step. The original fixture just repaints the screen.
+    bands = Random(17).sample(range(256), 48)
+
+    def image(step):
+        if not moving:
+            return _distinct_jpeg(step)
+        page = Image.new("RGB", (640, 400))
+        draw = ImageDraw.Draw(page)
+        for i, shade in enumerate(bands[step : step + 16]):
+            draw.rectangle((0, i * 25, 639, i * 25 + 24), fill=(shade,) * 3)
+        out = BytesIO()
+        page.save(out, format="JPEG", quality=80)
+        return out.getvalue()
+
     async def run():
-        # Every scroll produces a brand new distinct screen (simulating infinite feed)
-        ws = _SteppingWS(lambda step, _line: _distinct_jpeg(step))
+        ws = _SteppingWS(lambda step, _line: image(step))
         s = _new_session(ws)
+        if moving:
+            s.media(HEADER.pack(1, 2.0, 2) + image(0))
         adapter = _ScriptedAdapter(["scroll 500 500 0 360\n"] * 25)
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=64, stall_limit=5.0, milestone_interval=0)
         await agent.start()
         try:
             await agent._run_utterance(None, "往下找目标条目", text_input=True)
-            # 12 productive scrolls plus 5 stalled steps. The watchdog gets a full view before pausing.
-            assert len(adapter.seen_texts) == 17
-            assert adapter.seen_tiers[15] == "inspect"
+            # Keep both budgets and the watchdog inspection before pausing.
+            expected = 17 if moving else 11
+            assert len(adapter.seen_texts) == expected
+            assert adapter.seen_tiers[expected - 2] == "inspect"
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in t and "连续滚动" in t for t in adapter.seen_texts)
             say_msgs = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
@@ -336,6 +356,33 @@ def test_anti_pseudo_progress_monotonic_scroll_decay_halts_infinite_feed(monkeyp
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("dx,dy", [(0, 240), (0, -240), (240, 0), (-240, 0)])
+def test_scroll_budget_requires_displacement_but_remains_bounded(dx, dy):
+    from random import Random
+
+    action = ActionCommand("scroll", {"x": 500, "y": 500, "dx": dx, "dy": dy})
+    bands = Random(17).sample(range(256), 72)
+
+    def grid(step):
+        # Move the same document content against the requested scroll.
+        delta = step * (1 if dx + dy > 0 else -1)
+        return bytes(bands[20 + (x if dx else y) + delta] for y in range(32) for x in range(32))
+
+    def advance(progress, before, after):
+        progress.observe(action, b"", frame_luma=before)
+        return progress.evaluate_step(verbs=["scroll"], before_luma=before, after_luma=after)
+
+    moving, repainting = TaskProgress(), TaskProgress()
+    for i in range(11):
+        moved = advance(moving, grid(i), grid(i + 1))
+        assert moved.stall_score == 0 and not moved.should_halt
+        repaint = advance(repainting, bytes([12 * i]) * 1024, bytes([12 * (i + 1)]) * 1024)
+    assert repaint.should_halt and repainting.stall_reason == "scroll_no_progress"
+    for i in range(11, 17):
+        moved = advance(moving, grid(i), grid(i + 1))
+    assert moved.should_halt and moving.stall_reason == "scroll_no_progress"
 
 
 def test_anti_pseudo_progress_duplicate_and_pure_internal_note_loop_halts():
@@ -355,7 +402,8 @@ def test_anti_pseudo_progress_duplicate_and_pure_internal_note_loop_halts():
     assert v3.progressed is False and v3.stall_score == pytest.approx(3.0)
     assert "[Watchdog]" in v3.watchdog_hint and "笔记" in v3.watchdog_hint
 
-    progress.evaluate_step(verbs=["note"], novel_note_written=False)
+    v4 = progress.evaluate_step(verbs=["note"], novel_note_written=False)
+    assert not v4.should_halt and v4.stall_score == pytest.approx(4.5)
     v5 = progress.evaluate_step(verbs=["note"], novel_note_written=False)
     assert v5.should_halt is True and v5.halt_reason == "internal_loop"
 

@@ -342,7 +342,7 @@ ci-secrets: tools-gitleaks
 PIP_AUDIT_IGNORES := --ignore-vuln CVE-2026-137940
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
-	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORES) -r .scratch/ci/pins.txt
+	$(TPY)/python scripts/ci/gate.py audit-pins .scratch/ci/pins.txt $(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORES)
 	@if [ -f scripts/brain-lock.txt ]; then \
 		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt

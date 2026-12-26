@@ -595,6 +595,9 @@ def test_logout_revokes_remotely_and_always_clears_local_store(tmp_path):
 
 
 def test_macos_keychain_store_uses_stdin_never_argv_and_decodes_formats(monkeypatch):
+    # This case checks the production default even on a test host using
+    # an isolated Keychain service. All security invocations are mocked.
+    monkeypatch.delenv("FREEFALL_KEYCHAIN_SERVICE", raising=False)
     calls: list[tuple[list[str], str | None]] = []
     stored_value: list[str] = []
 
@@ -662,6 +665,33 @@ def test_macos_keychain_store_uses_stdin_never_argv_and_decodes_formats(monkeypa
     ]
     assert kc.load() is None
     kc.clear()
+
+
+def test_macos_keychain_service_override_is_consistent_for_each_operation(monkeypatch):
+    service = "com.example.StarDive.isolated"
+    monkeypatch.setenv("FREEFALL_KEYCHAIN_SERVICE", service)
+    calls = []
+
+    def fake_run(argv, *, input=None, **kwargs):
+        calls.append((argv, input))
+        if argv[1] == "find-generic-password":
+            return subprocess.CompletedProcess(argv, 44, "", "not found")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    store = MacOSKeychainStore(runner=fake_run)
+    session = _sample_session()
+    store.save(session)
+    assert store.load() is None
+    store.clear()
+    assert len(calls) == 3
+    assert calls[0][0] == ["/usr/bin/security", "-i"]
+    assert f'-s "{service}"' in calls[0][1]
+    assert calls[1][0] == ["/usr/bin/security", "find-generic-password", "-s", service, "-a", KEYCHAIN_ACCOUNT, "-w"]
+    assert calls[2][0] == ["/usr/bin/security", "delete-generic-password", "-s", service, "-a", KEYCHAIN_ACCOUNT]
+    for argv, _ in calls:
+        assert session.access_token not in " ".join(argv)
+        assert session.refresh_token not in " ".join(argv)
+    assert MacOSKeychainStore(service=KEYCHAIN_SERVICE, runner=fake_run).service == KEYCHAIN_SERVICE
 
 
 def test_macos_keychain_store_error_handling_and_default_store(monkeypatch, tmp_path):

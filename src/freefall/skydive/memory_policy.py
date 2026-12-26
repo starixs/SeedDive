@@ -21,13 +21,21 @@ from freefall.skydive.context import ColdMemoryStore
 MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
 
 
-def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
-    """Remove a corrupt managed SQLite database and its WAL/SHM sidecars safely."""
-    for suffix in ("", "-wal", "-shm"):
-        candidate = Path(str(disk_path) + suffix)
-        with suppress(OSError):
-            if candidate.exists() and not candidate.is_symlink():
-                _while_shared(candidate.unlink)
+def _unlink_corrupt_sqlite_files(disk_path: Path, error: sqlite3.DatabaseError) -> bool:
+    """Never delete a store on a lock, permission failure or unknown SQLite error."""
+    # SQLite extended result codes share the primary code in the low byte.
+    code = getattr(error, "sqlite_errorcode", None)
+    if not isinstance(code, int) or (code & 0xFF) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return False
+    paths = [Path(str(disk_path) + suffix) for suffix in ("-wal", "-shm", "")]
+    try:
+        if any(path.is_symlink() for path in paths):
+            return False
+        for path in paths:
+            _while_shared(partial(path.unlink, missing_ok=True))
+    except OSError:
+        return False
+    return True
 
 
 def open_managed_cold_store(
@@ -39,8 +47,9 @@ def open_managed_cold_store(
     """Open the managed encrypted disk SQLite store, quarantining corrupt files cleanly."""
     try:
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
-    except sqlite3.DatabaseError:
-        _unlink_corrupt_sqlite_files(disk_path)
+    except sqlite3.DatabaseError as exc:
+        if not _unlink_corrupt_sqlite_files(disk_path, exc):
+            raise
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
 
 

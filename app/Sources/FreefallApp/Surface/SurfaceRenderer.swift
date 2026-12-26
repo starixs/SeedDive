@@ -333,7 +333,7 @@ private struct KeyValueWidgetView: View {
     let onCopy: (String) -> Void
     let onInsert: (String) -> Void
 
-    @State private var copiedIndex: Int?
+    @ViewState private var copiedIndex: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -415,7 +415,7 @@ private struct ChoiceListWidgetView: View {
     let compact: Bool
     let onSelect: (SurfaceChoiceItem, Int) -> Void
 
-    @State private var hoveredID: String?
+    @ViewState private var hoveredID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

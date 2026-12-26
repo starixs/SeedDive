@@ -120,6 +120,32 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
     }
 
+    @Test("A pointer approval cannot change button or click count at the same target",
+          arguments: ["click 640 400 right", "click 640 400 middle", "click 640 400 x2", "click 640 400 x3"])
+    func pointerApprovalRequiresSameGesture(changed: String) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除")) }
+        let first = try await send([
+            "cmd_id": "original", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(first.error == "local_ax_guard_confirm")
+        let token = try #require(first.observed["confirm_token"])
+        let out = try await send([
+            "cmd_id": "changed", "line": .string(changed), "mode": "drive",
+            "frame_seq": 1, "epoch": 1, "confirm_token": .string(token),
+        ], to: s)
+        #expect(!out.ok && out.error == "stale_target" && out.via == "none")
+        #expect(poster.log.isEmpty)
+        let replay = try await send([
+            "cmd_id": "replay", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 2, "confirm_token": .string(token),
+        ], to: s)
+        #expect(!replay.ok && replay.error == "stale_target")
+        #expect(poster.log.isEmpty)
+    }
+
     @Test("Cmd+Return send shortcut captures focus snapshot, blocks same-process recipient switch, and executes once approved")
     func sendShortcutFocusBoundHandoff() async throws {
         let poster = RecordingPoster()
@@ -158,6 +184,42 @@ struct ConfirmHandoffAndSendGateTests {
         ], to: s)
         #expect(approved.ok)
         #expect(!poster.log.isEmpty)
+    }
+
+    @Test("Confirmation stays with the focused target even if the recipient process survives",
+          arguments: ["deleteChanged", "deleteGone", "deleteStable", "sendRecovered", "sendLost", "mixedFlags"])
+    func confirmationRequiresSameFocusAndPurpose(scenario: String) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        let line = scenario.hasPrefix("delete") ? "press cmd+delete" : "press cmd+return"
+        let original = AXTargetSnapshot(role: "AXTextArea", title: "Conversation A")
+        var focus: AXReadOutcome = scenario == "sendRecovered" ? .timedOut : .resolved(original)
+        s.readFocusedOutcome = { focus }
+        let first = try await send([
+            "cmd_id": "key1", "line": .string(line), "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(first.error == "local_ax_guard_confirm")
+        let token = try #require(first.observed["confirm_token"])
+        #expect(poster.log.isEmpty)
+        switch scenario {
+        case "deleteChanged", "sendRecovered":
+            focus = .resolved(AXTargetSnapshot(role: "AXTextArea", title: "Conversation B"))
+        case "deleteGone", "sendLost":
+            focus = .unavailable(-1)
+        default: break
+        }
+        let outcome = try await send([
+            "cmd_id": "key2", "line": .string(line), "mode": "drive",
+            "frame_seq": 1, "epoch": 1, "confirm_handoff": .bool(scenario == "mixedFlags"),
+            "confirm_token": .string(token),
+        ], to: s)
+        if scenario == "deleteStable" {
+            #expect(outcome.ok && !poster.log.isEmpty)
+        } else {
+            #expect(!outcome.ok && outcome.error == "stale_target" && outcome.via == "none")
+            #expect(poster.log.isEmpty)
+        }
     }
 
     @Test("Return in chat composer prompts via handoff while Return in search box runs immediately")
@@ -283,6 +345,101 @@ struct ConfirmHandoffAndSendGateTests {
         ], to: s)
         #expect(!approved.ok && approved.error == "stale_target")
         #expect(poster.sent.filter { $0 == .mouseDown }.isEmpty)
+    }
+
+    @Test("An approval must cover the same source and destination of a drag",
+          arguments: ["source", "destination", "receiver", "unavailable", "unchanged"])
+    func dragApprovalChecksBothEnds(change: String) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        let original = ProcessIdentity(pid: 2111111111, startSec: 1, startUsec: 0)
+        let replacement = ProcessIdentity(pid: original.pid, startSec: 2, startUsec: 0)
+        var moved = false
+        s.executor.screenClickProcess = { point in
+            moved && point.x > 700 && change == "receiver" ? replacement : original
+        }
+        s.executor.targetAlive = { $0 == original || $0 == replacement }
+        s.readClickOutcome = { point in
+            if point.x < 700 {
+                if change == "source" {
+                    return .resolved(AXTargetSnapshot(role: "AXRow", title: moved ? "Row B" : "Row A"))
+                }
+                return .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除"))
+            }
+            if change == "unavailable" && moved { return .timedOut }
+            let label = change == "destination" && moved ? "立即支付" : "发送"
+            return .resolved(AXTargetSnapshot(role: "AXButton", title: label))
+        }
+        let first = try await send([
+            "cmd_id": "drag1", "line": "drag 200 300 960 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(first.error == "local_ax_guard_confirm" && poster.log.isEmpty)
+        let token = try #require(first.observed["confirm_token"])
+        moved = true
+        let outcome = try await send([
+            "cmd_id": "drag2", "line": "drag 200 300 960 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 1, "confirm_token": .string(token),
+        ], to: s)
+        if change == "unchanged" {
+            #expect(outcome.ok)
+            #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
+            #expect(poster.log.filter { $0.0.kind == .mouseUp }.count == 1)
+        } else {
+            #expect(!outcome.ok && outcome.error == "stale_target")
+            #expect(poster.log.isEmpty)
+        }
+    }
+
+    @Test("An AX timeout at the start of a drag cannot hide a high-risk destination")
+    func dragDestinationRiskSurvivesSourceTimeout() async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.readClickOutcome = { point in
+            point.x < 700 ? .timedOut : .resolved(AXTargetSnapshot(role: "AXButton", title: "立即支付"))
+        }
+        let out = try await send([
+            "cmd_id": "drag", "line": "drag 200 300 960 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(!out.ok && out.error == "local_ax_guard_confirm")
+        #expect(out.observed["confirm_summary"]?.contains("支付") == true)
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test("A matching token is spent on the first attempt, even on an early return",
+          arguments: ["evicted", "readonly", "mode", "wait", "differentFolder", "otherWait"])
+    func noReplayAfterEarlyCompletion(kind: String) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "立即支付")) }
+        let request = try await send([
+            "cmd_id": "issue", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        let token = try #require(request.observed["confirm_token"])
+        var attempt: [String: JSONValue] = [
+            "cmd_id": "attempt", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 1, "confirm_token": .string(token),
+        ]
+        switch kind {
+        case "evicted": attempt["frame_seq"] = 99
+        case "readonly": attempt["readonly_mode"] = true
+        case "mode": attempt["mode"] = "background"
+        case "differentFolder": attempt["open_folder"] = .object(["table": "dir_other", "n": 1])
+        default:
+            attempt["line"] = "wait 10"
+            if kind == "otherWait" { attempt.removeValue(forKey: "confirm_token") }
+        }
+        let first = try await send(attempt, to: s)
+        #expect(first.ok == (kind == "otherWait"))
+        #expect(poster.log.isEmpty)
+        let replay = try await send([
+            "cmd_id": "replay", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 2, "confirm_token": .string(token),
+        ], to: s)
+        #expect(!replay.ok && replay.error == "stale_target")
+        #expect(poster.log.isEmpty)
     }
 
     @Test("AX timeout recovery revealing a high-risk control refuses confirm_token")

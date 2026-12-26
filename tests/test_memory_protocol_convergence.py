@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+
+import pytest
 
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
@@ -19,6 +22,82 @@ class _FakeWS:
     async def send(self, raw) -> None:
         if isinstance(raw, str):
             self.sent.append(raw)
+
+
+def test_failed_schema_initialization_closes_the_handle_even_with_a_live_traceback(tmp_path, monkeypatch):
+    """Windows cannot discard a corrupt DB while the failed constructor still owns it."""
+    path = tmp_path / MANAGED_DB_FILENAME
+    path.write_bytes(b"offline non-database" * 32)
+    connect = sqlite3.connect
+    connections = []
+
+    def tracked(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracked)
+    with pytest.raises(sqlite3.DatabaseError) as failure:
+        ColdMemoryStore(path)
+    assert failure.value.sqlite_errorcode == sqlite3.SQLITE_NOTADB
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connections[0].execute("SELECT 1")
+
+
+def test_busy_managed_db_survives_open_and_purge_failures(tmp_path, monkeypatch):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    store = ColdMemoryStore(path)
+    store.write_file("notes", "keep the original")
+    store.close()
+    original = path.read_bytes()
+    session = Session(Config(data_dir=str(tmp_path), stt="none"), _FakeWS())
+    session.owner = True
+
+    def unavailable(*args, **kwargs):
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise exc
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", unavailable)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            open_managed_cold_store(path, encrypt=False)
+        assert path.read_bytes() == original
+        session._purge_managed_fastbrain_db()
+        assert session._pending_fastbrain_purge
+        assert path.read_bytes() == original
+
+    session._purge_managed_fastbrain_db()
+    assert not session._pending_fastbrain_purge
+    reopened = ColdMemoryStore(path)
+    try:
+        assert reopened.read_file("notes") is None
+    finally:
+        reopened.close()
+
+
+def test_failed_corrupt_purge_is_not_reported_as_complete(tmp_path, monkeypatch):
+    path = tmp_path / MANAGED_DB_FILENAME
+    path.write_bytes(b"not a database" * 64)
+    session = Session(Config(data_dir=str(tmp_path), stt="none"), _FakeWS())
+    session.owner = True
+    unlink = type(path).unlink
+
+    def held(candidate, *args, **kwargs):
+        if candidate == path:
+            raise PermissionError("file in use")
+        return unlink(candidate, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(type(path), "unlink", held)
+        session._purge_managed_fastbrain_db()
+        assert session._pending_fastbrain_purge and path.exists()
+
+    session._purge_managed_fastbrain_db()
+    assert not session._pending_fastbrain_purge and not path.exists()
 
 
 def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):
@@ -51,8 +130,9 @@ def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):
     assert s.memory_on is False
 
 
-def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path):
+def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path, monkeypatch):
     """Corrupt fastbrain-memory.sqlite must self-heal on startup, upgrade, and clear."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-corrupt-store-fixture")
     ws = _FakeWS()
     s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
     s.owner = True
@@ -85,8 +165,9 @@ def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path):
     agent2.context.store.close()
 
 
-def test_mid_turn_disk_upgrade_preserves_turn_writes_and_revoke_blocks_duplex_recovery(tmp_path):
+def test_mid_turn_disk_upgrade_preserves_turn_writes_and_revoke_blocks_duplex_recovery(tmp_path, monkeypatch):
     """Upgrading :memory: -> disk mid-turn must not trigger false revoked_mid_turn; revoke_memory blocks recovery."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-upgrade-store-fixture")
 
     async def run():
         ws = _FakeWS()
@@ -134,5 +215,43 @@ def test_session_close_awaits_qwen_text_agent_write_worker(tmp_path):
         assert worker is not None and not worker.done()
         await s.close()
         assert worker.done()
+
+    asyncio.run(run())
+
+
+def test_close_drains_failed_and_cancelled_writes_without_spinning(monkeypatch):
+    """Callbacks to discard an already-done task may not have run yet."""
+
+    async def run():
+        session = Session(Config(stt="none"), _FakeWS())
+
+        async def failed_write():
+            raise OSError("offline store unavailable")
+
+        failed = asyncio.create_task(failed_write())
+        cancelled = asyncio.create_task(asyncio.sleep(0))
+        cancelled.cancel()
+        retired = {failed, cancelled}
+        await asyncio.wait(retired)
+        seen = set()
+        shield = asyncio.shield
+
+        def guard(task):
+            if task in retired:
+                # A timeout cannot interrupt a synchronous busy loop.
+                assert task not in seen, "waiting again on an already drained writer"
+                seen.add(task)
+            return shield(task)
+
+        async def retire():
+            for task in retired:
+                session._live_writes.add(task)
+                task.add_done_callback(session._live_writes.discard)
+
+        monkeypatch.setattr(session, "_close_qwen_text_agent", retire)
+        monkeypatch.setattr(asyncio, "shield", guard)
+        await session.close()
+        assert seen == retired and not session._live_writes
+        assert cancelled.cancelled() and isinstance(failed.exception(), OSError)
 
     asyncio.run(run())

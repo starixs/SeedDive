@@ -2087,9 +2087,10 @@ class Session:
             finally:
                 store.close()
         except sqlite3.DatabaseError as exc:
-            _unlink_corrupt_sqlite_files(db_path)
-            self._pending_fastbrain_purge = False
-            log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
+            removed = _unlink_corrupt_sqlite_files(db_path, exc)
+            self._pending_fastbrain_purge = not removed
+            status = "removed corrupt store" if removed else "purge pending"
+            log(f"memory.clear {status}: {type(exc).__name__}")
             return
         except Exception as exc:
             self._pending_fastbrain_purge = True
@@ -4459,6 +4460,10 @@ class Session:
                         CLOSE_DRAIN_WRITES_TIMEOUT_S,
                     )
                     break
+                # gather can complete synchronously for already-finished
+                # tasks. Their scheduled discard callbacks cannot run while
+                # this loop spins. Retire only the batch we actually drained.
+                self._live_writes.difference_update(pending)
 
         async with AsyncExitStack() as cleanup:
             if self.telemetry:

@@ -381,6 +381,9 @@ def test_cli_drains_voice_request_before_closing_the_http_pool(monkeypatch, tmp_
     from freefall import cli
     from freefall.types import DisplayGeometry
 
+    from cli_input import record_cli_input
+
+    record_cli_input(monkeypatch)
     entered = asyncio.Event()
 
     async def wait_for_audio(request):
@@ -405,7 +408,7 @@ def test_cli_drains_voice_request_before_closing_the_http_pool(monkeypatch, tmp_
     monkeypatch.setattr("freefall.capture.capturer.Capturer.start", lambda self: None)
     monkeypatch.setattr("freefall.capture.capturer.Capturer.stop", lambda self: None)
     cfg = cli.Config(provider="fake:scripted", decider="fake", data_dir=str(tmp_path), runs_dir=str(tmp_path / "runs"))
-    args = cli.build_parser().parse_args(["run", "--voice-file", "unused.wav", "--no-tap"])
+    args = cli.build_parser().parse_args(["run", "--voice-file", "unused.wav"])
     assert asyncio.run(cli._run_async(args, cfg)) == 2
     assert entered.is_set()
     assert mock.is_closed

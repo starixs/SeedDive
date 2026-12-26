@@ -26,9 +26,10 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
+  # A skipped ancestor blocks the implicit success() on the jobs below
+  # changes, even if changes itself runs. Succeed explicitly on main.
   dispatch-guard:
     name: dispatch-guard
-    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -52,6 +53,10 @@ jobs:
           owner = repo.split("/", 1)[0]
           ref_type = os.environ["REF_TYPE"]
           ref_name = os.environ["REF_NAME"]
+
+          if ref_type == "branch" and ref_name == "main":
+              print("CI allowed on main.")
+              sys.exit(0)
 
           if ref_type != "branch":
               print(
@@ -100,7 +105,6 @@ jobs:
   changes:
     name: changes
     needs: dispatch-guard
-    if: ${{ !cancelled() && (needs.dispatch-guard.result == 'success' || needs.dispatch-guard.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -128,7 +132,6 @@ jobs:
   lint:
     name: lint
     needs: dispatch-guard
-    if: ${{ !cancelled() && (needs.dispatch-guard.result == 'success' || needs.dispatch-guard.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -445,7 +448,6 @@ jobs:
   gitleaks:
     name: gitleaks
     needs: dispatch-guard
-    if: ${{ !cancelled() && (needs.dispatch-guard.result == 'success' || needs.dispatch-guard.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -509,7 +511,6 @@ jobs:
   leak-scan:
     name: leak-scan
     needs: dispatch-guard
-    if: ${{ !cancelled() && (needs.dispatch-guard.result == 'success' || needs.dispatch-guard.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

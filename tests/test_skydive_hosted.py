@@ -80,6 +80,7 @@ def test_hosted_matches_direct_and_reauthorizes(gateway, monkeypatch, tmp_path, 
     g.official = official
     s = g.s
     monkeypatch.setenv("STARDIVE_SKYDIVE_DB", str(tmp_path / "developer.sqlite"))
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-hosted-store-fixture")
 
     async def turn(agent, socket):
         socket.events.append("response.done")

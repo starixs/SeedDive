@@ -194,13 +194,20 @@ _BETWEEN = (
     rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
     r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
 )
+# A second fetch begins with c/w. A pipe or process substitution begins
+# with |/>. Runs between those candidates cannot contain a boundary, so
+# consume them together without backtracking through every character.
+_FETCH_BODY = rf"(?:[^\r\ncw|>]++|(?!{_FETCH})[cw|>])*?"
 _REMOTE_SCRIPT = (
-    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
+    rf"{_FETCH}{_FETCH_BODY}(?:{_PIPE}|>\()\s*+{_TARGET}"
     rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
-    rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
+    rf"|{_FETCH}\s++[^|\s]{_FETCH_BODY}(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
 DENY_TEXT = re.compile(
+    # All alternatives start at a command letter, a source dot or a colon.
+    # Use the same Unicode case folding as the complete expressions.
+    r"(?=[a-z.:])"
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
     rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
@@ -253,9 +260,10 @@ _WIN_SHELL = (
 # as a command, so "please start rm work" in prose is not one.
 # A command position may also hold invisible marks before the command
 # (_INVISIBLE_MARKS), as in "\u200bdel C:\x".
+_WIN_START_NAME = re.compile(r"(?:start-process|saps|start)\b", re.I)
 _WIN_START_WORD = (
-    r"""(?:start-process|saps|start)\b"""
-    r"""(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)"""
+    _WIN_START_NAME.pattern
+    + r"""(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)"""
     r"""|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?"""
 )
 _WIN_START = rf"(?:{_WIN_START_WORD})?"
@@ -263,7 +271,9 @@ _WIN_START = rf"(?:{_WIN_START_WORD})?"
 # an assignment ($p = Start-Process ...) and the cmd keywords do, call, else
 # and if ... (for /l %i in (1,1,1) do start shutdown /s, if exist x start
 # taskkill ...): there the start word itself is required.
-_START_AFTER = r"(?:@|=\s*+|\b(?:do|call|else)\s++|\bif\s[^;&|\r\n]{0,256}?\s)"
+_IF_WORD = re.compile(r"\bif\s", re.I)
+_IF_START = rf"|{_IF_WORD.pattern}[^;&|\r\n]{{0,256}}?\s"
+_START_AFTER = rf"(?:@|=\s*+|\b(?:do|call|else)\s++{_IF_START})"
 # PowerShell with an encoded command, which nobody can read before it runs:
 # -EncodedCommand in any shortened form (-e, -ec, -en ... -EncodedC), also
 # quoted (-"enc") or with its value after a colon (-enc:x), after other
@@ -294,11 +304,15 @@ _INVISIBLE_MARKS = (
     r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
 )
 _MARKS = re.compile(f"[{_INVISIBLE_MARKS}]")
+# After a path separator the command starts with a letter or the
+# ScriptBlock type's opening bracket. Do not try the entire command
+# alternation at every separator of a long path.
+_WIN_PATH = r"""@?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?"""
+_WIN_COMMAND_HEAD = _WIN_PATH + r"(?=[a-z\[])"
 WINDOWS_DENY_TEXT = re.compile(
     rf"""(?:(?:^|[;&|({{'\r\n"]|{_WIN_SHELL})(?:\s|[{_INVISIBLE_MARKS}])*+{_WIN_START}"""
-    rf"""|{_START_AFTER}{_WIN_START_WORD})"""
+    rf"""|{_START_AFTER}{_WIN_START_WORD}){_WIN_COMMAND_HEAD}"""
     r"""
-        @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
@@ -402,12 +416,26 @@ WINDOWS_ASK_TEXT = re.compile(
 DEFENDER_REASON = "changes Microsoft Defender's protection"
 
 
+# The conditional arm scans up to 256 characters after each "if".
+# Its mandatory launcher is cheaper to locate once per reading. Leave
+# every other alternative and the full pattern used for parity intact.
+_WINDOWS_WITHOUT_IF = re.compile(WINDOWS_DENY_TEXT.pattern.replace(_IF_START, ""), WINDOWS_DENY_TEXT.flags)
+
+
+def _windows_match(rx: re.Pattern, reading: str) -> bool:
+    if rx is WINDOWS_DENY_TEXT:
+        first = _IF_WORD.search(reading)
+        if first is None or _WIN_START_NAME.search(reading, first.end()) is None:
+            rx = _WINDOWS_WITHOUT_IF
+    return rx.search(reading) is not None
+
+
 def _windows_search(rx: re.Pattern, text: str) -> bool:
     """rx on the raw text and again without cmd.exe's ^ escapes; then the
     same without invisible marks (_INVISIBLE_MARKS), which can sit inside a
     word: "c\u00adall start diskpart" reads as call start diskpart."""
     for t in (text, _MARKS.sub("", text)) if _MARKS.search(text) else (text,):
-        if rx.search(t) or ("^" in t and rx.search(_CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", t)))):
+        if _windows_match(rx, t) or ("^" in t and _windows_match(rx, _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", t)))):
             return True
     return False
 
@@ -420,7 +448,9 @@ def _windows_search(rx: re.Pattern, text: str) -> bool:
 _DEFENDER_ARM_V1 = "\n          | (?:set|add)-mppreference\\b[^;&|\\r\\n]*?\\s[-–—―](?:d\\w*+|exclusion\\w*+)"
 if WINDOWS_DENY_TEXT_V1.pattern.count(_DEFENDER_ARM_V1) != 1:
     raise RuntimeError("WINDOWS_DENY_TEXT_V1 lost its Defender arm")
-WINDOWS_DENY_TEXT_ANYWHERE = re.compile(WINDOWS_DENY_TEXT_V1.pattern.replace(_DEFENDER_ARM_V1, ""), re.I | re.X)
+WINDOWS_DENY_TEXT_ANYWHERE = re.compile(
+    WINDOWS_DENY_TEXT_V1.pattern.replace(_DEFENDER_ARM_V1, "").replace(_WIN_PATH, _WIN_COMMAND_HEAD), re.I | re.X
+)
 # Characters prose may hold besides letters, digits and whitespace.
 _PROSE_CHARS = frozenset(".,!?'-:\\/")
 # Words after which start is a command, not prose: start itself, saps,
@@ -651,6 +681,22 @@ WIN_COMMAND_WORD = re.compile(
     re.I,
 )
 WIN_SHELL_WORD = re.compile(r"cmd|comspec|powershell|pwsh", re.I)
+# The command-word prefilter consists of lower-case literals and a dash
+# character class. A case-sensitive search over folded ASCII can use the
+# regex engine's first-character index. Keep Unicode on the original regex.
+_ASCII_COMMAND_WORD = (
+    re.compile(WIN_COMMAND_WORD.pattern)
+    if WIN_COMMAND_WORD.pattern.islower() and "\\" not in WIN_COMMAND_WORD.pattern
+    else None
+)
+
+
+def _has_windows_command_word(text: str) -> bool:
+    if _ASCII_COMMAND_WORD is not None and text.isascii():
+        return _ASCII_COMMAND_WORD.search(text.lower()) is not None
+    return WIN_COMMAND_WORD.search(text) is not None
+
+
 # A cmd variable, %name% or %name:~0,0%, and with delayed expansion !name!.
 _WIN_VARS = (r"%[A-Za-z_][\w#$@.{}()-]*+(?::[^%\r\n]*+)?%", r"![A-Za-z_][\w#$@.{}()-]*+(?::[^!\r\n]*+)?!")
 _WIN_SPLIT_VAR = re.compile("|".join(rf"(?<=[A-Za-z]){v}|{v}(?=[A-Za-z])" for v in _WIN_VARS))
@@ -664,6 +710,12 @@ def _ps_built_name(match: re.Match[str]) -> str:
     return "& " + "".join(a or b for a, b in re.findall(_PS_STRING, match.group(1)))
 
 
+def _may_expand_windows(text: str) -> bool:
+    # Variable syntax needs a percent or exclamation mark. A constructed
+    # command name requires an opening parenthesis.
+    return "%" in text or "!" in text or "(" in text
+
+
 def normalize_windows_for_deny(text: str, expand: bool = False) -> str:
     """Undo cmd caret (^) and PowerShell backtick (`) escapes and quote
     splitting for the Windows deny check only; backslashes stay, as they are
@@ -671,6 +723,10 @@ def normalize_windows_for_deny(text: str, expand: bool = False) -> str:
     With expand, also read a command name built from strings and run with
     & or . (`& ('Remove'+'-Item')`) and drop cmd variables inside a word: windows_deny_texts checks that as a third text,
     as it can also remove what made a deny (a %COMSPEC% touching a word)."""
+    # Plain input has nothing to unescape. The caller still runs every
+    # applicable deny expression against the returned text.
+    if not any(ch in text for ch in "^`'\"") and not (expand and _may_expand_windows(text)):
+        return text
     # cmd joins the next line on after a caret at the end of a line (d^ then
     # el on the next line runs del); a PowerShell backtick there continues
     # the command like a space.
@@ -698,6 +754,8 @@ def windows_deny_texts(text: str) -> tuple[str, ...]:
     equal to an earlier one gives the same answer, so it is not read again:
     at the type cap that halves the time on text with nothing to undo)."""
     normalized = normalize_windows_for_deny(text)
+    if not _may_expand_windows(text):
+        return (text,) if normalized == text else (text, normalized)
     expanded = normalize_windows_for_deny(text, expand=True)
     return tuple(dict.fromkeys((text, normalized, expanded)))
 
@@ -740,10 +798,10 @@ def windows_deny(text: str) -> bool:
     if any(ch in text for ch in "^`'\""):
         caret = _windows_caret_reading(text)
         read = (text, _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", text)))
-        if caret not in read and WINDOWS_DENY_TEXT.search(caret):
+        if caret not in read and _windows_match(WINDOWS_DENY_TEXT, caret):
             return True
     return any(
-        WIN_COMMAND_WORD.search(t)
+        _has_windows_command_word(t)
         and (WINDOWS_DENY_COMMAND.search(t) or (WIN_SHELL_WORD.search(t) and WINDOWS_DENY_LAUNCH.search(t)))
         for t in windows_deny_texts(text)
     )

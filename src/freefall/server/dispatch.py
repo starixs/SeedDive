@@ -350,7 +350,8 @@ async def _local_review(s, item, reply, frame, step, stopping):
         not isinstance(token, str)
         or not re.fullmatch(r"[0-9a-f]{64}", token)
         or not isinstance(summary, str)
-        or not 0 < len(summary) <= 80
+        or not summary.strip()
+        or len(summary) > 80
         or not summary.isprintable()
         or stopping()
     ):
@@ -1102,13 +1103,17 @@ class LiveStep:
         observed = (reply or {}).get("observed")
         if (
             reply
+            and self.confirm_handoff is True
+            and self.confirm_token is None
             and reply.get("ok") is False
             and error_code(reply.get("error")) == "local_ax_guard_confirm"
             and isinstance(observed, dict)
+            and observed.get("via") == "none"
+            and observed.get("posted") == "0"
         ):
             token = observed.get("confirm_token")
             summary = observed.get("confirm_summary")
-            if isinstance(token, str) and token and isinstance(summary, str) and summary:
+            if isinstance(token, str) and token.strip() and isinstance(summary, str) and summary.strip():
                 self.confirm_pending = (token, summary)
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
