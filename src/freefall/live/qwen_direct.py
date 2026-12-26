@@ -91,6 +91,7 @@ from ..skydive.fast_lane import match_fast_lane, plan_fast_lane
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
 from ..skydive.memory_policy import (
+    clear_managed_workspace,
     open_managed_cold_store,
     purge_before_hydration,
     resolve_managed_memory_policy,
@@ -599,11 +600,16 @@ class _LiveContext(ContextManager):
         """Synchronously wipe hot state, queued writes, and SQLite tables."""
         self.revoke_all(writer_active=False, purge_entire_db=False, disable_disk=False)
 
-    def queue_purge(self, prefix: str, *, vacuum: bool, archive_ids: tuple[int, ...] = ()) -> None:
+    def queue_purge(self, prefix: str, *, vacuum: bool, archive_ids: tuple[int, ...] = (), retry: bool = False) -> None:
         # Keep the read barrier until this exact write succeeds. A dequeued
         # write can still be blocked on the other side of asyncio.to_thread.
         self._purge_on_exit_prefix = prefix
-        self._purge_write = partial(self.store.purge_scope, prefix, vacuum=vacuum, archive_ids=archive_ids)
+        if not prefix and self.store._managed_clear_marker is not None:
+            self._purge_write = partial(
+                clear_managed_workspace, self.store, vacuum=vacuum, resume=retry and self.store._managed_clear_recorded
+            )
+        else:
+            self._purge_write = partial(self.store.purge_scope, prefix, vacuum=vacuum, archive_ids=archive_ids)
         self.writes.put_nowait((self._rev, None, self._purge_write))
 
     def revoke_all(
@@ -634,7 +640,10 @@ class _LiveContext(ContextManager):
         try:
             if not writer_active or self.store.path == ":memory:":
                 self._purge_on_exit_prefix = target_prefix
-                self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
+                if purge_entire_db and self.store._managed_clear_marker is not None:
+                    clear_managed_workspace(self.store, vacuum=True)
+                else:
+                    self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
                 self._purge_on_exit_prefix = None
             else:
                 self.queue_purge(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
@@ -935,14 +944,11 @@ class QwenDirectLiveAgent:
             store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         self._writer_closing_store = False
         self._retiring_writer: asyncio.Task[None] | None = None
-        if self._managed_disk_db and getattr(session, "_pending_fastbrain_purge", False):
-            if purge_before_hydration(store):
-                session._pending_fastbrain_purge = False
-            else:
-                _log.warning("fastbrain_memory_degraded_to_ram reason=clear_pending")
-                self._managed_disk_db = False
-                resolved_db = ":memory:"
-                store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
+        if self._managed_disk_db and not purge_before_hydration(store, session=session):
+            _log.warning("fastbrain_memory_degraded_to_ram reason=clear_pending")
+            self._managed_disk_db = False
+            resolved_db = ":memory:"
+            store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         resolved_scope: str | None = scope_key
         if resolved_scope is None and str(resolved_db) != ":memory:":
             resolved_scope = self._compute_scope_key(resolved_db)
@@ -1175,11 +1181,11 @@ class QwenDirectLiveAgent:
         disk_path = mem_policy.db_path
         scope = self._explicit_scope_key or self._compute_scope_key(disk_path)
         try:
-            old_store, purged = upgrade_context_to_managed_disk(
+            old_store, _ = upgrade_context_to_managed_disk(
                 self.context,
                 disk_path=disk_path,
                 scope_key=scope,
-                pending_purge=bool(getattr(self.s, "_pending_fastbrain_purge", False)),
+                session=self.s,
             )
         except KeychainUnavailableError as exc:
             _log.warning(
@@ -1190,8 +1196,6 @@ class QwenDirectLiveAgent:
         if old_store is self.context.store:
             _log.warning("fastbrain_memory_upgrade_skipped reason=clear_pending")
             return
-        if purged:
-            self.s._pending_fastbrain_purge = False
         writer_active = self._write_worker is not None and not self._write_worker.done()
         if writer_active and not self._closed:
             # Close the old store on the single writer after any in-flight write completes.
@@ -1211,7 +1215,7 @@ class QwenDirectLiveAgent:
             # or running clear already owns this position in the FIFO.
             pending_prefix = self.context._purge_on_exit_prefix
             if pending_prefix is not None and self.context._purge_write is None:
-                self.context.queue_purge(pending_prefix, vacuum=True)
+                self.context.queue_purge(pending_prefix, vacuum=True, retry=True)
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
@@ -1470,7 +1474,7 @@ class QwenDirectLiveAgent:
                         prefix = self.context._purge_on_exit_prefix
                         if prefix is not None and final_attempt != self.context.generation:
                             final_attempt = self.context.generation
-                            self.context.queue_purge(prefix, vacuum=False)
+                            self.context.queue_purge(prefix, vacuum=False, retry=True)
                             self._write_queue.put_nowait(None)
                             continue
                         break
@@ -1481,6 +1485,7 @@ class QwenDirectLiveAgent:
                         self.context._purge_on_exit_prefix = None
                         if self._managed_disk_db:
                             self.s._pending_fastbrain_purge = False
+                            self.s._fastbrain_clear_recorded = False
                     self.stats["async_writes_completed"] += 1
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
@@ -1490,6 +1495,7 @@ class QwenDirectLiveAgent:
                         if self._managed_disk_db:
                             self.context._persistence_enabled = False
                             self.s._pending_fastbrain_purge = True
+                            self.s._fastbrain_clear_recorded = self.context.store._managed_clear_recorded
                         from ..server.session import log as session_log
 
                         session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
@@ -2015,6 +2021,7 @@ class QwenDirectLiveAgent:
             if self._managed_disk_db:
                 self.context._persistence_enabled = False
                 self.s._pending_fastbrain_purge = True
+                self.s._fastbrain_clear_recorded = False
         else:
             try:
                 self.context.revoke_all(
@@ -2026,6 +2033,7 @@ class QwenDirectLiveAgent:
                 self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
                 if self._managed_disk_db:
                     self.s._pending_fastbrain_purge = True
+                    self.s._fastbrain_clear_recorded = self.context.store._managed_clear_recorded
         if isinstance(self.adapter, QwenRealtimeAdapter):
             detached_ws = self.adapter.detach_socket(abort=True, preserve_goal=False)
             if detached_ws is not None:

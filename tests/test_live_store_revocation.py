@@ -351,3 +351,311 @@ def test_failed_synchronous_clear_does_not_restore_a_writable_connection(tmp_pat
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_failed_clear_survives_a_completely_new_owner_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        first = _agent(tmp_path)
+        await _seed(first)
+
+        def locked(*args, **kwargs):
+            raise sqlite3.OperationalError("synthetic write busy")
+
+        with monkeypatch.context() as m:
+            m.setattr(ColdMemoryStore, "purge_scope", locked)
+            first.s.set_memory("")
+            await first.close()
+            assert first.s._pending_fastbrain_purge
+            # No session object, flag or work queue is reused on reconnection.
+            second = _agent(tmp_path)
+            try:
+                assert not second.context.hydrated
+                assert second.context.store.path == ":memory:"
+                assert not second.context.active_primary_goal_text
+                assert await second.context.recall(1) is None
+            finally:
+                await second.close()
+        third = _agent(tmp_path)
+        try:
+            assert not third.context.hydrated
+            assert not any(third.context.store.table_counts().values())
+            assert await third.context.recall(1) is None
+            await _seed(third)
+        finally:
+            await third.close()
+        fourth = _agent(tmp_path)
+        try:
+            assert fourth.context.store.table_counts()["history_items"] == 1
+            assert fourth.context.hydrated
+        finally:
+            await fourth.close()
+
+    asyncio.run(run())
+
+
+def test_delayed_vacuum_failure_cannot_clear_newly_authorized_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        first = _agent(tmp_path)
+        await _seed(first)
+        session = first.s
+        session.live = None
+        await first.close()
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def failed_maintenance(*args, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            raise sqlite3.OperationalError("synthetic checkpoint unavailable")
+
+        with monkeypatch.context() as m:
+            m.setattr(ColdMemoryStore, "_checkpoint_and_vacuum", failed_maintenance)
+            try:
+                session.set_memory("")
+                async with asyncio.timeout(4):
+                    await entered.wait()
+                session.set_memory("new scope")
+                fresh = session.live = _new_hosted_agent(session)
+                try:
+                    await _seed(fresh)
+                finally:
+                    await fresh.close()
+            finally:
+                release.set()
+                await asyncio.gather(*session._live_writes)
+        restarted = session.live = _new_hosted_agent(session)
+        try:
+            assert restarted.context.hydrated
+            assert restarted.context.store.table_counts()["history_items"] == 1
+        finally:
+            await restarted.close()
+
+    asyncio.run(run())
+
+
+def test_clear_intent_does_not_follow_a_replacement_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        first = _agent(tmp_path)
+        await _seed(first)
+        owner = first.s
+
+        def locked(*args, **kwargs):
+            raise sqlite3.OperationalError("synthetic write busy")
+
+        with monkeypatch.context() as m:
+            m.setattr(first.context.store, "purge_scope", locked)
+            owner.set_memory("")
+            await first.close()
+        owner.live = None
+        assert owner._pending_fastbrain_purge
+        (marker,) = tmp_path.glob(".*.clear-*")
+        assert marker.read_bytes() == b""
+        path = tmp_path / "fastbrain-memory.sqlite"
+        path.rename(tmp_path / "retired.sqlite")
+        # A separate owner connection starts a clean store in the same directory.
+        fresh = _agent(tmp_path)
+        await _seed(fresh)
+        await fresh.close()
+        owner.set_memory("new owner state")
+        reopened = owner.live = _new_hosted_agent(owner)
+        try:
+            assert reopened.context.hydrated
+            assert reopened.context.store.table_counts()["history_items"] == 1
+            assert not owner._pending_fastbrain_purge
+        finally:
+            await reopened.close()
+        assert marker.exists()  # still belongs to the retired database, never the new one
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", ["nonempty", "symlink"])
+def test_untrusted_clear_marker_never_reads_or_deletes_any_workspace(tmp_path, monkeypatch, invalid):
+    import os
+
+    from freefall.skydive.memory_policy import _clear_marker
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await _seed(agent)
+        marker = _clear_marker(agent.context.store)
+        await agent.close()
+        unrelated = tmp_path / "unrelated"
+        unrelated.write_bytes(b"user data")
+        if invalid == "nonempty":
+            marker.write_bytes(b"not a clear")
+        elif os.name == "nt":
+            # Use a second link on Windows where creating symlinks needs privileges.
+            os.link(unrelated, marker)
+        else:
+            marker.symlink_to(unrelated)
+        second = _agent(tmp_path)
+        try:
+            assert second.context.store.path == ":memory:"
+            assert not second.context.hydrated
+        finally:
+            await second.close()
+        assert unrelated.read_bytes() == b"user data"
+        assert marker.exists()
+        marker.unlink()
+        third = _agent(tmp_path)
+        try:
+            assert third.context.hydrated
+            assert third.context.store.table_counts()["history_items"] == 1
+        finally:
+            await third.close()
+
+    asyncio.run(run())
+
+
+def test_reconnect_cannot_take_over_an_inflight_durable_clear(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        first = _agent(tmp_path)
+        await _seed(first)
+        entered, release = asyncio.Event(), threading.Event()
+        original = first.context.store.purge_scope
+        loop = asyncio.get_running_loop()
+
+        def pause(*args, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(first.context.store, "purge_scope", pause)
+        second = None
+        try:
+            async with asyncio.timeout(4):
+                first.s.set_memory("")
+                await entered.wait()
+                second = _agent(tmp_path)
+                assert second.context.store.path == ":memory:" and not second.context.hydrated
+                release.set()
+                await first.context.writes.join()
+                assert not first.stats["write_failures"]
+                assert not list(tmp_path.glob(".*.clear-*"))
+                second.refresh_user_context()
+                assert second.context.store.path != ":memory:"
+                await _seed(second)
+        finally:
+            release.set()
+            await first.close()
+            if second is not None:
+                await second.close()
+
+    asyncio.run(run())
+
+
+def test_recovered_store_cannot_be_cleared_twice_by_a_stale_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        first = _agent(tmp_path)
+        await _seed(first)
+        owner = first.s
+
+        def blocked(*args, **kwargs):
+            raise sqlite3.OperationalError("synthetic write busy")
+
+        with monkeypatch.context() as m:
+            m.setattr(first.context.store, "purge_scope", blocked)
+            owner.set_memory("")
+            await first.close()
+        owner.live = None
+        assert owner._pending_fastbrain_purge
+        # A different session recovers the same file and starts a new workspace.
+        second = _agent(tmp_path)
+        assert not second.context.hydrated
+        await _seed(second)
+        await second.close()
+        assert not list(tmp_path.glob(".*.clear-*"))
+        owner.set_memory("reauthorized")
+        resumed = owner.live = _new_hosted_agent(owner)
+        try:
+            assert resumed.context.hydrated
+            assert resumed.context.store.table_counts()["history_items"] == 1
+            assert not owner._pending_fastbrain_purge
+        finally:
+            await resumed.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retire", [False, True])
+def test_existing_writer_respects_a_clear_completed_by_another_session(tmp_path, monkeypatch, retire):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        first = _agent(tmp_path)
+        await _seed(first)
+
+        def blocked(*args, **kwargs):
+            raise sqlite3.OperationalError("synthetic write busy")
+
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(first.context.store, "purge_scope", blocked)
+                first.s.set_memory("")
+                await first.context.writes.join()
+            assert first.s._pending_fastbrain_purge
+            recovered = _agent(tmp_path)
+            assert not recovered.context.hydrated
+            await _seed(recovered)
+            await recovered.close()
+            assert not list(tmp_path.glob(".*.clear-*"))
+            if not retire:
+                first.s.set_memory("reauthorized")
+                await first.context.writes.join()
+        finally:
+            await first.close()
+        after = _agent(tmp_path)
+        try:
+            assert after.context.hydrated
+            assert after.context.store.table_counts()["history_items"] == 1
+        finally:
+            await after.close()
+
+    asyncio.run(run())
+
+
+def test_ram_upgrade_does_not_repeat_a_clear_recovered_on_another_connection(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        original = _agent(tmp_path)
+        await _seed(original)
+        await original.close()
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        ram = session.live = _new_hosted_agent(session)
+        session._pending_fastbrain_purge = True
+
+        def blocked(*args, **kwargs):
+            raise sqlite3.OperationalError("synthetic write busy")
+
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(ColdMemoryStore, "purge_scope", blocked)
+                session.set_memory("try to resume")
+                assert ram.context.store.path == ":memory:"
+            recovered = _agent(tmp_path)
+            assert not recovered.context.hydrated
+            await _seed(recovered)
+            await recovered.close()
+            ram.refresh_user_context()
+            assert ram.context.hydrated
+            assert ram.context.store.table_counts()["history_items"] == 1
+        finally:
+            await ram.close()
+
+    asyncio.run(run())

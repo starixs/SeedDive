@@ -866,6 +866,8 @@ class ColdMemoryStore:
         max_memory_items: int = DEFAULT_MAX_MEMORY_ITEMS,
     ) -> None:
         self.path = str(path)
+        self._managed_clear_marker: Path | None = None
+        self._managed_clear_recorded = False
         self.max_db_bytes = max_db_bytes
         self.ttl_seconds = ttl_seconds
         self.max_memory_frames = max_memory_frames
