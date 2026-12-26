@@ -79,7 +79,10 @@ fn brain_with_options(token: Option<&str>, no_confirm: bool) -> Option<FakeBrain
     }
     let mut child = cmd
         .current_dir(&root)
+        // Python uses USERPROFILE on Windows. Give each fake desktop its
+        // own home so independent tests do not compete for one acting lock.
         .env("HOME", &data)
+        .env("USERPROFILE", &data)
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("GEMINI_API_KEY")
