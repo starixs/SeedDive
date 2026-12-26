@@ -130,8 +130,9 @@ def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):
     assert s.memory_on is False
 
 
-def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path):
+def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path, monkeypatch):
     """Corrupt fastbrain-memory.sqlite must self-heal on startup, upgrade, and clear."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-corrupt-store-fixture")
     ws = _FakeWS()
     s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
     s.owner = True
@@ -164,8 +165,9 @@ def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path):
     agent2.context.store.close()
 
 
-def test_mid_turn_disk_upgrade_preserves_turn_writes_and_revoke_blocks_duplex_recovery(tmp_path):
+def test_mid_turn_disk_upgrade_preserves_turn_writes_and_revoke_blocks_duplex_recovery(tmp_path, monkeypatch):
     """Upgrading :memory: -> disk mid-turn must not trigger false revoked_mid_turn; revoke_memory blocks recovery."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-upgrade-store-fixture")
 
     async def run():
         ws = _FakeWS()
