@@ -194,6 +194,7 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 
 _MAX_NO_CHANGE_OBSERVES = 2
 _POST_ACTION_LATE_PAINT_S = 0.18
+_CONFIRM_LIFETIME_S = 300.0  # Also enforced by the native one-shot token owner.
 
 _CONFIRM_APPROVE_RE = re.compile(
     r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
@@ -237,6 +238,8 @@ class _PendingConfirm:
     sensitive_intent: bool
     goal_text: str
     created_at: float = field(default_factory=time.monotonic)
+    requested_under: _TurnAuthority | None = field(default=None, repr=False)
+    presented: bool = True
     # Never copy a token or a command into the audio queue. Even identical
     # replacements get distinct identities, independent of clock precision.
     marker: object = field(default_factory=object, init=False, repr=False, compare=False)
@@ -288,6 +291,44 @@ def _is_confirm_approve_phrase(text: str) -> bool:
 def _is_confirm_cancel_phrase(text: str) -> bool:
     cleaned = (text or "").strip()
     return bool(cleaned and len(cleaned) <= 32 and _CONFIRM_CANCEL_RE.fullmatch(cleaned))
+
+
+# An action-specific "send it" or "确认支付" must not approve a different
+# operation. Unknown or mixed labels can still be answered via Allow Once.
+_REPLY_ACTIONS = (
+    (r"确认删除", r"删除|刪除|移除|废纸篓|資源回收筒|\b(?:delete|remove|trash)\b"),
+    (r"确认支付", r"支付|付款|买单|結帳|结账|\b(?:pay|payment|purchase|checkout)\b"),
+    (r"确认提交", r"提交|\bsubmit\b"),
+    (r"确认发送|发吧|发送吧?|发出|send(?:\s+it)?", r"发送|發送|寄出|\bsend\b"),
+)
+
+
+def _reply_matches_confirmation(text: str, summary: str) -> bool:
+    if not _is_confirm_approve_phrase(text):
+        return False
+    phrase = re.sub(r"[。！!.,，\s]+$", "", text.strip().removeprefix("请"))
+    for reply, label in _REPLY_ACTIONS:
+        if re.fullmatch(reply, phrase, re.I):
+            matched = [p for _, p in _REPLY_ACTIONS if re.search(p, summary, re.I)]
+            return matched == [label]
+    return True
+
+
+def _ambiguous_confirmation(
+    request: _PendingConfirm, events: list[StreamActionEvent], response: str, transcript: str
+) -> bool:
+    decisions = [e.verb for e in events if e.kind == "ready" and e.verb in ("confirm_allow", "confirm_deny")]
+    if not decisions:
+        return False  # A new, unrelated instruction uses the ordinary review path.
+    if len(decisions) != 1 or response.strip().casefold() != decisions[0]:
+        return True
+    # Native audio providers may omit ASR. If a transcript is present, a
+    # model decision cannot override spoken dissent or an unrelated request.
+    return (
+        decisions[0] == "confirm_allow"
+        and bool(transcript)
+        and not _reply_matches_confirmation(transcript, request.summary)
+    )
 
 
 def _failure_reply_message(rcpt: str) -> str:
@@ -2370,7 +2411,7 @@ class QwenDirectLiveAgent:
             cmd0 = planned.commands[0]
             line0 = planned.lines[0]
             dsl_cmd = _line_to_action_command(line0, cmd0, raw_frame)
-            self._pending_confirm = _PendingConfirm(
+            request = _PendingConfirm(
                 token=tok,
                 summary=summary,
                 cmd=dsl_cmd,
@@ -2378,20 +2419,9 @@ class QwenDirectLiveAgent:
                 mode=self.s.mode,
                 sensitive_intent=bool(is_sensitive_intent(cleaned)),
                 goal_text=cleaned,
-                created_at=time.monotonic(),
+                requested_under=turn_authority,
             )
-            self._checkpoint_paused = True
-            self._pending_ask_options = ["允许本次", "取消"]
-            self._unconfirmed = ""
-            self._discard_queued_turns("superseded")
-            if self.duplex:
-                self.duplex.mailbox.clear_all()
-            await self._emit_reply(
-                f"{summary}\n可直接说「允许」或点击下方按钮确认。",
-                text_input=text_input,
-                kind="question",
-                options=["允许本次", "取消"],
-            )
+            await self._present_confirmation(request, text_input=text_input)
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             # Dispatched with unknown or rejected outcome: preserve exact anti-replay state.
             for line, cmd in zip(planned.lines, planned.commands):
@@ -2793,7 +2823,11 @@ class QwenDirectLiveAgent:
         # the gate must have arrived under the same prompt, including the
         # first voiced packet before the detector made its decision.
         marker = None
-        if pending is not None and (onset_packets is None or 0 < onset_packets <= (pending.audio_packets or 0)):
+        if (
+            pending is not None
+            and pending.presented
+            and (onset_packets is None or 0 < onset_packets <= (pending.audio_packets or 0))
+        ):
             marker = pending.marker
         return _TurnAuthority(
             self._sharing_scope(),
@@ -2825,6 +2859,47 @@ class QwenDirectLiveAgent:
         if self._cancel_event.is_set():
             return "cancelled"
         return self._authority_block_reason(authority)
+
+    async def _present_confirmation(self, request: _PendingConfirm, *, text_input: bool) -> None:
+        # Suppress previews during delivery, but do not let already queued
+        # speech or text acquire a new approval before the question is sent.
+        request.presented = False
+        self._pending_confirm = request
+        self._checkpoint_paused = True
+        self._pending_ask_options = ["允许本次", "取消"]
+        self._unconfirmed = ""
+        self._discard_queued_turns("superseded")
+        if self.duplex:
+            self.duplex.mailbox.clear_all()
+        try:
+            await self._emit_reply(
+                f"{request.summary}\n可直接说「允许」或点击下方按钮确认。",
+                text_input=text_input,
+                kind="question",
+                options=["允许本次", "取消"],
+            )
+        except BaseException:
+            if self._pending_confirm is request:
+                self._pending_confirm = None
+                self._checkpoint_paused = False
+                self._pending_ask_options.clear()
+            raise
+        if self._pending_confirm is request:
+            # Exclude the first partial packet as well as detector history
+            # that overlaps the announcement.
+            request.audio_packets = None
+            request.presented = True
+
+    def _approval_current(self, request: _PendingConfirm, reply: _TurnAuthority | None) -> bool:
+        return (
+            self._pending_confirm is None
+            and request.presented
+            and reply is not None
+            and reply.confirmation is request.marker
+            and request.mode == self.s.mode
+            and 0 <= time.monotonic() - request.created_at <= _CONFIRM_LIFETIME_S
+            and (request.requested_under is None or self._authority_block_reason(request.requested_under) is None)
+        )
 
     async def _reject_blocked(self, reason: str, *, clear_ink: bool = False, text_input: bool = False) -> None:
         self.stats["last_error"] = reason
@@ -3433,6 +3508,17 @@ class QwenDirectLiveAgent:
                     self._pending_ask_options.clear()
                     approved_item = pending_confirm_for_turn
                     pending_confirm_for_turn = None
+                    if not self._approval_current(approved_item, turn_authority):
+                        outcome = "failed"
+                        turn_err = self.stats["last_error"] = "confirm_target_changed"
+                        await self._emit_reply(_failure_reply_message(turn_err), text_input=text_input)
+                        return
+                    if not _reply_matches_confirmation(confirm_reply, approved_item.summary):
+                        # Keep the original expiry. A new marker prevents an
+                        # already queued answer from satisfying the re-prompt.
+                        outcome = "asked"
+                        await self._present_confirmation(replace(approved_item), text_input=text_input)
+                        return
                     latest_frame = await self._get_latest_frame(authority=turn_authority)
                     if latest_frame is None:
                         reason = getattr(self, "_no_frame_reason", "") or "no_frame"
@@ -3455,7 +3541,7 @@ class QwenDirectLiveAgent:
                             text_input=text_input,
                             progress=progress,
                             generation=_turn_write_gen(),
-                            confirm_token=approved_item.token,
+                            approval=approved_item,
                         )
                         dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
                             "ok",
@@ -3796,7 +3882,10 @@ class QwenDirectLiveAgent:
                 # or question waits for the provider's completion status.
                 # Barge-in audio waits for completion status before dispatching
                 # so a server-cancelled response never executes a stray click.
-                defer_barge_in = interrupted and bool(step_pcm)
+                # A streamed approval line is provisional. A later delta can
+                # contradict it, or the provider may cancel the response.
+                deciding = index == 0 and pending_confirm_for_turn is not None
+                defer_response = deciding or (interrupted and bool(step_pcm))
                 terminal_event: StreamActionEvent | None = None
                 last_action: ActionCommand | None = None
 
@@ -3910,7 +3999,7 @@ class QwenDirectLiveAgent:
                                     text_input=text_input,
                                     progress=progress,
                                     generation=_turn_write_gen(),
-                                    confirm_token=approved_item.token,
+                                    approval=approved_item,
                                 )
                             else:
                                 rcpt, control = "ignored", "continue"
@@ -4167,7 +4256,7 @@ class QwenDirectLiveAgent:
                                     ttft_ms=round((time.monotonic() - started) * 1000, 1),
                                 )
                             raw_chunks.append(delta)
-                            if defer_barge_in:
+                            if defer_response:
                                 continue
                             if control == "continue" and terminal_event is None:
                                 events = parser.feed(delta)
@@ -4195,12 +4284,34 @@ class QwenDirectLiveAgent:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
                     elif blocked_reason is None and control == "continue":
-                        if defer_barge_in:
-                            final_events = parser.feed("".join(raw_chunks)) + parser.finish()
+                        if defer_response:
+                            response = "".join(raw_chunks)
+                            final_events = parser.feed(response) + parser.finish()
                             if self.replay and final_events:
                                 for event in final_events:
                                     self.replay.parsed(event)
-                            await consume(final_events, final=True)
+                            if (
+                                deciding
+                                and pending_confirm_for_turn is not None
+                                and _ambiguous_confirmation(
+                                    pending_confirm_for_turn,
+                                    final_events,
+                                    response,
+                                    self.adapter.last_telemetry.transcript,
+                                )
+                            ):
+                                # Mixed or repeated decisions never authorize
+                                # this action or any other line in the reply.
+                                pending_confirm_for_turn = None
+                                self._checkpoint_paused = False
+                                self._pending_ask_options.clear()
+                                control = "failed"
+                                self.stats["last_error"] = "ambiguous_confirmation"
+                                executed.append("confirmation->rejected")
+                                await self._emit_reply("确认内容不明确，未执行该操作。", text_input=text_input)
+                                replied_this_step = True
+                            else:
+                                await consume(final_events, final=True)
                         else:
                             tail = [] if terminal_event is not None else parser.finish()
                             if self.replay and tail:
@@ -4908,12 +5019,15 @@ class QwenDirectLiveAgent:
         text_input: bool = False,
         progress: TaskProgress | None = None,
         generation: int | None = None,
-        confirm_token: str | None = None,
+        approval: _PendingConfirm | None = None,
     ) -> tuple[str, str]:
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
             return "skipped_stale_context", "cancelled"
         if authority is not None and (reason := self._turn_block_reason(authority)):
             return reason, "authority_blocked"
+        if approval is not None and (cmd is not approval.cmd or not self._approval_current(approval, authority)):
+            return "confirm_target_changed", "failed"
+        confirm_token = approval.token if approval is not None else None
 
         if cmd.verb == "inspect":
             return "scheduled_inspect", "inspect"
@@ -5059,6 +5173,7 @@ class QwenDirectLiveAgent:
                 check_open = cmd.verb == "open" or bool(self._opened)
                 step.target_valid = lambda: (
                     (authority is None or self._turn_block_reason(authority) is None)
+                    and (approval is None or self._approval_current(approval, authority))
                     and (not check_open or self._target_valid())
                 )
             if self.flywheel is not None:
@@ -5111,7 +5226,7 @@ class QwenDirectLiveAgent:
                         return reason, "authority_blocked"
                     if step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
                         tok, summary = step.confirm_pending
-                        self._pending_confirm = _PendingConfirm(
+                        request = _PendingConfirm(
                             token=tok,
                             summary=summary,
                             cmd=cmd,
@@ -5119,21 +5234,10 @@ class QwenDirectLiveAgent:
                             mode=mode,
                             sensitive_intent=bool(sensitive_intent),
                             goal_text=self.context.active_primary_goal_text,
-                            created_at=time.monotonic(),
+                            requested_under=authority or self._capture_authority(),
                         )
-                        self._checkpoint_paused = True
-                        self._pending_ask_options = ["允许本次", "取消"]
-                        self._unconfirmed = ""
-                        self._discard_queued_turns("superseded")
-                        if self.duplex:
-                            self.duplex.mailbox.clear_all()
                         self.context._queue_checkpoint(generation=generation)
-                        await self._emit_reply(
-                            f"{summary}\n可直接说「允许」或点击下方按钮确认。",
-                            text_input=text_input,
-                            kind="question",
-                            options=["允许本次", "取消"],
-                        )
+                        await self._present_confirmation(request, text_input=text_input)
                         return "local_ax_guard_confirm", "confirm_handoff"
                     if confirm_token is not None:
                         return ("confirm_target_changed" if step.error == "stale_target" else step.error), "failed"
