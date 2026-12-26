@@ -2778,6 +2778,13 @@ final class AppState: ObservableObject {
                 // A server error with the same text must not change it.
                 return
             }
+            if let notice = CompanionNotice.screenFailure(code: e.code, message: e.message) {
+                // A service notice cannot replace a pending approval or local permission card.
+                guard self.overlay.model.confirm == nil, !self.waitingForDecision, !self.answerIsProblem else { return }
+                if self.usesSeedModel { self.barDetail = notice.short }
+                self.showProblem(notice.full)
+                return
+            }
             if self.usesSeedModel {
                 if e.code == "capture_start" { self.arkCaptureIssue = e.message }
                 self.barDetail = self.voiceErrorNotice(for: e)?.short ?? e.message

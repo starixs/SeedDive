@@ -1895,7 +1895,7 @@ public final class ClientSession {
         framesHeld = why.map { ($0, since) }
         if let why {
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
-            overlay?.model.showError(why.overlayText)
+            overlay?.model.showError(CompanionNotice.screenHold(why.rawValue).short)
         } else {
             events.log("frames flow again")
         }
