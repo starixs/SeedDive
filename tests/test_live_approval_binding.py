@@ -348,3 +348,77 @@ def test_new_spoken_instruction_can_retire_the_old_prompt_without_replaying_it()
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("consumed", ["approved", "cancelled", "revoked"])
+@pytest.mark.parametrize("queued", ["text", "voice"])
+def test_already_bound_answer_cannot_become_a_fresh_instruction(consumed, queued):
+    async def run():
+        adapter = _ScriptedAdapter(["click 500 500", "done ok", "click 300 200"])
+        agent, client = _scenario(adapter)
+        try:
+            await _ask(agent, client)
+            # A second response has already acquired the same marker before
+            # the first one retires the prompt or the user revokes the task.
+            captured = agent._capture_authority()
+            if consumed == "revoked":
+                agent.revoke_memory()
+            else:
+                reply = "允许本次" if consumed == "approved" else "取消"
+                await agent._run_utterance(None, reply, text_input=True)
+            assert agent._pending_confirm is None
+            expected_count = 2 if consumed == "approved" else 1
+            assert len(client.commands) == expected_count
+            observed = len(adapter.seen_texts)
+            adapter.replies = ["click 300 200"]
+            if queued == "text":
+                await agent._run_utterance(None, "允许本次", text_input=True, authority=captured)
+            else:
+                await agent._run_utterance(bytes(640), authority=captured)
+            assert len(adapter.seen_texts) == observed
+            assert len(client.commands) == expected_count
+            assert not agent._pending_confirm and not agent._busy
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_overlap_with_undelivered_prompt_is_still_stale_after_prompt_disappears():
+    async def run():
+        adapter = _ScriptedAdapter(["click 500 500", "click 300 200"])
+        agent, client = _scenario(adapter)
+        emit = client.send
+        captured = []
+
+        async def watch(raw):
+            if agent._pending_confirm is not None and not captured:
+                captured.append(agent._capture_authority())
+            await emit(raw)
+
+        client.send = watch
+        try:
+            await _ask(agent, client)
+            await agent._run_utterance(None, "取消", text_input=True)
+            assert len(captured) == 1 and agent._pending_confirm is None
+            await agent._run_utterance(None, "允许本次", text_input=True, authority=captured[0])
+            assert len(client.commands) == len(adapter.seen_texts) == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_unrelated_typed_request_can_intentionally_retire_prompt_and_reach_model():
+    async def run():
+        adapter = _ScriptedAdapter(["click 500 500", "done 看到了"])
+        agent, client = _scenario(adapter)
+        try:
+            await _ask(agent, client)
+            await agent.run_text_once("左上角是什么颜色？")
+            assert agent._pending_confirm is None and len(client.commands) == 1
+            assert len(adapter.seen_texts) == 2 and client.answers[-1]["text"] == "看到了"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

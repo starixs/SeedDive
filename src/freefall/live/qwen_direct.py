@@ -195,6 +195,7 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 _MAX_NO_CHANGE_OBSERVES = 2
 _POST_ACTION_LATE_PAINT_S = 0.18
 _CONFIRM_LIFETIME_S = 300.0  # Also enforced by the native one-shot token owner.
+_UNPRESENTED_CONFIRMATION = object()
 
 _CONFIRM_APPROVE_RE = re.compile(
     r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
@@ -2617,6 +2618,7 @@ class QwenDirectLiveAgent:
         if has_pending_confirm and not confirm_reply:
             # An unrelated new request supersedes the paused confirmation before fast-lane runs.
             self._pending_confirm = None
+            authority = authority._replace(confirmation=None)
             self._checkpoint_paused = False
             self._pending_ask_options.clear()
         try:
@@ -2828,7 +2830,9 @@ class QwenDirectLiveAgent:
         # Text is bound at submission. For voice, all packets which opened
         # the gate must have arrived under the same prompt, including the
         # first voiced packet before the detector made its decision.
-        marker = None
+        # Distinguish an input that overlapped delivery from an ordinary
+        # instruction, even if the prompt is gone by the time it runs.
+        marker = None if pending is None else _UNPRESENTED_CONFIRMATION
         if (
             pending is not None
             and pending.presented
@@ -3167,13 +3171,16 @@ class QwenDirectLiveAgent:
         )
         self._clicked_field = None
         pending_confirm_for_turn = self._pending_confirm
-        if pending_confirm_for_turn is not None and (
-            turn_authority.confirmation is not pending_confirm_for_turn.marker
-            or not (audio_pcm or text_input)
-            or (utterance_started_at is not None and utterance_started_at < pending_confirm_for_turn.created_at)
+        expected_marker = pending_confirm_for_turn.marker if pending_confirm_for_turn is not None else None
+        if turn_authority.confirmation is not expected_marker or (
+            pending_confirm_for_turn is not None
+            and (
+                not (audio_pcm or text_input)
+                or (utterance_started_at is not None and utterance_started_at < pending_confirm_for_turn.created_at)
+            )
         ):
-            # A reply must belong to the exact prompt present at input onset.
-            # Equal timestamps neither establish nor invalidate that binding.
+            # A queued second answer cannot become a new model instruction
+            # just because the first answer already consumed its prompt.
             if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                 await self.duplex.clear_active_audio()
             elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
