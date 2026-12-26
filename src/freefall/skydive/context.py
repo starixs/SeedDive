@@ -833,6 +833,15 @@ class ColdMemoryStore:
                 raise OSError("refusing symlink for memory database")
             db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, timeout=15.0 if self.path != ":memory:" else 5.0, check_same_thread=False)
+        try:
+            self._configure_connection()
+        except BaseException:
+            # A traceback can retain this partially constructed store.
+            # Windows won't let recovery remove the file until it is closed.
+            self.db.close()
+            raise
+
+    def _configure_connection(self) -> None:
         if self.path == ":memory:":
             self.db.execute("PRAGMA auto_vacuum=FULL;")
             self.db.execute("PRAGMA cache_size=-4096;")

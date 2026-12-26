@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+
+import pytest
 
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
@@ -19,6 +22,82 @@ class _FakeWS:
     async def send(self, raw) -> None:
         if isinstance(raw, str):
             self.sent.append(raw)
+
+
+def test_failed_schema_initialization_closes_the_handle_even_with_a_live_traceback(tmp_path, monkeypatch):
+    """Windows cannot discard a corrupt DB while the failed constructor still owns it."""
+    path = tmp_path / MANAGED_DB_FILENAME
+    path.write_bytes(b"offline non-database" * 32)
+    connect = sqlite3.connect
+    connections = []
+
+    def tracked(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracked)
+    with pytest.raises(sqlite3.DatabaseError) as failure:
+        ColdMemoryStore(path)
+    assert failure.value.sqlite_errorcode == sqlite3.SQLITE_NOTADB
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connections[0].execute("SELECT 1")
+
+
+def test_busy_managed_db_survives_open_and_purge_failures(tmp_path, monkeypatch):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    store = ColdMemoryStore(path)
+    store.write_file("notes", "keep the original")
+    store.close()
+    original = path.read_bytes()
+    session = Session(Config(data_dir=str(tmp_path), stt="none"), _FakeWS())
+    session.owner = True
+
+    def unavailable(*args, **kwargs):
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise exc
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", unavailable)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            open_managed_cold_store(path, encrypt=False)
+        assert path.read_bytes() == original
+        session._purge_managed_fastbrain_db()
+        assert session._pending_fastbrain_purge
+        assert path.read_bytes() == original
+
+    session._purge_managed_fastbrain_db()
+    assert not session._pending_fastbrain_purge
+    reopened = ColdMemoryStore(path)
+    try:
+        assert reopened.read_file("notes") is None
+    finally:
+        reopened.close()
+
+
+def test_failed_corrupt_purge_is_not_reported_as_complete(tmp_path, monkeypatch):
+    path = tmp_path / MANAGED_DB_FILENAME
+    path.write_bytes(b"not a database" * 64)
+    session = Session(Config(data_dir=str(tmp_path), stt="none"), _FakeWS())
+    session.owner = True
+    unlink = type(path).unlink
+
+    def held(candidate, *args, **kwargs):
+        if candidate == path:
+            raise PermissionError("file in use")
+        return unlink(candidate, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(type(path), "unlink", held)
+        session._purge_managed_fastbrain_db()
+        assert session._pending_fastbrain_purge and path.exists()
+
+    session._purge_managed_fastbrain_db()
+    assert not session._pending_fastbrain_purge and not path.exists()
 
 
 def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):

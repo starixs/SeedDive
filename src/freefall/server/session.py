@@ -1757,9 +1757,10 @@ class Session:
             finally:
                 store.close()
         except sqlite3.DatabaseError as exc:
-            _unlink_corrupt_sqlite_files(db_path)
-            self._pending_fastbrain_purge = False
-            log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
+            removed = _unlink_corrupt_sqlite_files(db_path, exc)
+            self._pending_fastbrain_purge = not removed
+            status = "removed corrupt store" if removed else "purge pending"
+            log(f"memory.clear {status}: {type(exc).__name__}")
             return
         except Exception as exc:
             self._pending_fastbrain_purge = True
