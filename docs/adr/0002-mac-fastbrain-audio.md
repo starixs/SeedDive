@@ -17,7 +17,7 @@
 
 开源版和官方版均在「设置 → 语音」提供可选声纹，不进入首次引导。仅用户点击准备时下载模型并逐文件校验 SHA-256。录入使用 ERes2NetV2 和 Silero v5，流式检测优先使用 FireRedVAD 与配套 CMVN。10 秒录音经内存管道送到本机服务，模板只存本机专用钥匙串项。单独录入和重录后均关闭，用户须单独开启。Mac 所有者的快脑会话启动时读取开关。未录入或关闭时 Session 传入 `None`，快脑内部沿用停用态，不做声纹推理。开启后若组件、权重或模板不可用，停止启动并提示修复或关闭。
 
-模型目录为 `speaker-eres2netv2-v1`。钥匙串按模型摘要隔离，旧 CAM++ 模板需重录。Apple Silicon 本机通过 sherpa-onnx 提取 1 秒语音向量平均约 22 ms。在线声纹门控默认阈值为 `0.50`（支持环境变量 `SKYDIVE_SPEAKER_THRESHOLD` 覆盖），保留起声后的连续语音波形避免分片拼接畸变；日常短指令在收句（`final=True`）时有声时长达到 `0.45s` 即可完成验主，不再因不足 1 秒被 `too_short` 拒收；1 秒初验落在边界区间（`0.30 <= score < threshold`）时保持零上传不腰斩，待整句结束后按全句复验一次。评估日志按固定枚举记录 `speaker_reason` 与数值 `speaker_similarity`（不含音频或转写）。
+模型目录为 `speaker-eres2netv2-v1`。钥匙串按模型摘要隔离，旧 CAM++ 模板需重录。Apple Silicon 本机通过 sherpa-onnx 提取 1 秒语音向量平均约 22 ms。在线声纹门控默认基础阈值为 `0.45`（支持环境变量 `SKYDIVE_SPEAKER_THRESHOLD` 覆盖），保留起声前最多 160 ms 字头上下文与起声后的连续语音波形避免分片拼接畸变；日常短指令在收句（`final=True`）时有声时长达到 `0.30s` 即可完成验主（短于 `1.0s` 的短口令在收句终验采用自适应折扣，默认 `0.40`，最低不低于 `0.38` 或 `defer_floor`），不再因不足 0.45 秒或短句相似度略低被误拒；1 秒初验落在边界区间（`0.28 <= score < threshold`）时保持零上传不腰斩，待整句结束后按全句复验一次（由 [Mac 声纹执行锁测试](../../tests/test_mac_speaker_lock.py) 与 [语音拨号性能测试](../../tests/test_fastbrain_voice_dial_perf.py) 验证）。评估日志按固定枚举记录 `speaker_reason` 与数值 `speaker_similarity`（不含音频或转写）。
 
 ## 按麦克风校准收音
 
