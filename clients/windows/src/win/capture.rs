@@ -829,6 +829,12 @@ impl WinCapture {
         })
     }
 
+    /// Bind an embedded desktop session to the monitor selected by the user.
+    pub(super) fn bind_display(&mut self, spec: &str) -> Result<(), String> {
+        self.pinned = Some(pin_display(&self.monitors, spec)?);
+        Ok(())
+    }
+
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(err("interop"))
     }
@@ -1473,6 +1479,24 @@ mod tests {
         assert!(same_extent(bounds, 1920, 1080));
         assert!(!same_extent(bounds, 1536, 864));
         assert!(!same_extent([0, 0, -1920, 1080], 1920, 1080));
+    }
+
+    #[test]
+    fn desktop_selection_uses_capture_index_and_requires_matching_handle_and_bounds() {
+        let primary = Monitor {
+            handle: HMONITOR(65537usize as *mut _),
+            rect: [0, 0, 1920, 1080],
+        };
+        let secondary = Monitor {
+            handle: HMONITOR(65539usize as *mut _),
+            rect: [-1280, 0, 0, 720],
+        };
+        let monitors = [primary, secondary];
+        let key = "65539,-1280,0,0,720";
+        assert_eq!(pin_display(&monitors, key).unwrap().0, 2);
+        assert!(pin_display(&monitors, "65537,-1280,0,0,720").is_err());
+        assert!(pin_display(&monitors, "65539,-1280,0,0,800").is_err());
+        assert!(pin_display(&[primary], key).is_err());
     }
 
     #[test]

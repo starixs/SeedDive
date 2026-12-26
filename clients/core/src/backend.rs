@@ -262,6 +262,11 @@ pub trait Input {
         Err("stale_target".into())
     }
 
+    /// Can activate an installed display name and recheck its foreground window.
+    fn supports_open_app(&self) -> bool {
+        false
+    }
+
     /// Only called for an owner-authorized full-display Drive session.
     /// Success requires a verified foreground window, never just a launch receipt.
     fn open_app(&mut self, _name: &str) -> Result<(), String> {
