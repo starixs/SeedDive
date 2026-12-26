@@ -102,6 +102,10 @@ pub trait Capture {
     fn commit_sent_frame(&mut self) {}
     /// Reset any local change-detection baseline (e.g. on scope/layout reset).
     fn reset_sampling(&mut self) {}
+    /// Close active OS screen-capture streams (e.g. Windows WGC sessions so
+    /// the OS yellow capture border disappears immediately when a run stops
+    /// or goes idle), while keeping the backend reusable for future runs.
+    fn stop_capture(&mut self) {}
     /// True when this backend produces privacy-masked `32x32` RGB tile grids
     /// (`vision.tile_grid` capability).
     fn supports_tile_grid(&self) -> bool {

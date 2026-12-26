@@ -1299,6 +1299,13 @@ impl Capture for WinCapture {
         self.sent_tiles = SentTiles::default();
     }
 
+    fn stop_capture(&mut self) {
+        self.streams.clear();
+        self.reset_sampling();
+        self.last_encoded_bgra = None;
+        self.roi_frames.clear();
+    }
+
     fn supports_tile_grid(&self) -> bool {
         true
     }

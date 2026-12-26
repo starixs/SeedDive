@@ -3384,6 +3384,14 @@ class Session:
                 return
             if self.live is not None:
                 if not getattr(self.live, "audio_paused", False):
+                    await self.emit(
+                        "live.state",
+                        on=True,
+                        provider=getattr(getattr(self.live, "backend", None), "name", None)
+                        or (provider or self.cfg.live_provider),
+                        fps=getattr(getattr(self.live, "backend", None), "max_fps", None),
+                        audio_rate=24000,
+                    )
                     return
                 resuming_paused = True
             else:
@@ -3638,7 +3646,11 @@ class Session:
 
                             profile, encoder = loaded
                             agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
-                    if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
+                    if (
+                        cand_vendor == "raixis"
+                        and (self.desktop or (self.owner and resolve_platform(self.platform) == "windows"))
+                        and os.environ.get("STARDIVE_LIVE") == "1"
+                    ):
                         agent.vad.guard_quiet_onsets = True
                         if "STARDIVE_WINDOWS_ASR" in os.environ:
                             from .windows_ui import take_asr

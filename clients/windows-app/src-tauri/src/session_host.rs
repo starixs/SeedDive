@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +52,9 @@ const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
 const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
 const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
+const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const TASK_TIMEOUT: Duration = Duration::from_secs(150);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 const HISTORY_LIMIT: usize = 60;
@@ -187,6 +190,7 @@ pub struct SessionHost {
     official: bool,
     cmd_tx: Mutex<Option<mpsc::Sender<HostCmd>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     busy: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
@@ -197,6 +201,7 @@ pub struct SessionHost {
 impl SessionHost {
     pub fn new(official: bool, overlay: NativeOverlayService) -> Self {
         let busy = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(true));
@@ -205,6 +210,7 @@ impl SessionHost {
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let tx_worker = tx.clone();
         let busy_w = Arc::clone(&busy);
+        let done_w = Arc::clone(&worker_done);
         let live_w = Arc::clone(&live_audio);
         let vp_w = Arc::clone(&voice_player);
         let ve_w = Arc::clone(&voice_enabled);
@@ -214,6 +220,11 @@ impl SessionHost {
             .name("stardive-session-host".into())
             .spawn(move || {
                 run_session_worker(official, overlay, rx, tx_worker, busy_w, live_w, vp_w, ve_w, prof_w);
+                let (lock, cv) = &*done_w;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cv.notify_all();
+                }
             })
             .expect("spawn stardive-session-host thread");
 
@@ -221,6 +232,7 @@ impl SessionHost {
             official,
             cmd_tx: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(handle)),
+            worker_done,
             busy,
             live_audio,
             voice_player,
@@ -353,7 +365,16 @@ impl SessionHost {
         if let Ok(mut tx) = self.cmd_tx.lock() {
             *tx = None;
         }
-        if let Ok(mut w) = self.worker.lock()
+        let finished = {
+            let (lock, cv) = &*self.worker_done;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cv
+                .wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            *guard
+        };
+        if finished
+            && let Ok(mut w) = self.worker.lock()
             && let Some(handle) = w.take()
         {
             let _ = handle.join();
@@ -406,6 +427,10 @@ fn run_session_worker(
                 break;
             }
             Ok(HostCmd::Disconnect) => {
+                if let Some(ref mut s) = session {
+                    s.client.stop_capture();
+                }
+                overlay.clear();
                 if let Ok(mut g) = live_audio.lock() {
                     *g = None;
                 }
@@ -415,10 +440,12 @@ fn run_session_worker(
             Ok(HostCmd::Stop) => {
                 if let Some(ref mut s) = session {
                     let _ = s.client.release_input();
+                    s.client.stop_capture();
                     if s.client.send_user_stop().is_err() {
                         session = None;
                     }
                 }
+                overlay.clear();
             }
             Ok(HostCmd::MemorySync { text, enabled, clear }) => {
                 if let Some(ref mut s) = session
@@ -447,6 +474,10 @@ fn run_session_worker(
                     &voice_enabled,
                     &raixis_profile,
                 );
+                if let Some(ref mut s) = session {
+                    s.client.stop_capture();
+                }
+                overlay.clear();
                 let (status_str, result_str) = match &res {
                     Ok(val) => (
                         if val["needs_input"] == true {
@@ -486,6 +517,10 @@ fn run_session_worker(
                     &voice_enabled,
                     &raixis_profile,
                 );
+                if let Some(ref mut s) = session {
+                    s.client.stop_capture();
+                }
+                overlay.clear();
                 if let Ok(mut g) = live_audio.lock() {
                     *g = None;
                 }
@@ -540,9 +575,14 @@ fn ensure_connected_session<'a>(
 
     let scope = resolve_scope(req, mode)?;
     if mode == Mode::Drive {
-        if let Some(island_win) = app.get_webview_window("island") {
-            island::set_no_activate(&island_win, true);
-        }
+        // Dispatch window style update onto the UI thread instead of calling
+        // synchronous cross-thread `SetWindowPos` from the worker thread (avoids AB-BA deadlock).
+        let app_ui = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(island_win) = app_ui.get_webview_window("island") {
+                island::set_no_activate(&island_win, true);
+            }
+        });
         if let Some(required_pid) = island::restore_target_pid(req) {
             app.state::<island::FocusTracker>().restore_external_focus(required_pid);
         }
@@ -558,11 +598,28 @@ fn ensure_connected_session<'a>(
         let clamped = pace.min(2);
         fp.extra_env.insert("STARDIVE_PACE".into(), clamped.to_string());
     }
+    if req["speech"].as_str() == Some("local-live") {
+        let asr_spec = resolve_windows_asr_model(req)?;
+        fp.extra_env.insert("STARDIVE_LIVE".into(), "1".into());
+        fp.extra_env.insert("STARDIVE_WINDOWS_ASR".into(), asr_spec);
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let blurt = std::path::PathBuf::from(profile).join(".blurt/models/qwen3-asr-0.6b-int8");
+            fp.extra_env
+                .insert("STARDIVE_BLURT_ASR".into(), blurt.to_string_lossy().into_owned());
+        }
+    }
 
     let _ = app.emit("progress", json!({"event": "status", "text": "正在连接本机服务"}));
     let endpoint = app
         .state::<BrainManager>()
         .ensure_running_with_keys(fp, &service.keys)?;
+    crate::log_bridge_note(
+        "INFO",
+        "session_brain_ready",
+        None,
+        None,
+        Some(i64::from(endpoint.port)),
+    );
 
     let desired_key = SessionKey {
         brain_pid: endpoint.pid,
@@ -578,8 +635,12 @@ fn ensure_connected_session<'a>(
         .as_ref()
         .is_some_and(|s| s.key == desired_key && !s.sender.is_closed() && s.sender.fatal_error().is_none());
 
-    // Keep `STARDIVE_DISPLAY` bound for the lifetime of an active full-screen
-    // session (both `WinCapture::new` and `WinInput` display-scope guards read it).
+    // Keep `STARDIVE_DISPLAY` (and `STARDIVE_DESKTOP_UI=1`) bound for the lifetime
+    // of an active embedded session so `WinCapture::new` pins the chosen display,
+    // `WinInput` enforces display-scope guards, and `WinLaunch` keeps opened apps
+    // on the selected display. (`BrainManager::build_child_env` scrubs `STARDIVE_*`
+    // before spawning the persistent WS brain, so legacy stdio `windows_ui` stays off.)
+    unsafe { std::env::set_var("STARDIVE_DESKTOP_UI", "1") };
     if let Some(disp_key) = scope.scope_tag.strip_prefix("screen:") {
         // SAFETY: only the single session-host worker mutates `STARDIVE_DISPLAY`.
         unsafe { std::env::set_var("STARDIVE_DISPLAY", disp_key) };
@@ -607,7 +668,10 @@ fn ensure_connected_session<'a>(
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
         cfg.mode = mode;
-        cfg.scope = scope.scope.clone();
+        cfg.scope = match (&scope.scope, backends.capture.selected_display()) {
+            (CaptureScope::FullScreen { .. }, Some(display)) => CaptureScope::FullScreen { display },
+            _ => scope.scope.clone(),
+        };
         cfg.confirm = ConfirmPolicy::Defer;
         cfg.confirm_risky = confirm_risky;
         cfg.confirmations = Some(confirm_risky);
@@ -630,7 +694,9 @@ fn ensure_connected_session<'a>(
         client.set_user_monitor(Box::new(move || monitor.drain_with_status().0));
 
         // Bidirectional owner_nonce / owner_proof HMAC-SHA256 handshake (cancels probe EXE).
+        crate::log_bridge_note("INFO", "session_ws_connected", None, None, None);
         let created = client.start(CONNECT_TIMEOUT)?;
+        crate::log_bridge_note("INFO", "session_created", None, None, None);
         verify_disclosure(&created, service)?;
 
         // Sync initial local DPAPI memory via `memory.set` (replaces STARDIVE_CONTEXT_PIPE).
@@ -1056,6 +1122,7 @@ fn execute_live(
         *slot = None;
         return Err(format!("无法继续捕获所选范围：{err}"));
     }
+    crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
     if session.client.stopped() {
         return Err("已连续按两次 Esc 停止。".into());
     }
@@ -1073,12 +1140,19 @@ fn execute_live(
         *g = Some(Arc::clone(&bridge));
     }
 
+    let _ = app.emit("progress", json!({"event": "status", "text": "正在启动语音"}));
+    // Drain any stray idle events before starting a new live turn.
+    while let Ok(Some(_)) = session.client.pump(Duration::ZERO) {}
     if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
         *slot = None;
         return Err(format!("实时语音启动失败：{err}"));
     }
+    crate::log_bridge_note("INFO", "live_start_sent", Some("live"), None, None);
 
     let started = Instant::now();
+    let mut saw_live_state = false;
+    let mut resuming_audio = false;
+    let mut need_stop_drain = false;
     let mut pacer = FramePacer::default();
     pacer.note_sent(started, session.client.last_frame_captured_at());
     let mut last_sample = started;
@@ -1093,10 +1167,18 @@ fn execute_live(
     let mut pending_confirm: Option<(String, Instant)> = None;
 
     loop {
+        if !saw_live_state && started.elapsed() >= LIVE_START_TIMEOUT {
+            crate::log_bridge_note("WARNING", "live_start_timeout", Some("live"), None, None);
+            let _ = session.client.stop_live(false);
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err("实时语音启动超时，请重试。".into());
+        }
         if live_max.is_some_and(|limit| started.elapsed() >= limit) {
             hit_limit = true;
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             let _ = session.client.stop_live(false);
+            need_stop_drain = true;
             break;
         }
 
@@ -1123,12 +1205,14 @@ fn execute_live(
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     let _ = session.client.stop_live(false);
                     let _ = session.client.send_user_stop();
+                    need_stop_drain = true;
                     stop_now = true;
                     break;
                 }
                 HostCmd::LiveAudio { stream_id: sid, active } if sid == stream_id => {
                     muted = !active;
                     if !active {
+                        resuming_audio = false;
                         bridge.active.store(false, Ordering::Release);
                         bridge.sender.clear_pending_media();
                         voice_player.flush();
@@ -1152,10 +1236,13 @@ fn execute_live(
                                 "live",
                                 json!({"stream": stream_id, "kind": "state", "on": false}),
                             );
+                            need_stop_drain = true;
                             stop_now = true;
                             break;
                         }
                     } else if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
+                        muted = true;
+                        resuming_audio = false;
                         let _ = app.emit_to(
                             "island",
                             "live",
@@ -1167,12 +1254,8 @@ fn execute_live(
                             }),
                         );
                     } else {
-                        bridge.active.store(true, Ordering::Release);
-                        let _ = app.emit_to(
-                            "island",
-                            "live",
-                            json!({"stream": stream_id, "kind": "audio_paused", "paused": false}),
-                        );
+                        // Wait for Brain `live.state(on=True)` before enabling uplink PCM frames.
+                        resuming_audio = true;
                     }
                 }
                 HostCmd::LiveText { stream_id: sid, text } if sid == stream_id => {
@@ -1234,6 +1317,9 @@ fn execute_live(
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             let _ = session.client.stop_live(false);
             let _ = session.client.release_input();
+            if !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
+                *slot = None;
+            }
             return Err("已连续按两次 Esc 停止。".into());
         }
 
@@ -1261,14 +1347,26 @@ fn execute_live(
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             let _ = session.client.stop_live(false);
             let _ = session.client.release_input();
+            if !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
+                *slot = None;
+            }
             return Err("已连续按两次 Esc 停止。".into());
         }
 
         if let Some(ref event) = ev {
             match event {
                 BrainEvent::LiveState(st) => {
+                    saw_live_state = true;
+                    crate::log_bridge_note(
+                        "INFO",
+                        if st.on { "live_state_on" } else { "live_state_off" },
+                        Some("live"),
+                        None,
+                        None,
+                    );
                     if !st.on && st.task_active == Some(true) {
                         muted = true;
+                        resuming_audio = false;
                         bridge.active.store(false, Ordering::Release);
                         let _ = app.emit_to(
                             "island",
@@ -1281,6 +1379,14 @@ fn execute_live(
                             task_active = active;
                         }
                         bridge.active.store(live_on && !muted, Ordering::Release);
+                        if live_on && !muted && resuming_audio {
+                            resuming_audio = false;
+                            let _ = app.emit_to(
+                                "island",
+                                "live",
+                                json!({"stream": stream_id, "kind": "audio_paused", "paused": false}),
+                            );
+                        }
                         let _ = app.emit_to(
                             "island",
                             "live",
@@ -1420,6 +1526,9 @@ fn execute_live(
     bridge.active.store(false, Ordering::Release);
     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
     let _ = session.client.release_input();
+    if need_stop_drain && !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
+        *slot = None;
+    }
 
     if let Some(err) = end_error {
         return Err(err);
@@ -1645,6 +1754,39 @@ fn validate_model_id(provider: &str, raw: &str) -> Result<String, String> {
     Ok(model.to_string())
 }
 
+fn resolve_windows_asr_model(req: &Value) -> Result<String, String> {
+    let raw = req["asrModel"].as_str().map(str::trim).unwrap_or("");
+    let spec = if raw.is_empty() { "sensevoice:small" } else { raw };
+    if matches!(spec, "sensevoice:small" | "qwen3-asr:0.6b" | "qwen3-asr:1.7b") {
+        Ok(spec.to_string())
+    } else {
+        Err("请选择支持的本机语音模型。".into())
+    }
+}
+
+/// Briefly drain incoming WS events after sending `live.stop(false)` so the
+/// matching `live.state(on=False)` acknowledgement is consumed before the
+/// persistent session is reused for the next live run. Returns `true` if the
+/// stop ack arrived cleanly, or `false` if the caller should drop and reconnect
+/// the session to avoid stale state leaking into a subsequent run.
+fn drain_live_stop_ack<T: freefall_client_core::transport::Transport>(
+    client: &mut Client<T>,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match client.pump(left.min(Duration::from_millis(50))) {
+            Ok(Some(BrainEvent::LiveState(st))) if !st.on => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 fn validate_base_url(raw: &str) -> Result<String, String> {
     let url = raw.trim();
     if url.len() > 2048 || url.bytes().any(|b| b <= 32 || b == 127) {
@@ -1708,19 +1850,20 @@ fn resolve_scope(req: &Value, mode: Mode) -> Result<ResolvedScope, String> {
     }
     if kind == "screen" {
         let screens = desktop_enum::screens()?;
-        let chosen = if target == "pointer" {
-            screens.iter().find(|s| s.pointer).or_else(|| screens.first())
+        let (chosen_idx, chosen) = if target == "pointer" {
+            screens
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.pointer)
+                .or_else(|| screens.first().map(|s| (0, s)))
         } else {
-            screens.iter().find(|s| s.key == target)
+            screens.iter().enumerate().find(|(_, s)| s.key == target)
         }
         .ok_or_else(|| "请重新选择共享范围。".to_string())?;
-        let disp_id = chosen
-            .key
-            .split(',')
-            .next()
-            .and_then(|s| s.parse::<isize>().ok())
-            .map(|h| h as u32)
-            .unwrap_or(1);
+        // `chosen.key` begins with a Win32 HMONITOR handle (e.g. 65537), not a
+        // 1-based display index. Pass the 1-based index here and let
+        // `backends.capture.selected_display()` pin the exact monitor via `STARDIVE_DISPLAY`.
+        let disp_id = (chosen_idx as u32) + 1;
         return Ok(ResolvedScope {
             scope: CaptureScope::FullScreen { display: disp_id },
             target_binding: None,
@@ -2032,10 +2175,13 @@ fn begin_island_confirm(
     let secs = countdown_s.clamp(1.0, 60.0);
     let deadline = Instant::now() + Duration::from_secs_f64(secs);
     *pending = Some((confirm_id.to_string(), deadline));
-    if let Some(island_win) = app.get_webview_window("island") {
-        let _ = island_win.unminimize();
-        let _ = island_win.show();
-    }
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(island_win) = app_ui.get_webview_window("island") {
+            let _ = island_win.unminimize();
+            let _ = island_win.show();
+        }
+    });
     let _ = app.emit(
         "progress",
         json!({"event": "status", "text": "等待操作确认 · 请核对目标"}),
@@ -2238,5 +2384,38 @@ mod tests {
         assert!(!mem.record_task("记住我的密码是123456"));
         assert!(mem.record_task("整理今天会议纪要"));
         assert_eq!(mem.tasks, vec!["整理今天会议纪要"]);
+    }
+
+    #[test]
+    fn resolve_windows_asr_model_validates_supported_specs() {
+        assert_eq!(resolve_windows_asr_model(&json!({})).unwrap(), "sensevoice:small");
+        assert_eq!(
+            resolve_windows_asr_model(&json!({"asrModel": "qwen3-asr:0.6b"})).unwrap(),
+            "qwen3-asr:0.6b"
+        );
+        assert_eq!(
+            resolve_windows_asr_model(&json!({"asrModel": "qwen3-asr:1.7b"})).unwrap(),
+            "qwen3-asr:1.7b"
+        );
+        assert!(resolve_windows_asr_model(&json!({"asrModel": "evil:model"})).is_err());
+    }
+
+    #[test]
+    fn drain_live_stop_ack_consumes_matching_off_state_and_times_out_cleanly() {
+        use freefall_client_core::fakes;
+        use freefall_client_core::transport::{Transport, mem_pair};
+
+        let (backends, _) = fakes::backends(None);
+        let (end, mut peer) = mem_pair();
+        let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
+
+        peer.send_text(r#"{"type":"live.transcript","data":{"role":"agent","text":"tail"}}"#.into())
+            .unwrap();
+        peer.send_text(r#"{"type":"live.state","data":{"on":false}}"#.into())
+            .unwrap();
+        assert!(drain_live_stop_ack(&mut client, Duration::from_millis(200)));
+
+        // Without an ack, drain returns false so caller drops the stale session.
+        assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
     }
 }
