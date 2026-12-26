@@ -352,4 +352,47 @@ import Testing
         #expect(model.pose.breath == 0)
         #expect(model.isIdleStatic)
     }
+
+    @MainActor @Test func islandListeningMeterDoesNotRepublishAnInvisibleClock() {
+        let model = BuddyModel(initialPointer: .zero)
+        model.islandMode = true
+        model.state = .listening
+        model.setMicLevel(0.03)
+        model.advance(pointer: .zero, now: 1)
+        let firstLevel = model.micLevel
+        var publishes = 0
+        let token = model.$pose.dropFirst().sink { _ in publishes += 1 }
+        defer { token.cancel() }
+
+        for tick in 1...60 {
+            model.advance(pointer: .zero, now: 1 + Double(tick) / 60)
+        }
+        #expect(firstLevel > 0 && model.micLevel > firstLevel)
+        model.setMicLevel(0)
+        for tick in 1...120 {
+            model.advance(pointer: .zero, now: 2 + Double(tick) / 60)
+        }
+        #expect(model.micLevel == 0 && publishes == 0)
+    }
+
+    @MainActor @Test func overlayReadsPointerOnlyWhenFollowingOrReturningFromAHold() throws {
+        let model = BuddyModel(initialPointer: .zero)
+        model.islandMode = true
+        var reads = 0
+        let sample = CGPoint(x: 72, y: 80)
+        func read() -> CGPoint { reads += 1; return sample }
+
+        model.advance(now: 1, pointer: read)
+        model.point(to: CGPoint(x: 10, y: 20), hold: 1)
+        let end = try #require(model.holdUntil)
+        model.advance(now: end - 0.1, pointer: read)
+        #expect(reads == 0 && model.pose.tip == CGPoint(x: 10, y: 20))
+        model.advance(now: end, pointer: read)
+        #expect(reads == 1 && model.holdUntil == nil)
+        #expect(model.pose.tip == CGPoint(x: sample.x + Theme.Buddy.restOffset.width,
+                                         y: sample.y + Theme.Buddy.restOffset.height))
+        model.islandMode = false
+        model.advance(now: end + 0.1, pointer: read)
+        #expect(reads == 2)
+    }
 }
