@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-/// Target audio rate expected by `windows_frontend.py` and the live pipeline.
+/// Target audio rate expected by the FireRedVAD live pipeline (24 kHz mono PCM16).
 pub const TARGET_SAMPLE_RATE: u32 = 24_000;
 /// Samples per legacy wire packet (1024 @ 24 kHz = 42.67 ms = 2048 bytes PCM16LE).
 pub const PACKET_SAMPLES: usize = 1024;

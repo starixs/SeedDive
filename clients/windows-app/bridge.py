@@ -1714,7 +1714,6 @@ class Task:
             STARDIVE_SPEAKER="off",
             STARDIVE_GATEWAY_MIC="1" if self.live_id and self.provider == "raixis" else "0",
             STARDIVE_TIMELINE="1",
-            STARDIVE_FILTER_MIC="1" if self.live_id else "0",
             STARDIVE_SPEECH_LANGUAGE=speech_language(req),
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
