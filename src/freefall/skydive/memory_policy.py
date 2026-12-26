@@ -20,17 +20,35 @@ from .context import ColdMemoryStore
 MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
 
 
-def _unlink_corrupt_sqlite_files(disk_path: Path, error: sqlite3.DatabaseError) -> bool:
-    """Never delete a store on a lock, permission failure or unknown SQLite error."""
-    # SQLite extended result codes share the primary code in the low byte.
-    code = getattr(error, "sqlite_errorcode", None)
-    if not isinstance(code, int) or (code & 0xFF) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-        return False
-    paths = [Path(str(disk_path) + suffix) for suffix in ("-wal", "-shm", "")]
+def _store_identity(path: Path) -> tuple[int, int, int, int] | None:
     try:
-        if any(path.is_symlink() for path in paths):
+        info = path.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if not info.st_ino:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _unlink_corrupt_sqlite_files(
+    disk_path: Path, error: sqlite3.DatabaseError, expected: tuple[int, int, int, int] | None
+) -> bool:
+    """Only remove the same managed file that failed to open or clear."""
+    # An extended error can refer to a single index or virtual table.
+    code = getattr(error, "sqlite_errorcode", None)
+    if expected is None or not isinstance(code, int) or code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return False
+    sidecars = [Path(str(disk_path) + suffix) for suffix in ("-wal", "-shm")]
+    try:
+        if disk_path.is_symlink() or any(path.is_symlink() for path in sidecars):
             return False
-        for path in paths:
+        if _store_identity(disk_path) != expected:
+            return False
+        # A Windows sharing violation must leave the original journal intact.
+        disk_path.unlink()
+        for path in sidecars:
+            if disk_path.exists():
+                return False
             path.unlink(missing_ok=True)
     except OSError:
         return False
@@ -42,14 +60,23 @@ def open_managed_cold_store(
     *,
     encrypt: bool = True,
     reuse_frames: bool = True,
+    pending_purge: bool = False,
 ) -> ColdMemoryStore:
-    """Open the managed encrypted disk SQLite store, quarantining corrupt files cleanly."""
+    """Open a managed store and finish any pending clear before allowing hydration."""
+    expected = _store_identity(disk_path)
     try:
-        return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
+        store = ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
     except sqlite3.DatabaseError as exc:
-        if not _unlink_corrupt_sqlite_files(disk_path, exc):
+        if not _unlink_corrupt_sqlite_files(disk_path, exc, expected):
             raise
-        return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
+        store = ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
+    if pending_purge:
+        try:
+            store.purge_scope("", vacuum=False)
+        except BaseException:
+            store.close()
+            raise
+    return store
 
 
 @dataclass(frozen=True)
@@ -120,12 +147,7 @@ def upgrade_context_to_managed_disk(
     Returns `(old_store, purged_pending)`.
     """
     old_store: ColdMemoryStore = context.store
-    new_store = open_managed_cold_store(disk_path, encrypt=True, reuse_frames=True)
-    purged = False
-    if pending_purge:
-        with suppress(Exception):
-            new_store.purge_scope("", vacuum=False)
-            purged = True
+    new_store = open_managed_cold_store(disk_path, pending_purge=pending_purge)
 
     # Drain any pending writes that captured `old_store` (`:memory:` writes run
     # synchronously on the event loop, never in a worker thread, so draining
@@ -239,4 +261,4 @@ def upgrade_context_to_managed_disk(
     if shutdown_pending:
         context.writes.put_nowait(None)
 
-    return old_store, purged
+    return old_store, pending_purge

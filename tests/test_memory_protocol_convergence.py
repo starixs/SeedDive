@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -132,7 +133,7 @@ def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):
 
 def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path, monkeypatch):
     """Corrupt fastbrain-memory.sqlite must self-heal on startup, upgrade, and clear."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-corrupt-store-fixture")
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "test-only-managed-storage")
     ws = _FakeWS()
     s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
     s.owner = True
@@ -167,7 +168,7 @@ def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path, monk
 
 def test_mid_turn_disk_upgrade_preserves_turn_writes_and_revoke_blocks_duplex_recovery(tmp_path, monkeypatch):
     """Upgrading :memory: -> disk mid-turn must not trigger false revoked_mid_turn; revoke_memory blocks recovery."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-upgrade-store-fixture")
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "test-only-managed-storage")
 
     async def run():
         ws = _FakeWS()
@@ -217,3 +218,331 @@ def test_session_close_awaits_qwen_text_agent_write_worker(tmp_path):
         assert worker.done()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_pending_clear_cannot_restore_old_memory_until_purge_succeeds(tmp_path, monkeypatch, upgrade):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "test-only-managed-storage")
+    session = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+    session.owner = True
+    db_path = tmp_path / MANAGED_DB_FILENAME
+    with closing(ColdMemoryStore(db_path, encrypt=True)) as store:
+        store.upsert_task("scope/voice_goal", "old goal", "active")
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    def create():
+        return QwenDirectLiveAgent(session, adapter=qwen_realtime.QwenRealtimeAdapter("offline"), scope_key="scope/")
+
+    agent = create() if upgrade else None
+    with monkeypatch.context() as mp:
+        mp.setattr(ColdMemoryStore, "purge_scope", locked)
+        session.set_memory("", enabled=True, clear=True)
+        assert session._pending_fastbrain_purge
+        if upgrade:
+            agent.refresh_user_context()
+        else:
+            agent = create()
+        assert session._pending_fastbrain_purge
+        assert agent.context.store.path == ":memory:"
+        assert not agent.context.hydrated
+        assert agent.context.primary_goal is None
+    agent.refresh_user_context()
+    assert not session._pending_fastbrain_purge
+    assert agent.context.store.path == str(db_path)
+    assert not agent.context.store.list_tasks(prefix="scope/")
+    agent.context.store.close()
+
+
+@pytest.mark.parametrize("writer_running", [False, True])
+def test_live_clear_prevents_recall_until_disk_retry_finishes(tmp_path, monkeypatch, writer_running):
+    from freefall.skydive.context import TurnRecord
+    from test_qwen_direct_session import _StubAdapter
+    from test_skydive_memory import _frame
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "test-only-managed-storage")
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    async def run():
+        s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+        s.owner = True
+        s.set_memory("enabled", enabled=True)
+        with closing(ColdMemoryStore(tmp_path / MANAGED_DB_FILENAME, encrypt=True)) as store:
+            store._archive_turn(TurnRecord(step_id=1, ts=1.0, user_text="sample", frame=_frame(1)), "scope/")
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter(["done ok\n"]), scope_key="scope/")
+        if writer_running:
+            await agent.start()
+        try:
+            assert await agent.context.recall(1) is not None
+            with monkeypatch.context() as mp:
+                mp.setattr(ColdMemoryStore, "purge_scope", locked)
+                s.set_memory("", enabled=False)
+                if writer_running:
+                    await agent.context.writes.join()
+                assert s._pending_fastbrain_purge and await agent.context.recall(1) is None
+                s.set_memory("new preference", enabled=True)
+                if writer_running:
+                    await agent.context.writes.join()
+                assert s._pending_fastbrain_purge and await agent.context.recall(1) is None
+            agent.refresh_user_context()
+            if writer_running:
+                await agent.context.writes.join()
+            assert not s._pending_fastbrain_purge
+            assert agent.context._persistence_enabled and await agent.context.recall(1) is None
+            if writer_running:
+                # Immediate re-enable can queue a new goal before the purge worker gets a turn.
+                s.set_memory("", enabled=False)
+                s.set_memory("fresh", enabled=True)
+                agent.context.queue_goal("after", "active")
+                await agent.context.writes.join()
+                assert [row["title"] for row in agent.context.store.list_tasks(prefix="scope/")] == ["after"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("retiring", "fail_upgrade"), [(False, False), (True, False), (False, True)])
+def test_new_agent_waits_for_same_session_clear_before_hydrating(tmp_path, monkeypatch, retiring, fail_upgrade):
+    import threading
+
+    from test_qwen_direct_session import _StubAdapter
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "test-only-managed-storage")
+
+    async def run():
+        s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+        s.owner = True
+        s.set_memory("enabled", enabled=True)
+
+        def make_agent():
+            return QwenDirectLiveAgent(s, adapter=_StubAdapter(["done ok\n"]), scope_key="scope/")
+
+        old = s._qwen_text_agent = make_agent()
+        await old.start()
+        entered, release = threading.Event(), threading.Event()
+        original = old.context.store.purge_scope
+
+        def purge_scope(*args, **kwargs):
+            entered.set()
+            assert release.wait(10)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(old.context.store, "purge_scope", purge_scope)
+        replacement = None
+        try:
+            old.context.queue_goal("old goal", "active")
+            await old.context.writes.join()
+            assert old.context.store.list_tasks(prefix="scope/")[0]["title"] == "old goal"
+            s.set_memory("", enabled=True, clear=True)
+            assert await asyncio.to_thread(entered.wait, 5)
+            if retiring:
+                await s._close_qwen_text_agent()
+                await s._drain_retiring_writes()
+                assert old in s._retiring_live_agents
+            replacement = s.live = make_agent()
+            await replacement.start()
+            assert not replacement.context.hydrated
+            assert replacement.context.primary_goal is None
+            assert replacement.context.store.path == ":memory:"
+            replacement.context.queue_goal("new goal", "active")
+            await replacement.context.writes.join()
+            with monkeypatch.context() as mp:
+                if fail_upgrade:
+
+                    def unavailable():
+                        raise RuntimeError("synthetic upgrade failure")
+
+                    mp.setattr(replacement, "_maybe_upgrade_to_managed_disk", unavailable)
+                release.set()
+                await old.context.writes.join()
+            assert not s._pending_fastbrain_purge
+            assert old.stats["write_failures"] == 0
+            if fail_upgrade:
+                assert replacement.context.store.path == ":memory:"
+                replacement.refresh_user_context()
+            await replacement.context.writes.join()
+            assert replacement._managed_disk_db
+            assert replacement.context.active_primary_goal_text == "new goal"
+        finally:
+            release.set()
+            if replacement is not None:
+                await replacement.close()
+            await old.close()
+        with closing(ColdMemoryStore(tmp_path / MANAGED_DB_FILENAME, encrypt=True)) as reopened:
+            assert [t["title"] for t in reopened.list_tasks(prefix="scope/")] == ["new goal"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retry_succeeds", [False, True])
+def test_repeat_off_and_immediate_enable_schedule_one_clear_per_generation(tmp_path, monkeypatch, retry_succeeds):
+    from test_qwen_direct_session import _StubAdapter
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "test-only-managed-storage")
+
+    async def run():
+        s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+        s.owner = True
+        s.set_memory("enabled", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter(["done ok\n"]), scope_key="scope/")
+        await agent.start()
+        ctx = agent.context
+        calls = []
+        original = ctx.store.purge_scope
+
+        def purge_scope(*args, **kwargs):
+            calls.append(ctx.generation)
+            if len(calls) != 2 or not retry_succeeds:
+                raise sqlite3.OperationalError("locked")
+            return original(*args, **kwargs)
+
+        try:
+            ctx.queue_goal("before", "active")
+            await ctx.writes.join()
+            with monkeypatch.context() as mp:
+                mp.setattr(ctx.store, "purge_scope", purge_scope)
+                s.set_memory("", enabled=False)
+                await ctx.writes.join()
+                assert s._pending_fastbrain_purge
+                s.set_memory("", enabled=False)
+                s.set_memory("new", enabled=True)
+                ctx.queue_goal("after", "active")
+                await ctx.writes.join()
+                assert len(calls) == 2 and calls[0] != calls[1]
+                assert s._pending_fastbrain_purge is not retry_succeeds
+                assert ctx._persistence_enabled is retry_succeeds
+                expected = "after" if retry_succeeds else "before"
+                assert [t["title"] for t in ctx.store.list_tasks(prefix="scope/")] == [expected]
+        finally:
+            await agent.close()
+        with closing(ColdMemoryStore(tmp_path / MANAGED_DB_FILENAME, encrypt=True)) as reopened:
+            assert [t["title"] for t in reopened.list_tasks(prefix="scope/")] == (["after"] if retry_succeeds else [])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_CORRUPT_INDEX, sqlite3.SQLITE_CORRUPT_VTAB, sqlite3.SQLITE_LOCKED])
+def test_extended_or_locked_error_does_not_discard_store_or_wal(tmp_path, monkeypatch, code):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    wal = tmp_path / (MANAGED_DB_FILENAME + "-wal")
+    s = Session(Config(stt="none", data_dir=str(tmp_path)), _FakeWS())
+    s.owner = True
+
+    def unavailable(*args, **kwargs):
+        error = sqlite3.DatabaseError("synthetic SQLite error")
+        error.sqlite_errorcode = code
+        raise error
+
+    with closing(ColdMemoryStore(path)) as original:
+        original.write_file("notes", "keep me")
+        before = path.read_bytes(), wal.read_bytes()
+        with monkeypatch.context() as mp:
+            mp.setattr(ColdMemoryStore, "_init_schema", unavailable)
+            with pytest.raises(sqlite3.DatabaseError):
+                open_managed_cold_store(path, encrypt=False)
+            assert (path.read_bytes(), wal.read_bytes()) == before
+            s._purge_managed_fastbrain_db()
+            assert s._pending_fastbrain_purge
+            assert (path.read_bytes(), wal.read_bytes()) == before
+        assert original.read_file("notes") == "keep me"
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_replacement_after_failed_open_is_not_the_corrupt_store(tmp_path, monkeypatch, clear):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    replacement = tmp_path / "replacement.sqlite"
+    wal = tmp_path / (MANAGED_DB_FILENAME + "-wal")
+    with closing(ColdMemoryStore(replacement)) as store:
+        store.write_file("notes", "replacement")
+    expected = replacement.read_bytes()
+    path.write_bytes(b"synthetic damaged database" * 32)
+    initialize = ColdMemoryStore.__init__
+
+    def replace_after_failure(self, *args, **kwargs):
+        try:
+            initialize(self, *args, **kwargs)
+        except sqlite3.DatabaseError:
+            # A second owner restored a healthy file before recovery ran.
+            replacement.replace(path)
+            wal.write_bytes(b"replacement WAL")
+            raise
+
+    monkeypatch.setattr(ColdMemoryStore, "__init__", replace_after_failure)
+    if clear:
+        s = Session(Config(stt="none", data_dir=str(tmp_path)), _FakeWS())
+        s.owner = True
+        s._purge_managed_fastbrain_db()
+        assert s._pending_fastbrain_purge
+    else:
+        with pytest.raises(sqlite3.DatabaseError):
+            open_managed_cold_store(path, encrypt=False)
+    assert path.read_bytes() == expected and wal.read_bytes() == b"replacement WAL"
+
+
+def test_blocked_main_file_removal_preserves_wal_and_shm(tmp_path, monkeypatch):
+    path = tmp_path / MANAGED_DB_FILENAME
+    wal = tmp_path / (MANAGED_DB_FILENAME + "-wal")
+    shm = tmp_path / (MANAGED_DB_FILENAME + "-shm")
+    path.write_bytes(b"synthetic invalid database" * 32)
+    s = Session(Config(stt="none", data_dir=str(tmp_path)), _FakeWS())
+    s.owner = True
+    unlink = type(path).unlink
+
+    def held(candidate, *args, **kwargs):
+        if candidate == path:
+            raise PermissionError("synthetic sharing violation")
+        return unlink(candidate, *args, **kwargs)
+
+    def reject(*args, **kwargs):
+        error = sqlite3.DatabaseError("synthetic bad database")
+        error.sqlite_errorcode = sqlite3.SQLITE_NOTADB
+        raise error
+
+    wal.write_bytes(b"pending WAL")
+    shm.write_bytes(b"pending SHM")
+    monkeypatch.setattr(sqlite3, "connect", reject)
+    monkeypatch.setattr(type(path), "unlink", held)
+    s._purge_managed_fastbrain_db()
+    assert s._pending_fastbrain_purge and path.is_file()
+    assert wal.read_bytes() == b"pending WAL" and shm.read_bytes() == b"pending SHM"
+
+
+def test_clear_commit_lock_rolls_back_and_retries_without_unlinking(tmp_path, monkeypatch):
+    path = tmp_path / MANAGED_DB_FILENAME
+    wal = tmp_path / (MANAGED_DB_FILENAME + "-wal")
+    s = Session(Config(stt="none", data_dir=str(tmp_path)), _FakeWS())
+    s.owner = True
+    connect = sqlite3.connect
+    rolled_back = []
+
+    class LockedCommit(sqlite3.Connection):
+        def __exit__(self, kind, exc, tb):
+            if kind is None and self.in_transaction:
+                rolled_back.append(self.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+                self.rollback()
+                error = sqlite3.OperationalError("locked on commit")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return super().__exit__(kind, exc, tb)
+
+    with closing(ColdMemoryStore(path)) as original:
+        original.write_file("notes", "keep me")
+        before = path.read_bytes(), wal.read_bytes()
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=LockedCommit, **kw))
+            s._purge_managed_fastbrain_db()
+        assert rolled_back == [0] and s._pending_fastbrain_purge
+        assert (path.read_bytes(), wal.read_bytes()) == before
+        assert original.read_file("notes") == "keep me"
+    s._purge_managed_fastbrain_db()
+    assert not s._pending_fastbrain_purge
+    with closing(ColdMemoryStore(path)) as reopened:
+        assert reopened.read_file("notes") is None

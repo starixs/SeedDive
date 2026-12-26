@@ -1754,7 +1754,7 @@ class Session:
             return
         import sqlite3
         from ..skydive.context import ColdMemoryStore
-        from ..skydive.memory_policy import _unlink_corrupt_sqlite_files
+        from ..skydive.memory_policy import _store_identity, _unlink_corrupt_sqlite_files
 
         def _vacuum_disk() -> None:
             st = ColdMemoryStore(db_path, encrypt=False)
@@ -1763,6 +1763,7 @@ class Session:
             finally:
                 st.close()
 
+        expected = _store_identity(db_path)
         try:
             store = ColdMemoryStore(db_path, encrypt=False)
             try:
@@ -1770,7 +1771,7 @@ class Session:
             finally:
                 store.close()
         except sqlite3.DatabaseError as exc:
-            removed = _unlink_corrupt_sqlite_files(db_path, exc)
+            removed = _unlink_corrupt_sqlite_files(db_path, exc, expected)
             self._pending_fastbrain_purge = not removed
             status = "removed corrupt store" if removed else "purge pending"
             log(f"memory.clear {status}: {type(exc).__name__}")

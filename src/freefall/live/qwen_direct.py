@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import time
 import uuid
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import aclosing, suppress
@@ -388,6 +389,8 @@ class _LiveContext(ContextManager):
         self._revoke_rev = 0
         self._proxy_snapshot: tuple[str, ...] | None = None
         self._purge_on_exit_prefix: str | None = None
+        self._queued_purge_rev: int | None = None
+        self._queue_after_purge = False
 
     previewing = False
     steering = False
@@ -410,6 +413,7 @@ class _LiveContext(ContextManager):
         return self._revoke_rev
 
     def enable_persistence(self) -> None:
+        self._queue_after_purge = False
         self._persistence_enabled = True
 
     def _memory_scrubber(self) -> Callable[[str], str]:
@@ -420,7 +424,7 @@ class _LiveContext(ContextManager):
     def _can_write_store(self, generation: int | None) -> bool:
         if generation is not None and generation != self._rev:
             return False
-        return self._persistence_enabled
+        return self._persistence_enabled or self._queue_after_purge
 
     def _enqueue_write(self, step: int | None, write: Callable[[], Any], *, generation: int | None = None) -> None:
         if not self._can_write_store(generation):
@@ -447,7 +451,7 @@ class _LiveContext(ContextManager):
         turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
         turn.receipt = sanitize_memory_text(receipt, scrub=scrub)
         self._record_step_summary(turn, scrub=scrub)
-        if not self._persistence_enabled:
+        if not self._can_write_store(generation):
             return
         if turn.frame is not None:
             self._pending[turn.step_id] = turn.frame
@@ -566,6 +570,17 @@ class _LiveContext(ContextManager):
         """Synchronously wipe hot state, queued writes, and SQLite tables."""
         self.revoke_all(writer_active=False, purge_entire_db=False, disable_disk=False)
 
+    def _run_queued_purge(self, prefix: str, vacuum: bool, archive_ids: list[int] | None) -> None:
+        self.store.purge_scope(prefix, vacuum=vacuum, archive_ids=archive_ids or ())
+
+    def queue_purge(self, prefix: str, *, vacuum: bool, archive_ids: list[int] | None = None) -> None:
+        if self._queued_purge_rev == self._rev:
+            return
+        self._queued_purge_rev = self._rev
+        self._purge_on_exit_prefix = prefix
+        clear = partial(self._run_queued_purge, prefix, vacuum, archive_ids)
+        self.writes.put_nowait((self._rev, None, clear))
+
     def revoke_all(
         self,
         *,
@@ -587,7 +602,12 @@ class _LiveContext(ContextManager):
                 shutdown_pending = True
         archive_ids = list(self._archive_ids.values())
         self.clear_all(purge_store=False)
+        self._queued_purge_rev = None
         target_prefix = "" if purge_entire_db else self._prefix
+        if disable_disk:
+            # Reads must stay disabled even if the synchronous purge raises.
+            self._persistence_enabled = False
+            self._queue_after_purge = False
         if not writer_active or self.store.path == ":memory:":
             try:
                 self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
@@ -595,16 +615,7 @@ class _LiveContext(ContextManager):
                 self._purge_on_exit_prefix = target_prefix
                 raise
         else:
-            self._purge_on_exit_prefix = target_prefix
-            self.writes.put_nowait(
-                (
-                    self._rev,
-                    None,
-                    partial(self.store.purge_scope, target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids),
-                )
-            )
-        if disable_disk:
-            self._persistence_enabled = False
+            self.queue_purge(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
         if shutdown_pending:
             self.writes.put_nowait(None)
 
@@ -862,24 +873,34 @@ class QwenDirectLiveAgent:
         )
         resolved_db = mem_policy.db_path
         self._managed_disk_db = mem_policy.managed_disk
+        self._clear_waiters: weakref.WeakSet[QwenDirectLiveAgent] = weakref.WeakSet()
+        if self._managed_disk_db and isinstance(resolved_db, Path) and self._defer_during_clear(resolved_db):
+            self._managed_disk_db = False
+            resolved_db = ":memory:"
         try:
-            if mem_policy.managed_disk and isinstance(resolved_db, Path):
-                store = open_managed_cold_store(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+            if self._managed_disk_db and isinstance(resolved_db, Path):
+                store = open_managed_cold_store(
+                    resolved_db,
+                    encrypt=mem_policy.encrypt,
+                    pending_purge=bool(getattr(session, "_pending_fastbrain_purge", False)),
+                )
+                session._pending_fastbrain_purge = False
             else:
                 store = ColdMemoryStore(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
-        except KeychainUnavailableError as exc:
-            _log.warning(
-                "fastbrain_memory_degraded_to_ram reason=keychain_unavailable returncode=%s",
-                exc.returncode,
-            )
+        except (KeychainUnavailableError, sqlite3.DatabaseError, OSError) as exc:
+            if isinstance(exc, KeychainUnavailableError):
+                _log.warning(
+                    "fastbrain_memory_degraded_to_ram reason=keychain_unavailable returncode=%s",
+                    exc.returncode,
+                )
+            elif self._managed_disk_db:
+                _log.warning("fastbrain_memory_degraded_to_ram reason=%s", type(exc).__name__)
+            else:
+                raise
             self._managed_disk_db = False
             resolved_db = ":memory:"
             store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         self._writer_closing_store = False
-        if self._managed_disk_db and getattr(session, "_pending_fastbrain_purge", False):
-            with suppress(Exception):
-                store.purge_scope("", vacuum=False)
-                session._pending_fastbrain_purge = False
         resolved_scope: str | None = scope_key
         if resolved_scope is None and str(resolved_db) != ":memory:":
             resolved_scope = self._compute_scope_key(resolved_db)
@@ -1099,6 +1120,34 @@ class QwenDirectLiveAgent:
         )
         return workspace_scope_key(profile_id)
 
+    def _defer_during_clear(self, path: Path) -> bool:
+        # A retiring writer may outlive the session's bounded drain. A replacement
+        # must neither hydrate old data nor write its new goal ahead of that clear.
+        peers = (
+            getattr(self.s, "live", None),
+            getattr(self.s, "_qwen_text_agent", None),
+            *getattr(self.s, "_retiring_live_agents", ()),
+        )
+        for peer in peers:
+            if peer is self or not isinstance(peer, QwenDirectLiveAgent) or not peer._managed_disk_db:
+                continue
+            if peer.context.store.path != str(path) or peer.context._purge_on_exit_prefix is None:
+                continue
+            if peer._write_worker is not None and not peer._write_worker.done():
+                peer._clear_waiters.add(self)
+                return True
+        return False
+
+    def _resume_clear_waiters(self) -> None:
+        for peer in list(self._clear_waiters):
+            self._clear_waiters.discard(peer)
+            if not peer._closed and not peer._memory_revoked:
+                try:
+                    peer._maybe_upgrade_to_managed_disk()
+                except Exception as exc:
+                    # The old store was already cleared. A peer's upgrade is a separate operation.
+                    _log.warning("fastbrain_memory_upgrade_skipped reason=%s", type(exc).__name__)
+
     def _maybe_upgrade_to_managed_disk(self) -> None:
         if self.context.store.path != ":memory:":
             return
@@ -1110,6 +1159,8 @@ class QwenDirectLiveAgent:
         if not mem_policy.managed_disk or not isinstance(mem_policy.db_path, Path):
             return
         disk_path = mem_policy.db_path
+        if self._defer_during_clear(disk_path):
+            return
         scope = self._explicit_scope_key or self._compute_scope_key(disk_path)
         try:
             old_store, purged = upgrade_context_to_managed_disk(
@@ -1123,6 +1174,9 @@ class QwenDirectLiveAgent:
                 "fastbrain_memory_upgrade_skipped reason=keychain_unavailable returncode=%s",
                 exc.returncode,
             )
+            return
+        except (sqlite3.DatabaseError, OSError) as exc:
+            _log.warning("fastbrain_memory_upgrade_skipped reason=%s", type(exc).__name__)
             return
         if purged:
             self.s._pending_fastbrain_purge = False
@@ -1144,19 +1198,23 @@ class QwenDirectLiveAgent:
         if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self.context._hydration_error:
             # If an earlier revocation purge failed, execute it BEFORE allowing new writes
             # so `_purge_on_exit_prefix` never wipes newly persisted data at session shutdown.
-            if self.context._purge_on_exit_prefix is not None and getattr(self.s, "_pending_fastbrain_purge", False):
-                pending_prefix = self.context._purge_on_exit_prefix
-                self.context._purge_on_exit_prefix = None
-                self.context.writes.put_nowait(
-                    (
-                        self.context._rev,
-                        None,
-                        partial(self.context.store.purge_scope, pending_prefix, vacuum=True),
-                    )
-                )
-            elif self.context._purge_on_exit_prefix is not None and self.context.writes.empty():
-                self.context._purge_on_exit_prefix = None
-            self.context.enable_persistence()
+            pending_prefix = self.context._purge_on_exit_prefix
+            if pending_prefix is not None and getattr(self.s, "_pending_fastbrain_purge", False):
+                if self._write_worker is not None and not self._write_worker.done():
+                    self.context.queue_purge(pending_prefix, vacuum=True)
+                else:
+                    try:
+                        self.context.store.purge_scope(pending_prefix, vacuum=True)
+                    except (sqlite3.Error, OSError) as exc:
+                        _log.warning("fastbrain_memory_clear_pending reason=%s", type(exc).__name__)
+                    else:
+                        self.context._purge_on_exit_prefix = None
+                        self.s._pending_fastbrain_purge = False
+            if self.context._purge_on_exit_prefix is None and not getattr(self.s, "_pending_fastbrain_purge", False):
+                self.context.enable_persistence()
+            elif self._write_worker is not None and not self._write_worker.done():
+                # Queue newly authorized writes behind the purge, without enabling disk reads.
+                self.context._queue_after_purge = True
         else:
             self._maybe_upgrade_to_managed_disk()
         self.context.system_prompt = self._build_system_prompt(mark_synced=False)
@@ -1364,25 +1422,33 @@ class QwenDirectLiveAgent:
         try:
             while True:
                 item = await self._write_queue.get()
+                is_purge = False
                 try:
                     if item is None:
                         break
                     _, _, write_fn = item
-                    fn = getattr(write_fn, "func", None)
-                    is_purge = fn == self.context.store.purge_scope or getattr(fn, "__name__", "") == "purge_scope"
+                    is_purge = isinstance(write_fn, partial) and write_fn.func == self.context._run_queued_purge
                     await self.context.persist(*item)
-                    if is_purge:
+                    if is_purge and item[0] == self.context.generation:
+                        self.context._queued_purge_rev = None
                         self.context._purge_on_exit_prefix = None
                         self.s._pending_fastbrain_purge = False
+                        if self._managed_disk_db and not self._memory_revoked and self.s.memory_on:
+                            self.context.enable_persistence()
+                        self._resume_clear_waiters()
                     self.stats["async_writes_completed"] += 1
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
                     self.stats["write_failures"] += 1
-                    err_fn = getattr(item[2], "func", None) if item is not None else None
-                    is_purge = (
-                        err_fn == self.context.store.purge_scope or getattr(err_fn, "__name__", "") == "purge_scope"
-                    )
-                    if is_purge:
+                    if item is not None and is_purge and item[0] == self.context.generation:
+                        self.context._queued_purge_rev = None
+                        if self._managed_disk_db:
+                            self.context._purge_on_exit_prefix = ""
+                            self.context._persistence_enabled = False
+                            # Invalidate every queued write from the failed clear's generation.
+                            self.context._queue_after_purge = False
+                            self.context._rev += 1
+                            self.context._pending.clear()
                         self.s._pending_fastbrain_purge = True
                         from ..server.session import log as session_log
 
@@ -1403,13 +1469,16 @@ class QwenDirectLiveAgent:
                     await asyncio.sleep(0)
             while self.context._purge_on_exit_prefix is not None:
                 pending_prefix = self.context._purge_on_exit_prefix
-                self.context._purge_on_exit_prefix = None
+                generation = self.context.generation
                 try:
                     if self.context.store.path == ":memory:":
                         self.context.store.purge_scope(pending_prefix, vacuum=False)
                     else:
                         await asyncio.to_thread(self.context.store.purge_scope, pending_prefix, vacuum=False)
-                    self.s._pending_fastbrain_purge = False
+                    if generation == self.context.generation:
+                        self.context._purge_on_exit_prefix = None
+                        self.s._pending_fastbrain_purge = False
+                        self._resume_clear_waiters()
                 except Exception as exc:
                     self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
                     self.s._pending_fastbrain_purge = True
@@ -1878,6 +1947,9 @@ class QwenDirectLiveAgent:
                     purge_entire_db=self._managed_disk_db,
                     disable_disk=self._managed_disk_db,
                 )
+                if self._managed_disk_db and not writer_active:
+                    self.context._purge_on_exit_prefix = None
+                    self.s._pending_fastbrain_purge = False
             except Exception as exc:
                 self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
                 if self._managed_disk_db:
