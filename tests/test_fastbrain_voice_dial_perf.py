@@ -11,7 +11,11 @@ from websockets.frames import Close
 from freefall import raixis_auth as auth
 from freefall.live import qwen_duplex
 from freefall.live.base import resample_pcm16
+from freefall.live.qwen_direct import _PendingConfirm
 from freefall.skydive.adapters import qwen_realtime as wire
+from freefall.skydive.context import ContextManager
+from freefall.skydive.dsl import ActionCommand
+from freefall.skydive.lazy_transport import LazyTransport
 from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, until, uploaded
 from test_mac_speaker_lock import SECOND
 from test_skydive_hosted import MODEL, Socket
@@ -244,40 +248,152 @@ def test_profile_validation_cached_until_revocation(monkeypatch):
     assert not lock.can_dispatch_action(*key)
 
 
+class HandshakePeer(_Peer):
+    def __init__(self):
+        super().__init__([_Turn("done ok")])
+        self.waiting = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def recv(self):
+        if self.sent and self.sent[-1]["type"] == "session.update":
+            self.waiting.set()
+            await self.release.wait()
+        return await super().recv()
+
+
 @pytest.mark.parametrize("locked, frames", [(False, 5), (True, 30), (True, 50)])
-def test_empty_handshake_only_after_onset_and_authorization(monkeypatch, locked, frames):
+@pytest.mark.parametrize("live_audio", [False, True])
+def test_empty_handshake_only_after_onset_and_authorization(monkeypatch, locked, frames, live_audio):
     async def run():
         lock = make_lock(lambda _: OWNER) if locked else None
-        peer = _Peer([_Turn("done ok")])
+        preparation = asyncio.Event()
+        peer = HandshakePeer()
         async with live(monkeypatch, [peer], lock) as (agent, _, mic, dial):
-            agent.stream_audio_live = False
+            agent.stream_audio_live = live_audio
             await mic.feed(frames - 1)
             dial.assert_not_called()
             await mic.feed(1)
             short = locked and frames < 50
-            if short:
+            if short or not live_audio:
                 dial.assert_not_called()
-                # A short command verifies at final=True. Hold frame preparation until the WS is ready.
+                # Hold frame preparation so a regular turn cannot be mistaken for prewarming.
                 prepare = agent.duplex.prepare_preview
-                release = asyncio.Event()
 
                 async def wait_for_frame():
-                    await release.wait()
+                    preparation.set()
+                    await peer.release.wait()
                     await prepare()
 
                 monkeypatch.setattr(agent.duplex, "prepare_preview", wait_for_frame)
                 agent.flush_audio()
-            await until(lambda: peer.sent)
-            assert not locked or lock.state.verified
-            assert [event["type"] for event in peer.sent] == ["session.update"]
-            assert not uploaded(peer)
-            if short:
-                release.set()
+                await asyncio.wait_for(preparation.wait(), 2)
+            if live_audio:
+                await asyncio.wait_for(peer.waiting.wait(), 2)
+                assert [event["type"] for event in peer.sent] == ["session.update"]
             else:
+                dial.assert_not_called()
+            assert not locked or lock.state.verified
+            assert not uploaded(peer)
+            peer.release.set()
+            if not short and live_audio:
                 agent.flush_audio()
             await until(lambda: agent.turn and agent.turn.done())
             assert dial.call_count == 1
             assert uploaded(peer) == resample_pcm16(VOICE, 24000, 16000) * frames
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("next_step", ["audio", "text", "close"])
+def test_new_generation_during_empty_handshake(monkeypatch, next_step):
+    async def run():
+        peer = HandshakePeer()
+        dial = AsyncMock(return_value=peer)
+        monkeypatch.setattr(wire, "ws_connect", dial)
+        context = ContextManager()
+        transport = LazyTransport(wire.QwenRealtimeAdapter("offline"), context)
+        try:
+            transport.prewarm(1, 1)
+            await asyncio.wait_for(peer.waiting.wait(), 2)
+            if next_step == "close":
+                await transport.close()
+                assert peer.transport.abort.called and not uploaded(peer)
+                return
+            if next_step == "audio":
+                await transport.send(2, 2, 0, SECOND)
+            assert not uploaded(peer)
+            asyncio.get_running_loop().call_soon(peer.release.set)
+            await transport.commit(2, 2, user_text="继续")
+            assert uploaded(peer) == (SECOND if next_step == "audio" else bytes(1280))
+            dial.assert_awaited_once()
+        finally:
+            await transport.close()
+            context.store.close()
+
+    asyncio.run(run())
+
+
+def pending_click():
+    return _PendingConfirm(
+        token="tok",
+        summary="点击删除",
+        cmd=ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+        line="click 320 200",
+        mode="drive",
+        sensitive_intent=True,
+        goal_text="删除文件",
+    )
+
+
+@pytest.mark.parametrize("reply", ["好的", "确认"])
+def test_verified_short_approval_resumes_without_uploading_reply(monkeypatch, reply):
+    async def run():
+        peer = _Peer([_Turn("done 已完成")])
+        lock = make_lock(lambda _: OWNER)
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, dial):
+            agent._pending_confirm = pending_click()
+            await mic.say(reply, n=30)
+            await until(lambda: agent.turn and agent.turn.done())
+            assert lock.state.verified and not agent.stats["last_error"]
+            assert client.commands == ["click 320 200"]
+            assert client.answers == ["已完成"]
+            assert agent._pending_confirm is None
+            assert uploaded(peer) == bytes(1280)  # Visual-only follow-up seeds 40 ms of silence.
+            assert dial.call_count == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reply", ["取消", "拒绝", "提前确认"])
+def test_discarded_confirmation_does_not_block_next_command(monkeypatch, reply):
+    async def run():
+        peer = _Peer([_Turn("done 新指令完成")])
+        lock = make_lock(lambda _: OWNER)
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, dial):
+            if reply == "提前确认":
+                mic.text = "确认"
+                await mic.feed(30)
+                agent._pending_confirm = pending_click()
+                agent.flush_audio()
+                await agent.duplex.events.join()
+                await until(lambda: agent.turn and agent.turn.done())
+                assert agent._pending_confirm and not client.answers
+            else:
+                agent._pending_confirm = pending_click()
+                await mic.say(reply, n=30)
+                await until(lambda: client.answers and (not agent.turn or agent.turn.done()))
+                assert agent._pending_confirm is None and client.answers == ["已取消该操作。"]
+            assert not client.commands and not uploaded(peer)
+            assert not agent.stats["last_error"]
+            if reply != "取消":  # “取消” is handled by local fast stop before prewarming.
+                assert [event["type"] for event in peer.sent] == ["session.update"]
+            previous = agent.turn
+            await mic.say("查看当前页面", n=30)
+            await until(lambda: agent.turn and agent.turn is not previous and agent.turn.done())
+            assert not agent.stats["last_error"] and not client.commands
+            assert client.answers[-1] == "新指令完成"
+            assert uploaded(peer) == resample_pcm16(VOICE, 24000, 16000) * 30
+            assert dial.call_count == 1
 
     asyncio.run(run())
 

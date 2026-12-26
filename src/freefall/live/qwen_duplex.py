@@ -595,26 +595,31 @@ class QwenDuplex:
             if self.draining is draining:
                 self.draining = None
 
-    def _prewarm(self, c):
-        # Strict speaker lock forbids even a handshake before verification.
+    def _can_live_connect(self, c):
         a = self.agent
+        return (
+            a.stream_audio_live
+            and self.native_stream
+            and not c.busy
+            and not c.preview
+            and a.s.ring.newest() is not None
+            and not a.s.frame_hold()
+        )
+
+    def _prewarm(self, c):
+        # A verified short reply may be handled locally without ever owning a turn.
         if (
-            not self.native_stream
-            or c.busy
-            or c.sent
-            or a._busy
-            or self.owner is not None
-            or self.draining
-            or self.cleanup
-            or not self.transport.can_prewarm
-            or not self.speaker.can_dispatch_action(*c.key)
-            or not a.s.ring.newest()
-            or a.s.frame_hold()
+            not c.sent
+            and not self.agent._busy
+            and self.owner is None
+            and not self.draining
+            and not self.cleanup
+            and self._can_live_connect(c)
+            and c.authorized()
+            and self.transport.can_prewarm
         ):
-            return
-        self.wire_epoch += 1
-        self.authority, self.owner = c.authority, c
-        self.transport.prewarm(self.wire_epoch, int(c.key[1]))
+            self.authority = c.authority
+            self.transport.prewarm(self.wire_epoch, int(c.key[1]))
 
     async def send(self, c, data):
         if not c.sent and self.owner is not c:
@@ -688,17 +693,7 @@ class QwenDuplex:
                 c.sent = 0
                 c.preview = None
             return
-        if not c.sent and self.speaker.state.status in ("disabled", "verified"):
-            self._prewarm(c)
-        if (
-            a.stream_audio_live
-            and self.native_stream
-            and not c.busy
-            and not c.preview
-            and self.speaker.can_upload(*c.key)
-            and a.s.ring.newest()
-            and not a.s.frame_hold()
-        ):
+        if self._can_live_connect(c) and self.speaker.can_upload(*c.key):
             data = packet if c.sent else self.speaker.take_buffered_audio(*c.key) or packet
             if len(c.eou.pcm_buf) != c.sent + len(data):
                 data = bytes(c.eou.pcm_buf[c.sent :])
