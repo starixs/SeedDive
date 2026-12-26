@@ -205,7 +205,7 @@ def _screen_changed(
 
 def _scroll_displaced(before: bytes | None, after: bytes | None, delta: tuple[int, int]) -> bool:
     """Check whether content moved along the requested axis using the existing tile grids."""
-    if before is None or after is None or not any(delta):
+    if before is None or after is None or before == after or not any(delta):
         return False
     dx, dy = delta
     vertical = abs(dy) >= abs(dx)
@@ -218,18 +218,53 @@ def _scroll_displaced(before: bytes | None, after: bytes | None, delta: tuple[in
     a, b = profile(before), profile(after)
     if (dy if vertical else dx) < 0:
         a, b = b, a
+        before, after = after, before
     length = TILE_GRID_ROWS if vertical else TILE_GRID_COLS
-    error = sum(abs(x - y) for x, y in zip(a, b))
-    if not error:
-        return False
+    errors = [abs(x - y) for x, y in zip(a, b)]
+    error = sum(errors)
     # Require at least half the viewport to overlap and a twofold reduction
     # in mean error after translation. A whole-screen repaint alone is not
     # evidence that scrolling advanced through a document.
-    for shift in range(1, length // 2 + 1):
-        shifted = sum(abs(x - y) for x, y in zip(a[shift:], b))
-        if 2 * shifted * length <= error * (length - shift):
-            return True
-    return False
+    if error:
+        for shift in range(1, length // 2 + 1):
+            shifted = sum(abs(x - y) for x, y in zip(a[shift:], b))
+            if 2 * shifted * length <= error * (length - shift):
+                # Cropping away a bar can leave identical blank strips. A fixed
+                # sidebar can also line up, so require improvement at both ends
+                # of at least one translated pair.
+                if len(set(a[shift:])) == 1 or len(set(b[:-shift])) == 1:
+                    continue
+                if any(abs(a[i + shift] - b[i]) < min(errors[i], errors[i + shift]) for i in range(length - shift)):
+                    return True
+
+    # Equal-width rows can move without changing their summed brightness.
+    # Require exact matches for at least half of the grid, excluding fixed rows.
+    def strips(grid: bytes) -> list[bytes]:
+        if vertical:
+            return [grid[i : i + TILE_GRID_COLS] for i in range(0, TILE_GRID_LUMA_BYTES, TILE_GRID_COLS)]
+        return [grid[i::TILE_GRID_COLS] for i in range(TILE_GRID_COLS)]
+
+    old, new = strips(before), strips(after)
+    changed = [x != y for x, y in zip(old, new)]
+    if sum(changed) < length // 2:
+        return False
+
+    def matching(first: list[bytes], second: list[bytes]) -> list[int]:
+        for shift in range(1, length // 2 + 1):
+            indices = [
+                i for i in range(length - shift) if changed[i] and changed[i + shift] and first[i + shift] == second[i]
+            ]
+            if len(indices) >= length // 2:
+                return indices
+        return []
+
+    aligned = matching(old, new)
+    if not aligned or matching(new, old):
+        return False
+    # A narrow animated sidebar can move against an otherwise fixed page.
+    # Restrict the cross-axis check to matched rows, excluding unrelated updates.
+    width = len(old[0])
+    return sum(any(old[i][x] != new[i][x] for i in aligned) for x in range(width)) >= width // 2
 
 
 def _fine_frame_hash(jpeg: bytes | None) -> str:
@@ -650,6 +685,9 @@ class TaskProgress:
             self.stall_reason = ""
             progressed = True
         else:
+            # A duplicate note before the wheel action is not another desktop operation.
+            if not novel_note_written and norm_verbs[-1] == "scroll" and all(v == "note" for v in norm_verbs[:-1]):
+                norm_verbs = ("scroll",)
             check_scroll = (
                 self.scrolls > _SCROLLS_WITHOUT_MOTION_PROOF and norm_verbs == ("scroll",) and not novel_note_written
             )

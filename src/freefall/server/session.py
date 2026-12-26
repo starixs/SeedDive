@@ -641,6 +641,7 @@ class Session:
         self._client_memory_enabled: bool | None = None
         self.desktop_memory = None
         self._fastbrain_task_seq = 0
+        self._pending_fastbrain_files = None
         self._pending_fastbrain_purge = False
         self._retiring_live_agents: set = set()
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
@@ -2066,12 +2067,9 @@ class Session:
         from pathlib import Path
 
         db_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
-        if not db_path.exists() or db_path.is_symlink():
-            self._pending_fastbrain_purge = False
-            return
         import sqlite3
         from ..skydive.context import ColdMemoryStore
-        from ..skydive.memory_policy import _unlink_corrupt_sqlite_files
+        from ..skydive.memory_policy import _prepare_store, _unlink_corrupt_sqlite_files
 
         def _vacuum_disk() -> None:
             st = ColdMemoryStore(db_path, encrypt=False)
@@ -2081,39 +2079,51 @@ class Session:
                 st.close()
 
         try:
+            expected = _prepare_store(db_path, clearing=True)
+            if not expected:
+                self._pending_fastbrain_purge = False
+                return
+        except OSError as exc:
+            self._pending_fastbrain_files = {}
+            self._pending_fastbrain_purge = True
+            log(f"memory.clear failed to check managed store: {type(exc).__name__}")
+            return
+
+        try:
             store = ColdMemoryStore(db_path, encrypt=False)
             try:
                 store.purge_scope("", vacuum=False)
             finally:
                 store.close()
         except sqlite3.DatabaseError as exc:
-            removed = _unlink_corrupt_sqlite_files(db_path, exc)
+            removed = _unlink_corrupt_sqlite_files(db_path, exc, expected)
+            self._pending_fastbrain_files = None if removed else expected
             self._pending_fastbrain_purge = not removed
             status = "removed corrupt store" if removed else "purge pending"
             log(f"memory.clear {status}: {type(exc).__name__}")
             return
         except Exception as exc:
+            self._pending_fastbrain_files = expected
             self._pending_fastbrain_purge = True
             log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
             return
 
+        # Row deletion is committed. A delayed space-reclamation failure
+        # cannot authorize deletion of later writes or clear a newer request.
+        self._pending_fastbrain_purge = False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
                 _vacuum_disk()
-                self._pending_fastbrain_purge = False
             except Exception as exc:
-                self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
             return
 
         async def _bg_vacuum() -> None:
             try:
                 await asyncio.to_thread(_vacuum_disk)
-                self._pending_fastbrain_purge = False
             except Exception as exc:
-                self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
 
         task = loop.create_task(_bg_vacuum(), name="fastbrain-db-vacuum")
@@ -2134,6 +2144,7 @@ class Session:
         enabled_changed = prev_enabled != memory_enabled
         should_revoke = clear or not memory_enabled
         if should_revoke:
+            self._pending_fastbrain_files = None
             had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
                 self.voice_session_id = "s_" + uuid.uuid4().hex

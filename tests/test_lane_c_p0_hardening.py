@@ -178,10 +178,10 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
     bx, by = int(w * 0.5), int(h * 0.5)
     ImageDraw.Draw(swapped).rectangle((bx - 20, by - 20, bx + 20, by + 20), fill=(230, 40, 40))
 
-    f1 = _frame_with_grid(base, seq=1, t=10.0, meta_received=True)
-    f2 = _frame_with_grid(swapped, seq=2, t=10.1, meta_received=True)
+    f1 = _frame_with_grid(base, seq=1, meta_received=True)
+    f2 = _frame_with_grid(swapped, seq=2, meta_received=True)
     # Newer binary frame 3 arrived without media.frame.meta yet!
-    f3_no_meta = _frame_with_grid(swapped, seq=3, t=10.2, meta_received=False)
+    f3_no_meta = _frame_with_grid(swapped, seq=3, meta_received=False)
 
     async def run():
         ws = _AckWS()
@@ -191,9 +191,11 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
         s.platform = "macos"
         s.owner = True
         s.capabilities.add("seed.direct")
-        s.ring.push(f1)
-        s.ring.push(f2)
-        s.ring.push(f3_no_meta)
+        # Keep these pre-click frames on the same session clock as the later
+        # animation and ACK. A late wake must not turn frame 3 into post-click evidence.
+        for frame in (f1, f2, f3_no_meta):
+            frame.t = s.clock.now()
+            s.ring.push(frame)
         agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter(), heartbeat_s=0.04, db_path=":memory:")
 
         def _forbid_open(*args, **kwargs):

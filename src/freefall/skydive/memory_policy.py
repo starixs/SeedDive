@@ -8,12 +8,13 @@ async write thread isolation.
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 import sqlite3
-from typing import Any
+import stat
+from typing import Any, NamedTuple
 
 from freefall.raixis_auth import _while_shared
 from freefall.skydive.context import ColdMemoryStore
@@ -21,21 +22,96 @@ from freefall.skydive.context import ColdMemoryStore
 MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
 
 
-def _unlink_corrupt_sqlite_files(disk_path: Path, error: sqlite3.DatabaseError) -> bool:
-    """Never delete a store on a lock, permission failure or unknown SQLite error."""
-    # SQLite extended result codes share the primary code in the low byte.
+class _FileStamp(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+
+
+def _store_identity(path: Path) -> dict[Path, _FileStamp]:
+    """Snapshot the main file and both sidecars before SQLite can touch them."""
+    files = {}
+    for p in (path.parent, path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            info = p.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PermissionError("refusing linked memory storage")
+        if p == path.parent:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & stat.S_IWUSR:
+            raise PermissionError("unsafe or read-only memory storage")
+        files[p] = _FileStamp(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return files
+
+
+def _remove_store_files(path: Path, files: dict[Path, _FileStamp]) -> None:
+    if any(not stamp.inode for stamp in files.values()):
+        raise OSError("memory file identity unavailable")
+    # Remove the main file first. A sharing violation must leave the WAL intact.
+    remaining = files.copy()
+
+    def remove(candidate: Path) -> None:
+        # A replacement can arrive during the sharing backoff, even for a sidecar.
+        if _store_identity(path) != remaining:
+            raise OSError("memory database changed during recovery")
+        candidate.unlink()
+
+    for candidate in files:
+        _while_shared(partial(remove, candidate))
+        del remaining[candidate]
+
+
+def _prepare_store(path: Path, *, clearing: bool) -> dict[Path, _FileStamp]:
+    files = _store_identity(path)
+    if files and path not in files:
+        if not clearing:
+            raise OSError("memory database missing with sidecars present")
+        # Only an owner clear may finish an interrupted sidecar removal.
+        _remove_store_files(path, files)
+        return {}
+    return files
+
+
+def _unlink_corrupt_sqlite_files(
+    disk_path: Path, error: sqlite3.DatabaseError, expected: dict[Path, _FileStamp]
+) -> bool:
+    """Only remove the same managed file that failed to open or clear."""
+    # An extended error can refer to a single index or virtual table.
     code = getattr(error, "sqlite_errorcode", None)
-    if not isinstance(code, int) or (code & 0xFF) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+    if (
+        disk_path not in expected
+        or not isinstance(code, int)
+        or code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+    ):
         return False
-    paths = [Path(str(disk_path) + suffix) for suffix in ("-wal", "-shm", "")]
     try:
-        if any(path.is_symlink() for path in paths):
-            return False
-        for path in paths:
-            _while_shared(partial(path.unlink, missing_ok=True))
+        _remove_store_files(disk_path, expected)
     except OSError:
         return False
     return True
+
+
+def _check_wal(path: Path, main: _FileStamp) -> None:
+    # Even opening an empty or one-byte main file can discard a committed WAL.
+    if main.size <= 1:
+        raise OSError("incomplete memory database with nonempty WAL")
+    # Only the uncommon nonempty WAL path needs this probe. A normal write
+    # connection may checkpoint or discard the WAL even if initialization fails.
+    uri = path.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as probe:
+        tables = {row[0] for row in probe.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        # A truncated database can still list table names on page one.
+        # Touch each existing root before a writable open can checkpoint it.
+        found = False
+        for table in ("tasks", "files", "history_items", "history_blobs"):
+            if table in tables:
+                probe.execute(f"SELECT 1 FROM {table} NOT INDEXED LIMIT 1").fetchone()
+                found = True
+        if not found:
+            raise OSError("no managed tables visible with nonempty WAL")
 
 
 def open_managed_cold_store(
@@ -44,11 +120,17 @@ def open_managed_cold_store(
     encrypt: bool = True,
     reuse_frames: bool = True,
 ) -> ColdMemoryStore:
-    """Open the managed encrypted disk SQLite store, quarantining corrupt files cleanly."""
+    """Protect the original file and committed WAL before any automatic recovery."""
+    expected = _prepare_store(disk_path, clearing=False)
+    wal = expected.get(Path(f"{disk_path}-wal"))
+    if wal and wal.size:
+        _check_wal(disk_path, expected[disk_path])
+        # A later initialization error must not trigger an automatic unlink.
+        return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
     try:
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
     except sqlite3.DatabaseError as exc:
-        if not _unlink_corrupt_sqlite_files(disk_path, exc):
+        if not _unlink_corrupt_sqlite_files(disk_path, exc, expected):
             raise
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
 
@@ -89,6 +171,20 @@ def resolve_managed_memory_policy(
     )
     if authorized:
         disk_path = Path(data_dir).expanduser() / MANAGED_DB_FILENAME
+        # A direct clear can fail before any writer records the request.
+        # A later enable must not transfer that request to a replacement file.
+        expected = getattr(session, "_pending_fastbrain_files", None)
+        if (
+            expected is not None
+            and getattr(session, "_pending_fastbrain_purge", False)
+            and not getattr(session, "_fastbrain_clear_recorded", False)
+        ):
+            try:
+                same_store = disk_path in expected and _store_identity(disk_path) == expected
+            except OSError:
+                same_store = False
+            if not same_store:
+                return ManagedMemoryPolicy(False, False, ":memory:", False)
         return ManagedMemoryPolicy(
             use_disk=True,
             managed_disk=True,
