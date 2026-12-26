@@ -137,21 +137,23 @@ class TaskStore:
             rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id")
         return [self._row(r) for r in rows]
 
-    def for_observe(self, finished_kept: int) -> tuple[list[Task], int]:
-        """Return open tasks and the highest finished IDs, in normal list order."""
+    def for_observe(self, finished_kept: int, *, running: int | None = None) -> tuple[list[Task], int]:
+        """Keep open tasks, a running job and the highest finished IDs, in normal order."""
         # OFFSET takes a signed 64-bit integer. A larger count keeps every task.
         limit = min(2**63 - 1, max(0, finished_kept))
         cutoff = self.db.execute(
-            "SELECT id FROM tasks WHERE status='done' ORDER BY id DESC LIMIT 1 OFFSET ?", (limit,)
+            "SELECT id FROM tasks WHERE status='done' AND id IS NOT ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (running, limit),
         ).fetchone()
         if cutoff is None:
             return self.list(), 0
-        # The cutoff is the newest omitted finish. Include every task after it
-        # and only active or queued tasks before it, using two indexed ranges.
+        # Read two indexed ranges and, if a still-running job was marked done
+        # by the planner below the cutoff, its single indexed row.
         rows = self.db.execute(
             "SELECT id, title, status FROM tasks WHERE status IN ('active', 'queued') AND id<?"
-            " UNION ALL SELECT id, title, status FROM tasks WHERE id>? ORDER BY id",
-            (cutoff[0], cutoff[0]),
+            " UNION ALL SELECT id, title, status FROM tasks WHERE id>?"
+            " UNION ALL SELECT id, title, status FROM tasks WHERE id=? AND id<? AND status='done' ORDER BY id",
+            (cutoff[0], cutoff[0], running, cutoff[0]),
         )
         visible = [self._row(row) for row in rows]
         total = self.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]

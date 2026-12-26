@@ -251,3 +251,36 @@ def test_task_status_rejects_out_of_range_ids_and_accepts_decimal_task_actions()
             assert (await s.call("task_status", id=task.id))["state"] == "done"
 
     asyncio.run(run())
+
+
+def test_cancelled_stop_update_is_not_replaced_by_a_label_disconnect():
+    async def run():
+        async with asyncio.timeout(3), session() as s:
+            s.current = s.tasks.add("First draft", activate=True).id
+            s.held.add("shift")
+            s.status = "Working"
+            sending = asyncio.Event()
+            labels = []
+
+            async def emit(kind, **data):
+                if kind == "task.updated":
+                    sending.set()
+                    await asyncio.Event().wait()
+                elif kind == "computer.label.updated":
+                    labels.append(data["label"])
+                    raise OSError("disconnected")
+
+            with patch.object(s, "emit", emit):
+                stop = asyncio.create_task(s.stop())
+                try:
+                    await sending.wait()
+                    assert s.turn_busy()
+                finally:
+                    stop.cancel()
+                    await asyncio.gather(stop, return_exceptions=True)
+                with pytest.raises(asyncio.CancelledError):
+                    await stop
+            assert labels == ["Paused"]
+            assert not s.held and not s.stopping and s.current is None
+
+    asyncio.run(run())
