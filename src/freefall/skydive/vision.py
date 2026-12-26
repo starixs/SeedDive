@@ -314,6 +314,20 @@ class PixelDiffTracker:
         for frame_obj, tiles, overflow in parsed:
             is_latest = frame_obj is latest_frame
             if overflow:
+                # Windows also marks overflow when only the adjacent emitted
+                # grids differ from one another. Without sparse locations, let
+                # the click ROI and normal grid thresholds check the latest view.
+                if (
+                    click_norm is not None
+                    and frame_obj.meta.get("diff_tiles") == []
+                    and any(
+                        isinstance(v, (int, float)) and 0 < v < 1
+                        for v in (frame_obj.meta.get("tile_diff_ratio"), frame_obj.meta.get("tile_rgb_diff_ratio"))
+                    )
+                ):
+                    if is_latest:
+                        return None
+                    continue
                 if (
                     multi_frame
                     and not is_latest
