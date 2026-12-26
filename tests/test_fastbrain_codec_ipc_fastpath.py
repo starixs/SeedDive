@@ -16,9 +16,11 @@ from freefall.capture import encode_jpeg
 from freefall.config import Config
 from freefall.elements import ElementTable
 from freefall.live import qwen_direct
+from freefall.live.qwen_duplex import Speech
 from freefall.server import session
 from freefall.server.dispatch import LiveStep, _approval_mismatch, _copy_view_changed
 from freefall.server.session import HEADER, Session
+from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
 from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, compute_tile_dimensions, scale_frame
 from freefall.types import Frame
 
@@ -314,16 +316,21 @@ def test_pending_validation_cannot_resume_an_invalidated_view(mac, monkeypatch, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap"])
-def test_live_scaling_offloads_only_misses(mac, monkeypatch, case):
-    from test_qwen_direct_session import _StubAdapter
-
+def _cruise_packet(case):
     msg = packet(0, (1280, 831) if case == "legacy" else (1088, 704))
     if case == "over_cap":
         # Valid JPEG comments push an otherwise aligned frame over the wire limit.
         comment = b"\xff\xfe" + (64002).to_bytes(2, "big") + b"x" * 64000
         offset = HEADER.size + 2
         msg = msg[:offset] + comment * 3 + msg[offset:]
+    return msg
+
+
+@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap"])
+def test_live_scaling_offloads_only_misses(mac, monkeypatch, case):
+    from test_qwen_direct_session import _StubAdapter
+
+    msg = _cruise_packet(case)
     workers = []
     loop_thread = threading.get_ident()
 
@@ -351,6 +358,91 @@ def test_live_scaling_offloads_only_misses(mac, monkeypatch, case):
         assert workers == []
     else:
         assert len(workers) == 1 and workers[0] != loop_thread
+
+
+def _preview_agent(mac, case):
+    mac.media(_cruise_packet(case))
+    agent = qwen_direct.QwenDirectLiveAgent(mac, adapter=QwenRealtimeAdapter("offline"), db_path=":memory:")
+    agent.duplex.transport.commit = AsyncMock()
+    agent.duplex.current = Speech(authority=(), key=(0, "1"), onset=0, busy=False)
+    return agent
+
+
+@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap", "no_executor"])
+def test_duplex_preview_reuses_jpeg_or_decodes_off_loop(mac, monkeypatch, case):
+    async def run():
+        agent = _preview_agent(mac, "legacy" if case == "no_executor" else case)
+        duplex = agent.duplex
+        speech = duplex.current
+        frame = mac.ring.newest()
+        opened = []
+        image_open = Image.open
+
+        def record_open(*args, **kwargs):
+            opened.append(threading.get_ident())
+            return image_open(*args, **kwargs)
+
+        try:
+            if case == "no_executor":
+                monkeypatch.delattr(type(agent), "_run_vision")
+            monkeypatch.setattr(Image, "open", record_open)
+            duplex.preview(speech)
+            await speech.preview
+            duplex.transport.commit.assert_awaited_once()
+            sent = duplex.transport.commit.await_args.kwargs["frame"]
+            assert (sent.seq, sent.frame_ts, sent.tier) == (frame.seq, frame.t, "cruise")
+            assert (sent.width, sent.height) == (1088, 704)
+            assert len(sent.jpeg) <= REALTIME_MAX_IMAGE_BYTES
+            if case == "aligned":
+                assert sent.jpeg is frame.jpeg and not opened
+            else:
+                assert opened and threading.get_ident() not in opened
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transition", ["cleared", "replaced", "epoch", "cancel", "finalized"])
+def test_duplex_preview_rechecks_speech_after_scaling(mac, monkeypatch, transition):
+    async def run():
+        agent = _preview_agent(mac, "legacy")
+        duplex = agent.duplex
+        speech = duplex.current
+        duplex.owner = speech
+        speech.eou.pcm_buf.extend(bytes(640))
+        run_vision = agent._run_vision
+
+        async def transition_before_return(*args, **kwargs):
+            result = await run_vision(*args, **kwargs)
+            if transition == "cleared":
+                duplex.current = None
+            elif transition == "epoch":
+                duplex.wire_epoch += 1
+            elif transition == "cancel":
+                agent._cancel_event.set()
+            else:
+                speech.eou.pcm_buf.extend(bytes(640))
+                speech.eou.commit()
+                duplex.current = None
+                if transition == "replaced":
+                    duplex.current = Speech(authority=(), key=(0, "2"), onset=1, busy=False)
+            return result
+
+        monkeypatch.setattr(agent, "_run_vision", transition_before_return)
+        try:
+            duplex.preview(speech)
+            await speech.preview
+            if transition == "finalized":
+                duplex.transport.commit.assert_awaited_once()
+                assert duplex.transport.commit.await_args.kwargs["audio_pcm"] == bytes(640)
+            else:
+                duplex.transport.commit.assert_not_awaited()
+                assert speech.preview is None
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
