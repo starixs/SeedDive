@@ -1711,7 +1711,9 @@ function island(){
       if(["answer_visible","failure_visible","transcript_visible","preview_visible"].includes(stage)){
         clearTimeout(collapse);
         pill.dataset.reply="true";
-        if(!choicesActive)collapse=setTimeout(()=>delete pill.dataset.reply,8000);
+        // Replies expire independently. Visible choices and confirmations
+        // keep the island expanded through their own CSS classes.
+        collapse=setTimeout(()=>delete pill.dataset.reply,8000);
       }
       visible(stage,caption.lastElementChild);
     }
@@ -1758,8 +1760,6 @@ function island(){
     }
     choicesActive=true;
     box.hidden=false;
-    clearTimeout(collapse);
-    pill.dataset.reply="true";
     pill.classList?.toggle("has-choices",true);
     return true;
   }
@@ -1809,8 +1809,6 @@ function island(){
     actions.append(allowBtn,denyBtn);
     bar.append(textEl,actions);
     bar.hidden=false;
-    clearTimeout(collapse);
-    pill.dataset.reply="true";
     pill.classList?.toggle("has-confirm",true);
     say("确认敏感操作",summary);
     confirmTick=setInterval(()=>{

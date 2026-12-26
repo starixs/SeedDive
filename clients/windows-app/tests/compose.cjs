@@ -487,11 +487,18 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
         append(...nodes){children.push(...nodes);}
       };
     };
-    const events={}, ids={}, replies=[], intervals=[];
+    const events={}, ids={}, replies=[], intervals=[], timers=new Map();
+    const expireReply=()=>{
+      const pending=[...timers].filter(([,ms])=>ms===8000);
+      assert.equal(pending.length,1);
+      const [fn]=pending[0];
+      timers.delete(fn);fn();
+    };
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     vm.runInNewContext(src,{
-      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      crypto:require("node:crypto"),requestAnimationFrame(){},
+      setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
       setInterval(fn){const h={fn,cleared:false};intervals.push(h);return h;},
       clearInterval(h){if(h)h.cleared=true;},
       window:{__TAURI__:{
@@ -501,13 +508,14 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
           if(name==="island_focus")return Promise.resolve();
           if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(true);}};
           if(name==="confirm_reply"){replies.push(payload);return Promise.resolve();}
+          if(name==="request")return Promise.resolve({text:"选哪条？",needs_input:true,options:["第一条","第二条"]});
           if(name==="panel")return Promise.resolve();
         }},
         event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
       }},
       document:{getElementById,createElement:()=>makeEl()},
       addEventListener(name,fn){events[name]=fn;},
-      localStorage:{getItem:()=>null,setItem(){}},
+      localStorage:{getItem:key=>key==="prefs"?JSON.stringify(p):null,setItem(){}},
       navigator:{mediaDevices:{}},
       btoa
     });
@@ -526,6 +534,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(JSON.stringify(replies),JSON.stringify([{confirmId:"c-1",approved:true}]));
     assert.equal(ids.confirmBar.hidden,true);
     assert.equal(pill.classList.contains("has-confirm"),false);
+    assert.equal(pill.dataset.reply,undefined,"approving must release the panel");
 
     // 2. Countdown timeout fails closed with approved=false.
     events.confirm_request({payload:{confirmId:"c-2",summary:"发送邮件",countdownS:2}});
@@ -536,6 +545,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     tick.fn();
     assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"c-2",approved:false}));
     assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(pill.dataset.reply,undefined,"a timed-out prompt must not pin the panel");
 
     // 3. Backend dismiss and Stop/cancel immediately hide confirm bar without sending stale replies.
     events.confirm_request({payload:{confirmId:"c-3",summary:"高风险命令",countdownS:10}});
@@ -547,6 +557,28 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.cancel();
     assert.equal(ids.confirmBar.hidden,true);
     assert.equal(pill.classList.contains("has-confirm"),false);
+    assert.equal(pill.dataset.reply,undefined,"Stop must release the panel");
+
+    // An interrupted answer keeps its own deadline. Controls keep the panel open independently.
+    ids.keyboard.onclick();
+    ids.prompt.value="打开文档";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ids.choices.hidden,false);
+    assert.equal(pill.dataset.reply,"true");
+    events.confirm_request({payload:{confirmId:"c-5",summary:"核对操作",countdownS:15}});
+    assert.equal(ids.choices.hidden,true);
+    assert.equal(ids.confirmBar.hidden,false);
+    events.confirm_dismiss({payload:{confirmId:"c-4"}});
+    assert.equal(pill.dataset.reply,"true");
+    expireReply();
+    assert.equal(pill.dataset.reply,undefined);
+    assert.equal(pill.classList.contains("has-confirm"),true);
+    await ids.confirmBar.children[1].children[1].onclick({isTrusted:true});
+    assert.equal(pill.classList.contains("has-confirm"),false);
+    assert.equal(pill.dataset.reply,undefined);
+    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"c-5",approved:false}));
+    assert.equal(replies.length,3);
   }
   console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
 })().catch(error=>{console.error(error);process.exitCode=1});

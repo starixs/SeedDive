@@ -1412,6 +1412,7 @@ fn execute_live(
             prev_results,
             ev.as_ref(),
         ) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             *slot = None;
             return Err(format!("画面捕获中断：{err}"));
         }
