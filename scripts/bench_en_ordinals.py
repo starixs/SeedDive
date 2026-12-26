@@ -31,6 +31,33 @@ def numbered_with_remove_rows() -> list[dict]:
     return controls
 
 
+def titled_with_descriptions(count: int = 10, remove: bool = True) -> list[dict]:
+    controls = [
+        dict(role="AXButton", title="View result", label=f"Search result {i + 1}", x=10, y=20 + i * 24, w=80, h=20)
+        for i in range(count)
+    ]
+    if remove:
+        controls.append(
+            dict(
+                role="AXButton",
+                title="Remove result",
+                label=f"Search result {count + 1}",
+                x=10,
+                y=20 + count * 24,
+                w=80,
+                h=20,
+            )
+        )
+    return controls
+
+
+def untitled_description_rows(remove: bool = True) -> list[dict]:
+    controls = [dict(role="AXButton", label="View result", x=10, y=20 + i * 24, w=80, h=20) for i in range(10)]
+    if remove:
+        controls.append(dict(role="AXButton", label="Remove result", x=10, y=20 + 10 * 24, w=80, h=20))
+    return controls
+
+
 def cases() -> list[dict]:
     literal_rows = avenue_rows()
     literal_rows[2]["title"] = "25TH   Avenue"
@@ -66,6 +93,27 @@ def cases() -> list[dict]:
         dict(id="mixed-action-crosses", query="11th result", controls=mixed_action_rows(), expected=None),
         dict(id="mixed-action-crosses-spoken", query="eleventh result", controls=mixed_action_rows(), expected=None),
         dict(id="mixed-action-stays", query="10th result", controls=mixed_action_rows(), expected=9),
+        dict(id="titled-description-crosses", query="11th result", controls=titled_with_descriptions(), expected=None),
+        dict(
+            id="titled-description-crosses-spoken",
+            query="eleventh result",
+            controls=titled_with_descriptions(),
+            expected=None,
+        ),
+        dict(id="titled-description-stays", query="10th result", controls=titled_with_descriptions(), expected=9),
+        dict(
+            id="titled-description-same-action",
+            query="11th result",
+            controls=titled_with_descriptions(11, remove=False),
+            expected=10,
+        ),
+        dict(
+            id="untitled-description-crosses",
+            query="11th result",
+            controls=untitled_description_rows(),
+            expected=None,
+        ),
+        dict(id="untitled-description-stays", query="10th result", controls=untitled_description_rows(), expected=9),
         dict(id="numbered-remove-21st", query="21st result", controls=numbered_with_remove_rows(), expected=None),
         dict(
             id="numbered-remove-compound-hyphen",

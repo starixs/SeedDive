@@ -956,8 +956,18 @@ def _action_shape(name: str) -> str:
 
 
 def _same_action_series(controls: list[dict]) -> bool:
-    """True when every control can share one visible action label shape."""
-    shapes = [{_action_shape(name) for name in _normalized_labels(c)} for c in controls]
+    """True when every control can share one visible action label shape.
+
+    A title is the primary visible name. When every row has one, compare title
+    shapes only: a shared description ("Search result 11") must not hide a
+    different action title ("Remove result"). Rows without a title fall back to
+    the remaining visible names.
+    """
+    titles = [c.get("title") for c in controls]
+    if all(isinstance(title, str) and title.strip() for title in titles):
+        shapes = [{_action_shape(title)} for title in titles]
+    else:
+        shapes = [{_action_shape(name) for name in _normalized_labels(c)} for c in controls]
     return not all(shapes) or bool(set.intersection(*shapes))
 
 

@@ -102,6 +102,25 @@ def test_an_ordinal_does_not_cross_into_a_different_action_label(query):
         assert match_ax("tenth result", controls)[0] is rows[9]
 
 
+@pytest.mark.parametrize("query", ["11th result", "eleventh result"])
+def test_action_series_compares_titles_before_descriptions(query):
+    rows = [row(i, "AXButton", "View result", label=f"Search result {i + 1}") for i in range(10)]
+    rows.append(row(10, "AXButton", "Remove result", label="Search result 11"))
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+        assert match_ax("10th result", controls)[0] is rows[9]
+    same = [row(i, "AXButton", "View result", label=f"Search result {i + 1}") for i in range(11)]
+    assert match_ax(query, same[::-1])[0] is same[10]
+
+
+def test_action_series_falls_back_to_other_names_without_titles():
+    rows = [dict(role="AXButton", label="View result", x=10, y=i * 20, w=80, h=12) for i in range(10)]
+    rows.append(dict(role="AXButton", label="Remove result", x=10, y=200, w=80, h=12))
+    for controls in (rows, rows[::-1]):
+        assert match_ax("11th result", controls) is None
+        assert match_ax("10th result", controls)[0] is rows[9]
+
+
 @pytest.mark.parametrize("query", ["21st result", "twenty-first result", "twenty first result"])
 def test_spoken_compound_ordinals_use_the_numbered_result_check(query):
     rows = [row(i, "AXLink", f"Result {i}") for i in range(1, 21)]
