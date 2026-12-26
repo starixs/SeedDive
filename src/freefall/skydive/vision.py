@@ -9,6 +9,7 @@ import asyncio
 import base64
 import binascii
 import math
+import threading
 import time
 from dataclasses import dataclass, replace
 from io import BytesIO
@@ -127,16 +128,19 @@ class PixelDiffTracker:
         # Single-hit / pre-promotion candidates: tile_idx -> (last_seen_ts, hits, max_px)
         self._ambient_candidates: dict[int, tuple[float, int, int]] = {}
         self._ambient_muted_until: float = 0.0
+        self._lock = threading.Lock()
 
     def reset(self) -> None:
-        self._ambient.clear()
-        self._ambient_candidates.clear()
-        self._ambient_muted_until = 0.0
+        with self._lock:
+            self._ambient.clear()
+            self._ambient_candidates.clear()
+            self._ambient_muted_until = 0.0
 
     def note_action_finished(self, now: float) -> None:
         """Pause ambient learning briefly so trailing post-action settle frames
         are never mistaken for background noise."""
-        self._ambient_muted_until = max(self._ambient_muted_until, now + self.ambient_cooldown_s)
+        with self._lock:
+            self._ambient_muted_until = max(self._ambient_muted_until, now + self.ambient_cooldown_s)
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.ambient_ttl_s
@@ -153,27 +157,48 @@ class PixelDiffTracker:
         post-action cooldown before promoting a tile into `_ambient` so a
         one-off settle frame or tooltip never poisons future detections.
         """
-        if now < self._ambient_muted_until:
-            return
         tiles, overflow = frame_diff_tiles(frame)
         if tiles is None or overflow:
             return
-        self._prune(now)
-        for idx, px, delta, _sw, _sh in tiles:
-            if px < 1 or delta < 1:
-                continue
-            existing = self._ambient.get(idx)
-            if existing is not None:
-                self._ambient[idx] = (now, max(existing[1], px))
-                continue
-            cand = self._ambient_candidates.get(idx)
-            hits = (cand[1] + 1) if cand is not None else 1
-            max_px = max(cand[2], px) if cand is not None else px
-            if hits >= self.min_ambient_hits:
-                self._ambient[idx] = (now, max_px)
-                self._ambient_candidates.pop(idx, None)
-            else:
-                self._ambient_candidates[idx] = (now, hits, max_px)
+        with self._lock:
+            if now < self._ambient_muted_until:
+                return
+            self._prune(now)
+            for idx, px, delta, _sw, _sh in tiles:
+                if px < 1 or delta < 1:
+                    continue
+                existing = self._ambient.get(idx)
+                if existing is not None:
+                    self._ambient[idx] = (now, max(existing[1], px))
+                    continue
+                cand = self._ambient_candidates.get(idx)
+                hits = (cand[1] + 1) if cand is not None else 1
+                max_px = max(cand[2], px) if cand is not None else px
+                if hits >= self.min_ambient_hits:
+                    self._ambient[idx] = (now, max_px)
+                    self._ambient_candidates.pop(idx, None)
+                else:
+                    self._ambient_candidates[idx] = (now, hits, max_px)
+
+    @staticmethod
+    def may_decode_jpeg(frames: Sequence[Any], raw_frame: Any | None) -> bool:
+        """Return True only when classify_change may need full-res JPEG decode."""
+        if raw_frame is None:
+            return False
+        raw_bytes = getattr(raw_frame, "jpeg", None)
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            return False
+        parsed_count = 0
+        latest = None
+        for f in frames:
+            tiles, _overflow = frame_diff_tiles(f)
+            if tiles is not None:
+                parsed_count += 1
+                latest = f
+        if parsed_count <= 1 or latest is None or latest is raw_frame:
+            return False
+        cur_bytes = getattr(latest, "jpeg", None)
+        return isinstance(cur_bytes, (bytes, bytearray)) and raw_bytes != cur_bytes
 
     @staticmethod
     def _click_tiles(x_norm: float, y_norm: float, *, edge_margin: float = 0.2) -> set[int]:
@@ -241,7 +266,9 @@ class PixelDiffTracker:
         if not parsed:
             return None
 
-        self._prune(now)
+        with self._lock:
+            self._prune(now)
+            ambient_snapshot = dict(self._ambient)
         eff_px = self.min_px if min_px is None else min_px
         eff_delta = self.min_delta if min_delta is None else min_delta
         click_tiles = self._click_tiles(click_norm[0], click_norm[1]) if click_norm else set()
@@ -330,7 +357,7 @@ class PixelDiffTracker:
                         if not _net_tile_changed(idx):
                             continue
                     return True, True
-                amb = self._ambient.get(idx)
+                amb = ambient_snapshot.get(idx)
                 if amb is not None:
                     # Escape hatch: a major real UI change landing on a small
                     # ambient tile (e.g. popup/content load) still counts.

@@ -188,6 +188,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<RoutineStep>(&s, "RoutineStep");
     check::<AnswerInsert>(&s, "AnswerInsert");
     check::<DrawEvent>(&s, "DrawEvent");
+    check::<UiAction>(&s, "UIAction");
 }
 
 #[test]
@@ -199,6 +200,8 @@ fn brain_payloads_round_trip_with_every_field() {
     check::<LiveState>(&s, "LiveState");
     check::<LiveTranscript>(&s, "LiveTranscript");
     check::<LiveActivity>(&s, "LiveActivity");
+    check::<UiSurface>(&s, "UISurface");
+    check::<UiSurfaceClose>(&s, "UISurfaceClose");
 }
 
 #[test]

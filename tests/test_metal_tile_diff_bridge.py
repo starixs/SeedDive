@@ -15,7 +15,6 @@ from PIL import Image
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.context import FailureRecord
 from freefall.skydive.dsl import ActionCommand
 from freefall.skydive.progress import TaskProgress
 from freefall.skydive.vision import (
@@ -165,7 +164,7 @@ def test_qwen_direct_vision_tile_grid_runs_with_zero_pil_jpeg_decodes():
                 settled = await asyncio.wait_for(wait_task, timeout=1.0)
                 assert settled == "screen_settled"
 
-                # 5. TaskProgress 16px anti-loop, hydrate_failures & wait hint consume frame_luma with 0 PIL decodes.
+                # 5. TaskProgress 16px click feedback & wait hint consume frame_luma with 0 PIL decodes.
                 progress = TaskProgress()
                 click = ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500")
                 luma1 = frame_tile_grid_luma(f1)
@@ -193,44 +192,11 @@ def test_qwen_direct_vision_tile_grid_runs_with_zero_pil_jpeg_decodes():
                     failed=True,
                     frame_luma=luma1,
                 )
-                assert (
-                    progress.should_block_click(click, frame_jpeg=f1.jpeg, frame_w=640, frame_h=400, frame_luma=luma1)
-                    is not None
-                )
-                # Genuine screen progression (200/1024 = 19.5% >= 8%) clears dead zone with 0 PIL decodes.
-                assert (
-                    progress.should_block_click(click, frame_jpeg=f2.jpeg, frame_w=640, frame_h=400, frame_luma=luma2)
-                    is None
-                )
-
-                hydrated = TaskProgress()
-                anchor_hash = agent._remember_click_anchor(f1.jpeg, luma1)
-                rec = FailureRecord(
-                    step_id=1,
-                    verb="click",
-                    raw="click 500 500",
-                    reason="effect_unknown",
-                    x_norm=500,
-                    y_norm=500,
-                    x_px=320,
-                    y_px=200,
-                    frame_w=640,
-                    frame_h=400,
-                    frame_hash=anchor_hash,
-                    hits=2,
-                    ts=1.0,
-                )
-                hydrated.hydrate_failures(
-                    [rec],
-                    frame_w=640,
-                    frame_h=400,
-                    frame_jpeg=f1.jpeg,
-                    anchor_jpegs=agent._click_anchors,
-                    frame_luma=luma1,
-                    anchor_lumas=agent._click_anchor_lumas,
-                )
-                assert len(hydrated.click_zones) == 1
-                assert hydrated.click_zones[0].anchor_luma == luma1
+                assert "同一区域" in progress.next_hint(f1.jpeg, frame_luma=luma1)
+                assert progress.consume_inspect_flag() == ("click_loop", None)
+                # Genuine screen progression (200/1024 = 19.5% >= 8%) clears the hint with 0 PIL decodes.
+                assert progress.next_hint(f2.jpeg, frame_luma=luma2) == ""
+                assert not progress.click_zones
         finally:
             await agent.close()
 
