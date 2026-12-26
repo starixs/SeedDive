@@ -434,6 +434,34 @@ def _mac_speaker_encoder(store):
     return profile, speaker.SpeakerEncoder(root)
 
 
+def _default_windows_speaker_store(data_dir=None):
+    from ..audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore, default_windows_profile_path
+
+    if sys.platform != "win32":
+        return None
+    return SpeakerProfileStore(DpapiProfileBackend(default_windows_profile_path(data_dir)))
+
+
+def _windows_speaker_encoder(store, *, data_dir=None):
+    """Load an optional ERes2NetV2 owner profile for Windows WS SpeakerExecutionLock."""
+    from ..audio import speaker_embedding as speaker
+
+    local = store is None
+    if local:
+        store = _default_windows_speaker_store(data_dir)
+    if store is None:
+        return None
+    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    if profile is None or not profile.enabled:
+        return None
+    root = speaker.default_speaker_models_root()
+    if local:
+        speaker._sherpa()
+        if not speaker.models_ready(root):
+            raise speaker.SpeakerModelUnavailableError("Missing speaker models")
+    return profile, speaker.SpeakerEncoder(root)
+
+
 class Session:
     private_click_negotiated = False
     private_table_span = None
@@ -446,6 +474,7 @@ class Session:
         self.voice_session_id = self.id
         # Optional gateway-owned store. No Keychain access for unconfigured sessions.
         self.mac_speaker_store = None
+        self.windows_speaker_store = None
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
         self.clock = SessionClock()
@@ -619,8 +648,13 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, /, **data):
-        if kind == "ink.draw" and self.platform == "windows" and data.get("shape") == "clear":
-            # Streaming cancellation can clear ink outside the drawing loop.
+        if (
+            kind == "ink.draw"
+            and self.platform == "windows"
+            and data.get("shape") == "clear"
+            and "ink.norm1000" not in self.capabilities
+        ):
+            # Legacy desktop-pipe cancellation clears ink outside the drawing loop.
             return bool(self.desktop and await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest()))
         if self.desktop:
             if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
@@ -777,16 +811,17 @@ class Session:
                 self.capabilities.add("draw")
                 if os.environ.get("STARDIVE_LIVE") == "1" and self.cfg.provider.startswith("ark:"):
                     self.capabilities.add("seed.direct")
-                if (
-                    self.private_capture
-                    and capture == "app"
-                    and "input.private_click" in self.capabilities
-                    and self.ring.newest() is None
-                ):
-                    from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+            if (
+                (self.desktop is not None or bool(self.owner_proof))
+                and self.private_capture
+                and capture == "app"
+                and "input.private_click" in self.capabilities
+                and self.ring.newest() is None
+            ):
+                from .windows_click import PRIVATE_CLICK_MAX_FRAMES
 
-                    self.private_click_negotiated = True
-                    self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
+                self.private_click_negotiated = True
+                self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -901,9 +936,6 @@ class Session:
             return
         if kind == 2 and self.live is not None:
             if getattr(self.live, "audio_paused", False):
-                return
-            if self.desktop and os.environ.get("STARDIVE_FILTER_MIC") == "1":
-                # This mode owns a single filtered input, the Windows UI pipe.
                 return
             if isinstance(self.live, ArkConversation):
                 self.live.feed_audio(payload, seq)
@@ -1729,6 +1761,26 @@ class Session:
     @property
     def direct_live_client(self):
         return self.owner and self.platform != "windows" and "seed.direct" in self.capabilities
+
+    @property
+    def stream_audio_live_client(self):
+        """Whether fast-brain live sessions may stream 20 ms speech frames directly.
+
+        Decoupled from `direct_live_client` (which controls skipping per-step
+        `WireGate` risk scoring): owner-proof-verified Windows WS live sessions
+        covering `raixis:` and `ark:` enable `stream_audio_live=True` while
+        retaining server-side `WireGate` risk checks and deny rules.
+        """
+        if self.direct_live_client:
+            return True
+        return bool(
+            self.owner
+            and self.owner_proof
+            and self.platform == "windows"
+            and "live" in self.capabilities
+            and self.desktop is None
+            and split_spec(self.cfg.provider)[0] in ("raixis", "ark")
+        )
 
     def brain(self, provider=None, decider=None, planning=False, model=None, *, direct=False, live_step=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
@@ -3283,29 +3335,6 @@ class Session:
             log("Could not record instant command timings")
 
     # ------------------------------------------------------------- live mode
-    async def _windows_live_input(self, microphone, hosted):
-        if microphone is None:
-            return None
-        from ..audio.windows_frontend import LiveInput
-
-        speaker = None
-        if hosted:
-            speaker_mode = os.getenv("STARDIVE_SPEAKER", "session")
-            if speaker_mode not in ("saved", "session", "off"):
-                raise ValueError("Invalid speaker mode")
-            if speaker_mode != "off":
-                from ..audio.windows_speaker import Speaker
-
-                speaker = await asyncio.to_thread(Speaker, speaker_mode == "saved")
-        return LiveInput(microphone, speaker=speaker, notify=self.desktop.send)
-
-    @staticmethod
-    def _attach_live_input(agent, stream):
-        agent.windows_input = stream
-        agent.mic_packets = deque()
-        agent.mic_task = None
-        agent.mic_overflow = False
-
     def _make_macos_audio_gate(self, settings):
         """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from freefall.audio.silero import SileroDetector
@@ -3329,6 +3358,19 @@ class Session:
             allow_fallback=False,
             max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
         )
+
+    def _make_windows_audio_gate(self, settings):
+        """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
+        from ..audio.silero import SileroDetector
+        from ..skydive.audio_gate import AudioGate
+
+        detector = SileroDetector(require_firered=True)
+        if not detector.available or detector.backend != "firered":
+            raise LiveStartError(
+                f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
+                "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
+            )
+        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
 
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
@@ -3448,24 +3490,6 @@ class Session:
                 return
             self._skydive_start = opening
         candidates = [spec]
-        microphone = None
-        if self.desktop and self.owner and os.environ.get("STARDIVE_FILTER_MIC") == "1":
-            try:
-                from .windows_ui import take_microphone
-
-                microphone = await asyncio.to_thread(take_microphone)
-            except asyncio.CancelledError:
-                if self._skydive_start == opening:
-                    await self.live_stop()
-                raise
-            except Exception:
-                if skydive:
-                    if self._skydive_start != opening:
-                        return
-                    self._skydive_start = None
-                why = "本地人声过滤初始化失败，请检查声纹设置与音频模型。"
-                await self.emit("live.state", on=False, provider=spec, error=why)
-                raise LiveStartError(why) from None
         for alt in () if skydive else fallbacks(spec):
             if not self.owner:
                 try:
@@ -3481,7 +3505,6 @@ class Session:
                 if skydive:
                     from ..live.qwen_direct import QwenDirectLiveAgent
 
-                    filtered = await self._windows_live_input(microphone, candidate == RAIXIS_SKYDIVE)
                     if self._live_writes:
                         await self._drain_retiring_writes()
                     if self._skydive_start != opening:
@@ -3491,7 +3514,8 @@ class Session:
                         return
                     audio_options = {}
                     speaker_lock = None
-                    if self.owner and resolve_platform(self.platform) == "macos":
+                    resolved_plat = resolve_platform(self.platform)
+                    if self.owner and resolved_plat == "macos":
                         from ..live.speaker_lock import SpeakerExecutionLock
 
                         try:
@@ -3524,19 +3548,61 @@ class Session:
                         audio_options = dict(
                             audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
                         )
+                    elif (
+                        self.owner
+                        and resolved_plat == "windows"
+                        and self.desktop is None
+                        and "live" in self.capabilities
+                    ):
+                        from pathlib import Path
+
+                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from ..live.speaker_lock import SpeakerExecutionLock
+
+                        try:
+                            loaded = await asyncio.to_thread(
+                                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                            )
+                        except Exception:
+                            raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
+                        if self._skydive_start != opening:
+                            return
+                        if loaded:
+                            profile, encoder = loaded
+                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
+                        else:
+                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, None)
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = MicProfileStore(root).resolve_gate_profile()
+                        gate = self._make_windows_audio_gate(settings)
+                        meta = dict(
+                            mic_uid=mic.mic_uid,
+                            device_name=mic.device_name,
+                            calibrated=mic.calibrated,
+                            sensitivity_mode=mic.sensitivity_mode,
+                            vad_backend=gate.detector.backend,
+                            profile_snr_db=mic.snr_db,
+                            effective_min_rms=settings.min_rms,
+                            effective_vad_threshold=settings.vad_threshold,
+                            speaker_lock_enabled=bool(loaded),
+                        )
+                        audio_options = dict(
+                            audio_gate=gate,
+                            audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            eou_default_silence_ms=450,
+                            eou_speculate_without_probe=True,
+                        )
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
                         speak=False,
-                        stream_audio_live=self.direct_live_client,
+                        stream_audio_live=self.stream_audio_live_client,
                         speaker_lock=speaker_lock,
                         record_replay=record_replay,
                         **audio_options,
                     )
                     ready = False
                     try:
-                        if filtered is not None:
-                            self._attach_live_input(agent, filtered)
                         await agent.start()
                         if self._skydive_start != opening:
                             return
@@ -3559,21 +3625,19 @@ class Session:
                                 vendor="raixis",
                             )
                         verified = True
-                    speaker_mode = os.environ.get("STARDIVE_SPEAKER", "off")
-                    if speaker_mode != "off" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
-                        if cand_vendor != "raixis" or speaker_mode not in ("session", "saved"):
-                            raise ValueError("Invalid speaker mode")
-                        from ..live.windows_speaker import SpeakerConversation
+                    agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
+                    if self.owner and resolve_platform(self.platform) == "windows" and self.desktop is None:
+                        try:
+                            loaded = await asyncio.to_thread(
+                                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                            )
+                        except Exception:
+                            raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
+                        if loaded:
+                            from ..audio.speaker_profile import WindowsVoiceFilter
 
-                        agent = SpeakerConversation(
-                            self, candidate, saved=speaker_mode == "saved", speak=speak, verified_logged_in=verified
-                        )
-                    else:
-                        agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
-                    if microphone is not None and speaker_mode == "off":
-                        agent.microphone = microphone
-                        agent.vad.pre_blocks = 13
-                        agent.vad.min_db = -58.0
+                            profile, encoder = loaded
+                            agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
                     if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
                         agent.vad.guard_quiet_onsets = True
                         if "STARDIVE_WINDOWS_ASR" in os.environ:
@@ -3582,14 +3646,6 @@ class Session:
                             agent.local_asr = take_asr(
                                 os.environ["STARDIVE_WINDOWS_ASR"], os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
                             )
-                        if microphone is not None:
-                            from ..audio.local_speech import LocalTranscription, preload
-
-                            # Lightweight preview only. Never use a partial result for a task or approval.
-                            agent.captioner = LocalTranscription(
-                                "sensevoice:small", os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
-                            )
-                            preload(agent.captioner.name)
                     break
                 if cand_vendor in ("seed-realtime", "raixis-realtime"):
                     if candidate == RAIXIS_REALTIME and self.desktop and not self.owner:
@@ -3600,7 +3656,7 @@ class Session:
                         raise ValueError("Raixis realtime requires a Raixis planner")
                     if self.capture_mode == "app" and not self.target_app:
                         raise ValueError("Select an app to share before starting Seed-Realtime")
-                if candidate == RAIXIS_REALTIME and microphone is not None and self.platform == "windows":
+                if candidate == RAIXIS_REALTIME and self.platform == "windows":
                     # Prepare the planner's HTTP pool before accepting a continuous
                     # stream of PCM. Windows can block during cold TLS setup.
                     from .windows_ui import prepare_planner
@@ -3629,10 +3685,6 @@ class Session:
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent_type = SeedRealtimeAgent if candidate in REALTIME_SPECS else LiveAgent
                 agent = agent_type(self, backend, resolver, decider, speak=speak)
-                if microphone is not None:
-                    self._attach_live_input(
-                        agent, await self._windows_live_input(microphone, candidate == RAIXIS_REALTIME)
-                    )
                 await agent.start()
                 break
             except asyncio.CancelledError:

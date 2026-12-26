@@ -982,6 +982,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "freefall-windows"
+version = "0.0.24"
+dependencies = [
+ "freefall-client-core",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2918,6 +2928,7 @@ name = "stardive-desktop"
 version = "0.0.24"
 dependencies = [
  "freefall-client-core",
+ "freefall-windows",
  "serde_json",
  "tauri",
  "tauri-build",

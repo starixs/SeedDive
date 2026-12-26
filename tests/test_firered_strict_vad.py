@@ -46,13 +46,17 @@ def test_firered_strict_no_degradation_forbids_silero_and_energy(tmp_path, monke
         strict_gate.feed_packet(bytes(640), 0.02)
         strict_gate.feed_packet(bytes(640), 0.04)
 
-    # 4. Production Session._real_make_macos_audio_gate fails closed with LiveStartError.
+    # 4. Production Session._real_make_macos_audio_gate and _real_make_windows_audio_gate
+    # both fail closed with LiveStartError (zero degradation on both platforms).
     ws = _FakeWS()
     s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
     s.owner = True
     s.platform = "macos"
     with pytest.raises(LiveStartError, match="FireRedVAD"):
         s._real_make_macos_audio_gate(None)
+    s.platform = "windows"
+    with pytest.raises(LiveStartError, match="FireRedVAD"):
+        s._real_make_windows_audio_gate(None)
 
 
 def test_bundled_vad_dirs_targets_models_firered_dir():
@@ -61,3 +65,35 @@ def test_bundled_vad_dirs_targets_models_firered_dir():
     assert len(dirs) == 2
     assert dirs[0].name == se.BUNDLED_FIRERED_DIR
     assert dirs[0].parent.name == "models"
+
+
+def test_windows_ort_c_bridge_registers_and_closes_dll_directory(tmp_path, monkeypatch):
+    """On Windows, _OrtCBridgeSession adds the DLL parent dir before CDLL and closes the cookie."""
+    import ctypes
+    import os
+    import sys
+
+    from freefall.audio import firered_vad as fv
+
+    fake_dll = tmp_path / "onnxruntime.dll"
+    fake_dll.write_bytes(b"")
+    events: list[tuple[str, str]] = []
+
+    class _Cookie:
+        def close(self):
+            events.append(("close", str(tmp_path)))
+
+    def fake_add_dll_directory(path: str):
+        events.append(("add", path))
+        return _Cookie()
+
+    def fake_cdll(path: str):
+        events.append(("cdll", path))
+        raise OSError("synthetic load failure")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "add_dll_directory", fake_add_dll_directory, raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", fake_cdll)
+    with pytest.raises(OSError, match="synthetic load failure"):
+        fv._OrtCBridgeSession(b"model", lib_path=fake_dll)
+    assert events == [("add", str(tmp_path)), ("cdll", str(fake_dll)), ("close", str(tmp_path))]
