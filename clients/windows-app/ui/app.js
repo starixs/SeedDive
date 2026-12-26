@@ -25,7 +25,8 @@ const BLOCKED_WIN_SHORTCUTS=new Set([
   "Ctrl+Shift+Space","Ctrl+C","Ctrl+V","Ctrl+X","Ctrl+Z","Ctrl+Y","Ctrl+A","Ctrl+S",
   "Ctrl+P","Ctrl+N","Ctrl+O","Ctrl+F","Ctrl+W","Ctrl+T","Ctrl+Tab","Ctrl+Shift+Z",
   "Ctrl+Shift+Esc","Ctrl+Alt+Delete","Alt+F4","Alt+Tab","Win+L","Win+D","Win+E",
-  "Win+R","Win+Tab","Win+V","Win+Shift+S","Win+Space"
+  "Win+R","Win+Tab","Win+V","Win+Shift+S","Win+Space",
+  "Ctrl+Win+Left","Ctrl+Win+Right","Ctrl+Win+D","Ctrl+Win+F4"
 ]);
 function voiceShortcutDisplay(spec){
   if(!spec)return "未设置";

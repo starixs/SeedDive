@@ -19,6 +19,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import errno
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -1046,6 +1048,66 @@ def get_access_token(
         return refreshed.access_token
 
 
+@dataclass(frozen=True)
+class _AccountClient:
+    base: str
+    timeout: float
+    factory: Callable[..., httpx.Client]
+    proxies: tuple[tuple[str, str], ...]
+    client: httpx.Client
+
+
+_account_lock = threading.Lock()
+_account_generation = 0
+_idle_account_client: _AccountClient | None = None
+
+
+def _close_idle_account_client() -> None:
+    global _idle_account_client, _account_generation
+    with _account_lock:
+        _account_generation += 1
+        idle, _idle_account_client = _idle_account_client, None
+    if idle:
+        idle.client.close()
+
+
+atexit.register(_close_idle_account_client)
+
+
+@contextlib.contextmanager
+def _account_client(base: str, timeout: float) -> Iterator[httpx.Client]:
+    """Keep one idle connection for explicit bearer checks. Never share cookies or in-flight clients."""
+    global _idle_account_client
+    factory = _http_client
+    proxies = tuple(sorted(urllib.request.getproxies().items()))
+    with _account_lock:
+        generation = _account_generation
+        idle, _idle_account_client = _idle_account_client, None
+    if (
+        not idle
+        or idle.base != base
+        or idle.timeout != timeout
+        or idle.factory is not factory
+        or idle.proxies != proxies
+    ):
+        if idle:
+            idle.client.close()
+        idle = _AccountClient(base, timeout, factory, proxies, factory(base, timeout=timeout))
+    keep = False
+    try:
+        yield idle.client
+        keep = True
+    finally:
+        idle.client.cookies.clear()
+        if keep:
+            with _account_lock:
+                # A request still running at logout must not repopulate the idle slot.
+                if generation == _account_generation:
+                    idle, _idle_account_client = _idle_account_client, idle
+        if idle:
+            idle.client.close()
+
+
 def fetch_account(
     *,
     access_token: str | None = None,
@@ -1077,7 +1139,11 @@ def fetch_account(
 
     def _get(bearer: str) -> httpx.Response:
         try:
-            with _http_client(base, transport=transport, timeout=timeout) as client:
+            with (
+                _account_client(base, timeout)
+                if access_token is not None and transport is None
+                else _http_client(base, transport=transport, timeout=timeout)
+            ) as client:
                 return client.get(
                     f"{base}/api/seeddive/v1/account",
                     headers={"authorization": f"Bearer {bearer}"},
@@ -1143,7 +1209,10 @@ def logout(
             except (httpx.HTTPError, RaixisAuthError, OSError):
                 remote_revoked = False
     finally:
-        cred_store.clear()
+        try:
+            cred_store.clear()
+        finally:
+            _close_idle_account_client()
     return {
         "logged_out": True,
         "had_session": had_session,

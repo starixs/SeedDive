@@ -28,6 +28,13 @@ class _Commit:
 
 
 @dataclass
+class _Warmup:
+    epoch: int
+    utterance_id: int
+    task: asyncio.Task[None]
+
+
+@dataclass
 class _Turn:
     key: tuple[int, int]
     end: int
@@ -67,6 +74,7 @@ class LazyTransport:
         self._handshake_timeout_s = float(handshake_timeout_s)
         self._max_pending_bytes = max_pending_bytes
         self._turn: _Turn | None = None
+        self._warmup: _Warmup | None = None
         self._last = (-1, -1)
         self._cancelled = -1
         self._idle: asyncio.Task | None = None
@@ -96,6 +104,55 @@ class LazyTransport:
         )
         t.task = asyncio.create_task(self._pump(t))
         return t
+
+    @property
+    def can_prewarm(self) -> bool:
+        return (
+            not self._closed
+            and not self._lock.locked()
+            and self._turn is None
+            and self._warmup is None
+            and self._adapter._ws is None
+        )
+
+    def prewarm(self, epoch: int, utterance_id: int) -> None:
+        """Open only the socket. The first send or text commit owns the turn and its key."""
+        if not self.can_prewarm or epoch <= self._cancelled or not self._allowed(epoch, utterance_id):
+            return
+        if self._idle:
+            self._idle.cancel()
+            self._idle = None
+        deadline = asyncio.get_running_loop().time() + self._handshake_timeout_s
+
+        async def warm():
+            if self._turn is not None:
+                self._check(self._turn)
+            elif self._closed or epoch <= self._cancelled or not self._allowed(epoch, utterance_id):
+                return
+            await self._open(deadline)
+
+        task = asyncio.create_task(warm())
+        self._warmup = _Warmup(epoch, utterance_id, task)
+        task.add_done_callback(self._warmed)
+
+    def _warmed(self, task):
+        # A local decision may leave the connection unused. Keep any refusal for
+        # the requesting utterance, without replaying it on a later command.
+        failed = not task.cancelled() and task.exception() is not None
+        if not self._warmup or self._warmup.task is not task:
+            return
+        if not failed:
+            self._warmup = None
+        if self._turn is None and (failed or self._adapter._ws is not None):
+            self._idle = asyncio.create_task(self._expire(self._last))
+
+    async def _open(self, deadline):
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("handshake expired")
+        async with asyncio.timeout_at(deadline):
+            await self._adapter.open(self._context.system_prompt)
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("handshake expired")
 
     async def _finish_failed_turn(self, t: _Turn) -> None:
         if not t.task.done():
@@ -213,17 +270,18 @@ class LazyTransport:
         started_at = loop.time()
         try:
             self._check(t)
-            if loop.time() >= t.deadline:
-                raise TimeoutError("handshake expired")
             had_ws = getattr(self._adapter, "_ws", None) is not None
-            async with asyncio.timeout_at(t.deadline):
-                await self._adapter.open(self._context.system_prompt)
+            warmup, self._warmup = self._warmup, None
+            if warmup and (not warmup.task.done() or warmup.utterance_id == t.key[1]):
+                await warmup.task
+                self._check(t)
+            # A superseded warmup may never dial. open() checks readiness under
+            # the session lock and also waits for an idle prompt refresh.
+            await self._open(t.deadline)
             dial_ms = (loop.time() - started_at) * 1000.0
             t.ws = getattr(self._adapter, "_ws", None)
             if not had_ws:
                 _log.info("lazy_transport_connected key=%s dial_ms=%.1f", t.key, dial_ms)
-            if loop.time() >= t.deadline:
-                raise TimeoutError("handshake expired")
             self._check(t)
             step = CHUNK_BYTES * 10
             while isinstance(packet := await t.queue.get(), bytes):
@@ -321,16 +379,24 @@ class LazyTransport:
     async def _expire(self, key):
         await asyncio.sleep(self._tail)
         if self._last == key and self._turn is None:
+            self._warmup = None
             _log.info("lazy_transport_idle_disconnect key=%s tail_s=%.1f", key, self._tail)
             await self._adapter.disconnect_idle()
 
+    def mark_cancelled(self, epoch: int, *, clear_audio: bool = False) -> None:
+        """Publish cancellation on the owner loop before its authority or epoch changes."""
+        self._cancelled = max(epoch, self._cancelled)
+        t = self._turn
+        if t and t.key[0] <= epoch:
+            t.preserve_socket = clear_audio and not t.committing
+
     async def clear_uncommitted_audio(self, epoch: int):
         """Discard uncommitted pre-streamed audio on `epoch` while keeping the warm WS open."""
+        self.mark_cancelled(epoch, clear_audio=True)
         t = None
         retire = False
         detached_ws = None
         async with self._lock:
-            self._cancelled = max(epoch, self._cancelled)
             cand = self._turn
             if not cand or cand.key[0] > epoch:
                 return
@@ -348,7 +414,9 @@ class LazyTransport:
                 t.preserve_socket = True
                 t.task.cancel("clear_audio")
                 await asyncio.gather(t.task, return_exceptions=True)
-                await self._adapter.clear_live_audio()
+                if t.ws is not None and getattr(self._adapter, "_ws", None) is t.ws:
+                    await self._adapter.clear_live_audio()
+                    self._idle = asyncio.create_task(self._expire(t.key))
                 return
         if detached_ws is not None:
             await ws_close_bounded(detached_ws, timeout_s=WS_CLOSE_TIMEOUT_S)
@@ -357,13 +425,22 @@ class LazyTransport:
         await asyncio.gather(t.task, return_exceptions=True)
 
     async def cancel(self, epoch: int, reason: str):
+        self.mark_cancelled(epoch)
         t = None
         detached_ws = None
         need_retire = False
         async with self._lock:
-            self._cancelled = max(epoch, self._cancelled)
             cand = self._turn
-            if not cand or cand.key[0] > epoch:
+            if cand and cand.key[0] > epoch:
+                return
+            if self._warmup and self._warmup.epoch <= epoch:
+                warmup, self._warmup = self._warmup, None
+                warmup.task.cancel(reason)
+                await asyncio.gather(warmup.task, return_exceptions=True)
+                # We took ownership from _warmed, possibly after open already finished.
+                if not cand and not self._closed and getattr(self._adapter, "_ws", None) is not None:
+                    self._idle = asyncio.create_task(self._expire(self._last))
+            if not cand:
                 return
             _log.info("lazy_transport_cancel epoch=%s key=%s reason=%s", epoch, cand.key, reason)
             self._turn = None
@@ -384,7 +461,8 @@ class LazyTransport:
 
     async def close(self):
         self._closed = True
-        await self.cancel(self._last[0], "close")
+        epoch = max(self._last[0], self._warmup.epoch) if self._warmup else self._last[0]
+        await self.cancel(epoch, "close")
         if self._idle:
             self._idle.cancel()
             await asyncio.gather(self._idle, return_exceptions=True)
