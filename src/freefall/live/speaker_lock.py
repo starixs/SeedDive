@@ -199,6 +199,7 @@ class SpeakerExecutionLock:
 
     async def _run_verify(self, ticket, done, audio: bytes, *, final: bool, minimum_s: float) -> Decision:
         t0 = time.perf_counter()
+
         # The worker owns the serial lock until native inference actually ends.
         async def extract():
             async with self._serial:

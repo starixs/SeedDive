@@ -317,7 +317,7 @@ def test_prewarm_syncs_latest_prompt_before_audio(monkeypatch, stage):
                     return peer
 
                 dial.side_effect = slow_dial
-            agent.s.live_context = lambda: "NEW_SHARED_WINDOW"
+            agent._custom_system_prompt = f"{agent.context.system_prompt}\nNEW_SHARED_WINDOW"
             await mic.feed(30)
             agent.flush_audio()
             try:

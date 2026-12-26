@@ -585,14 +585,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise asyncio.CancelledError
         except BaseException:
             if self._handshake_ws is ws:
-                await self.retire_socket(abort=True)
+                self._handshake_ws = None
+                if self._ws is None:
+                    self._recovery_allowed = True
+                    self._reset_socket_state(preserve_goal=True)
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                with suppress(Exception):
+                    transport.abort()
             else:
-                transport = getattr(ws, "transport", None)
-                if transport is not None:
-                    with suppress(Exception):
-                        transport.abort()
-                else:
-                    await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
+                await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
             raise
 
     async def close(self, *, abort: bool = False) -> None:
