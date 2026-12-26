@@ -30,7 +30,7 @@ class Socket:
         event = self.events.pop(0)
         if isinstance(event, Exception):
             raise event
-        return json.dumps({"type": event})
+        return json.dumps(event if isinstance(event, dict) else {"type": event})
 
     async def send(self, raw):
         self.sent.append(json.loads(raw))
@@ -183,6 +183,23 @@ def test_gateway_rejection(gateway, capsys, code, hint):
     asyncio.run(first_request_denied(g, hint))
     assert len(g.calls) == 1
     assert g.token not in capsys.readouterr().err + str(g.client.states) + str(g.client.answers)
+
+
+@pytest.mark.parametrize("created", [False, True])
+@pytest.mark.parametrize("code", ["data_inspection_failed", "DataInspectionFailed", "content_filter", 4422])
+def test_realtime_handshake_rejection_reaches_the_final_state(gateway, monkeypatch, capsys, created, code):
+    async def connect(*args, **kwargs):
+        ws = await gateway.connect(*args, **kwargs)
+        refusal = {"type": "error", "error": {"code": code, "message": gateway.token}}
+        ws.events = ["session.created", refusal] if created else [refusal]
+        return ws
+
+    monkeypatch.setattr(wire, "hosted_connect", connect)
+    asyncio.run(first_request_denied(gateway, "安全审核"))
+    assert len(gateway.calls) == 1
+    ws = gateway.calls[0][2]
+    assert ws.closed and len(ws.sent) == int(created)
+    assert gateway.token not in capsys.readouterr().err + str(gateway.client.states) + str(gateway.client.answers)
 
 
 async def first_request_denied(g, hint):

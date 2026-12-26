@@ -192,6 +192,27 @@ def test_session_error_before_media_is_redacted_and_closes(socket, ack):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_live_disconnect_preserves_only_the_inspection_category(socket, closed):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    async def run():
+        b = make_backend(SPEC, config())
+        handshake(socket)
+        await b.connect("", [])
+        if closed:
+            socket.incoming.put_nowait(ConnectionClosedError(Close(4422, FAKE_KEY), None, None))
+        else:
+            socket.push("error", error={"code": "data_inspection_failed", "message": FAKE_KEY})
+        events = [ev async for ev in b.events()]
+        assert [ev.kind for ev in events] == ["error", "closed"]
+        assert "safety filter" in events[0].text and FAKE_KEY not in events[0].text
+        assert "安全审核" in b.terminal_error and FAKE_KEY not in b.terminal_error
+
+    asyncio.run(run())
+
+
 def test_audio_cumulative_asr_output_transcript_tools_and_disconnect(socket):
     async def run():
         handshake(socket)

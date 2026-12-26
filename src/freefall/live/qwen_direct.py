@@ -43,6 +43,7 @@ from ..providers.base import ProviderError
 from freefall.redact import batch_redactor, error_text, redact_provider_text
 from ..skydive.adapters.base import ModelSessionAdapter
 from ..skydive.adapters.qwen_realtime import (
+    InspectionRefusal,
     QwenRealtimeAdapter,
     direct_error,
     hosted_error,
@@ -3104,7 +3105,15 @@ class QwenDirectLiveAgent:
             self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
             if callable(update_prompt):
-                await update_prompt(base_prompt)
+                try:
+                    await update_prompt(base_prompt)
+                except InspectionRefusal as exc:
+                    self._busy = False
+                    self.stats["last_error"] = "data_inspection_failed"
+                    if not self._turn_block_reason(turn_authority):
+                        await self._emit_reply(str(exc), text_input=text_input)
+                        await self.s.label("Listening")
+                    return
         if text_input:
             display_readonly = self._display_readonly(user_note)
             readonly_intent = display_readonly or is_readonly_intent(user_note)
