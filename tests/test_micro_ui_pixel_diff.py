@@ -207,7 +207,7 @@ def test_task_progress_allows_progressive_small_clicks_and_catches_click_cycle()
     assert verdicts[-1].is_cycle is True
     assert verdicts[-1].stall_reason == "click_cycle"
     assert "[Watchdog]" in verdicts[-1].watchdog_hint
-    assert loop_prog.consume_inspect_flag() is True
+    assert loop_prog.consume_inspect_flag() == ("watchdog", None)
 
 
 # ------------------------------------------------------------------ live session integration

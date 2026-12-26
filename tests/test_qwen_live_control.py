@@ -488,7 +488,7 @@ def test_fast_click_forwards_first_meaningful_frame_with_zero_settle_delay(tmp_p
     asyncio.run(run())
 
 
-def test_unrelated_corner_noise_does_not_confirm_empty_click_and_schedules_next_inspect(tmp_path):
+def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_path):
     from io import BytesIO
     from PIL import Image, ImageDraw
 
@@ -532,11 +532,10 @@ def test_unrelated_corner_noise_does_not_confirm_empty_click_and_schedules_next_
             assert agent.stats["last_error"] == "effect_unknown"
             assert "no_visual_change@500,500" in agent._unconfirmed
             assert "click 320 200" in agent._unknown_lines
-            assert agent._inspect_next_turn is True
-            # Next turn automatically escalates to inspect (2048t) and carries the detailed prev_receipt.
+            # An unrelated voice turn needs the whole screen and the unconfirmed receipt.
             await agent._run_utterance(bytes(640))
             assert tiers[0][0] == "cruise"
-            assert tiers[1][0] == "inspect"
+            assert tiers[1][0] == "cruise"
             assert "no_visual_change@500,500" in tiers[1][1]
         finally:
             await agent.close()

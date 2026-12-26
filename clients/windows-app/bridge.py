@@ -485,17 +485,22 @@ def check_custom_base_url(provider, raw_url):
     return url.rstrip("/")
 
 
-def _catalog_base_url(provider, custom_base_url=None):
+def _catalog_url(provider, custom_base_url=None):
     base = custom_base_url
     if not base:
         if provider == "bailian":
             base = BAILIAN_DEFAULT_BASE_URL
         else:
             base = DEFAULT_BASE_URLS.get(provider, "")
-    base = base.strip().rstrip("/")
-    if base.lower().endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
+    base = base.strip()
+    if not base:
+        return ""
+    # Only the path identifies the endpoint. Gateway query values can also end in slashes.
+    parts = urlsplit(base)
+    path = parts.path.rstrip("/")
+    if path.lower().endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")].rstrip("/")
+    return parts._replace(path=path + "/models").geturl()
 
 
 def _catalog_headers(provider, key):
@@ -546,14 +551,14 @@ def check_catalog(provider, key, *, model=None, base_url=None):
     else:
         key = None
     custom_url = check_custom_base_url(provider, base_url)
-    target_base = _catalog_base_url(provider, custom_url)
-    if not target_base:
+    catalog_url = _catalog_url(provider, custom_url)
+    if not catalog_url:
         raise Failure(f"请先填写 {label} 的接口地址。")
     target_model = (model or "").strip() or default_spec.split(":", 1)[1]
-    is_loopback = _is_loopback(urlsplit(target_base).hostname)
+    is_loopback = _is_loopback(urlsplit(catalog_url).hostname)
     try:
         with httpx.Client(trust_env=not is_loopback, follow_redirects=False, timeout=12) as client:
-            resp = client.get(target_base + "/models", headers=_catalog_headers(provider, key))
+            resp = client.get(catalog_url, headers=_catalog_headers(provider, key))
         status = resp.status_code
         if status != 200:
             code = ""
@@ -682,7 +687,9 @@ def problem(message, provider="raixis"):
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
-        if re.search(r"\bArk HTTP (403|404)\b", message):
+        if re.search(r"\bArk HTTP 404\b", message):
+            return "方舟请求失败（404）。请在「模型与语音」核对模型或推理接入点 ID、接口地址和账号权限。"
+        if re.search(r"\bArk HTTP 403\b", message):
             return "请检查方舟模型或推理接入点是否可用，以及账号的模型权限。"
         return "方舟请求未完成，请检查网络、接口地址和模型服务。"
     if provider in DIRECT:
@@ -1960,11 +1967,14 @@ class Task:
                     expired.set()
                     self.client.kill()
 
-            timer = threading.Timer(345 if self.live_id else 220, expire)
+            # Continuous live sessions no longer impose a 5-minute total-duration cutoff;
+            # idle silence is handled by auto-pausing listening in the UI (matching macOS).
+            timer = None if self.live_id else threading.Timer(220, expire)
             startup = threading.Timer(25, self.expire_live_start) if self.live_id else None
             if startup:
                 startup.start()
-            timer.start()
+            if timer:
+                timer.start()
             try:
                 lines_out = []
                 for raw in self.client.stdout:
@@ -1978,7 +1988,8 @@ class Task:
             finally:
                 if startup:
                     startup.cancel()
-                timer.cancel()
+                if timer:
+                    timer.cancel()
             self.live_ready = False
             self.service.kill()
             reader.join(timeout=1)

@@ -638,6 +638,10 @@ Operating rules:
 2. If the user corrects themselves mid-sentence (e.g. "不对", "哦不", "改成", "不要X，点Y"), strictly obey the final corrected target and never click the discarded target.
 3. If the target page, window, or item is genuinely ambiguous — such as multiple open windows/tabs matching the request, a bare pronoun with nothing selected, a spoken name plus a format word (e.g. "XX PDF") WITHOUT explicitly qualifying folder vs file when BOTH a folder whose literal name includes that format word AND a real file with that extension appear side-by-side on screen, or multiple contacts sharing a name without a qualifier — do NOT guess or click. Output `ask QUESTION | Option 1 | Option 2` with 2-4 concise clickable options so the user can reply by voice or click once to continue.
 4. If the target is uniquely identified (by an explicit type qualifier such as "真正的PDF文档" or "文件夹", by an existing highlighted selection when referring to the selected item, or by a unique role/department qualifier), act directly without asking for permission or confirmation.
+   For voice-spoken Chinese person/contact lookup (`[Active voice goal]` / `voice ASR` homophones):
+   - Match contacts by pronunciation/pinyin (e.g. "洪波" -> "王洪波"), not strict characters.
+   - In search boxes, type lowercase full pinyin without spaces (e.g. `hongbo`) first; if 0 results, fall back once to recognized characters or near-homophone pinyin (z/zh, c/ch, s/sh, n/ng, l/n). Never convert `[Active text goal]`, non-person words, file names, or message body to pinyin.
+   - Count individual contacts only (ignore group chats/messages/files): 1 same-pinyin match -> select; 2 or more -> `ask QUESTION | Option 1 | Option 2` with differentiators; 1 near-homophone -> open/view ok (name actual contact in `done`), ask before sending; 0 -> `ask` to confirm spelling.
 5. Use one `click X Y` to click or select an item, including a file. Use `double_click X Y` only for an explicit double-click or to open a file in a list that requires it. Before `type`, click the target input unless visibly focused.
 6. Never emit `done` in the same response as an unverified UI action (`click`, `double_click`, `type`, `key`). Execute the action first, inspect the next frame to visually confirm every requested effect (opened content/viewer, dropdown selection, typed text, save confirmation), and only then output `done REASON`.
 7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If dense small text or small controls are hard to read or click in a cruise frame, output `inspect` (full high-res) or `inspect X Y` (zoom around X,Y) first.
@@ -723,10 +727,13 @@ class FailureRecord:
     avoid_radius_px: int = 16
     ts: float = 0.0
 
-    def format_line(self) -> str:
+    def avoidance_key(self) -> str:
         # Expose only 0..1000 normalized grid coordinates to the model (ADR 0002).
         loc = f" avoid=({self.x_norm},{self.y_norm})" if self.x_norm is not None and self.y_norm is not None else ""
-        return f"[step {self.step_id}] {self.raw[:100]} -> {self.reason[:64]}{loc}"
+        return f"{self.raw[:100]} -> {self.reason[:64]}{loc}"
+
+    def format_line(self) -> str:
+        return f"[step {self.step_id}] {self.avoidance_key()}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2043,6 +2050,10 @@ class ContextManager:
                 steps.append(turn.step_id)
         return sorted(steps)[-12:]
 
+    def snapshot_failures(self) -> dict[str, FailureRecord]:
+        """Keep the latest occurrence of each visible failure, independent of step number."""
+        return {f.avoidance_key(): f for f in self._failures}
+
     def live_snapshot(
         self,
         *,
@@ -2082,7 +2093,7 @@ class ContextManager:
         if self._failures:
             parts.append(
                 "Failed actions & avoid zones (do not repeat same failed area):\n"
-                + "\n".join(f.format_line() for f in self._failures)
+                + "\n".join(f.format_line() for f in self.snapshot_failures().values())
             )
         if frame_steps:
             parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
@@ -2104,7 +2115,7 @@ class ContextManager:
         if self._live_tasks:
             durable_parts.append("tasks:" + ";".join(self._live_tasks.values()))
         if self._failures:
-            durable_parts.append("failures:" + "|".join(f.format_line() for f in self._failures))
+            durable_parts.append("failures:" + "|".join(sorted(self.snapshot_failures())))
         if self._live_notes:
             durable_parts.append("notes:" + self._live_notes)
         if durable_parts:

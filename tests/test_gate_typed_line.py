@@ -13,7 +13,7 @@ from brain_host import as_brain_host
 
 from freefall.commands import parse_line
 from freefall.safety import gate
-from freefall.safety.gate import TYPED_LINE_CAP, TYPED_LINE_NOTE, SafetyGate, Verdict
+from freefall.safety.gate import TYPED_LINE_CAP, TYPED_LINE_EDITED_REASON, TYPED_LINE_NOTE, SafetyGate, Verdict
 
 TERMINAL = 'text area "Terminal"'
 
@@ -139,6 +139,56 @@ def test_line_after():
     assert gate.line_after("a\nb") == "b"
     assert gate.line_after("a\u2028b\rc") == "c"
     assert gate.line_after("a \\\nb") is None, "a backslash continues the line"
+
+
+@pytest.mark.parametrize(
+    "tab_steps",
+    [
+        ["press tab"],
+        ["hold tab", "release tab"],
+        ["press shift+tab"],
+        ['type "\\t"'],
+    ],
+)
+def test_a_tab_completion_edit_asks_on_return(monkeypatch, tab_steps):
+    as_brain_host(monkeypatch, "macos")
+    g = SafetyGate(platform="macos")
+
+    async def run():
+        for raw in ['type "su"', *tab_steps, 'type "ls"']:
+            await g.finalize(parse_line(raw), Verdict("allow"))
+        assert g.typed_overflow is True
+        return g.ordered_verdict(parse_line("press return"), Verdict("allow"))
+
+    v = asyncio.run(run())
+    assert v.action == "confirm" and v.reason == TYPED_LINE_EDITED_REASON
+
+
+def test_a_tab_inside_typed_text_is_a_line_edit(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    g = SafetyGate(platform="macos")
+
+    async def run():
+        await g.finalize(parse_line('type "su\\tdo ls"'), Verdict("allow"))
+        assert g.typed_overflow is True
+        return g.ordered_verdict(parse_line("press return"), Verdict("allow"))
+
+    v = asyncio.run(run())
+    assert v.action == "confirm" and v.reason == TYPED_LINE_EDITED_REASON
+
+
+@pytest.mark.parametrize("tab_step", ["press tab", "press shift+tab", 'type "\\t"'])
+def test_tab_on_an_empty_line_does_not_false_trigger_overflow(monkeypatch, tab_step):
+    as_brain_host(monkeypatch, "macos")
+    g = SafetyGate(platform="macos")
+
+    async def run():
+        for raw in (tab_step, 'type "hello"'):
+            await g.finalize(parse_line(raw), Verdict("allow"))
+        assert g.typed_line == "hello" and g.typed_overflow is False
+        return g.ordered_verdict(parse_line("press return"), Verdict("allow"))
+
+    assert asyncio.run(run()).action == "allow"
 
 
 @pytest.mark.parametrize(

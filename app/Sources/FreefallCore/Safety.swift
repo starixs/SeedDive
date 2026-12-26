@@ -276,13 +276,16 @@ public struct FrameLumaGrid: Equatable, Sendable {
     public let width: Int
     public let height: Int
     public let samples: [UInt8]
+    /// Low-pass samples on the same lattice, for comparison across capture scales.
+    public let filtered: [UInt8]?
 
-    public init(cols: Int, rows: Int, width: Int, height: Int, samples: [UInt8]) {
+    public init(cols: Int, rows: Int, width: Int, height: Int, samples: [UInt8], filtered: [UInt8]? = nil) {
         self.cols = cols
         self.rows = rows
         self.width = width
         self.height = height
         self.samples = samples
+        self.filtered = filtered
     }
 
     /// True when the local patch around `point` (frame pixels) changed
@@ -297,9 +300,13 @@ public struct FrameLumaGrid: Equatable, Sendable {
                                allowCaretBlink: Bool = true,
                                allowScaledSameSurface: Bool = false) -> Bool {
         let cells = cols * rows
-        let dimsMatch = (width == other.width && height == other.height) || allowScaledSameSurface
+        let scaled = width != other.width || height != other.height
+        let lhs = scaled ? filtered ?? samples : samples
+        let rhs = scaled ? other.filtered ?? other.samples : other.samples
         guard cols > 0, rows > 0, width > 0, height > 0, other.width > 0, other.height > 0,
-              cols == other.cols, rows == other.rows, dimsMatch,
+              cols == other.cols, rows == other.rows, !scaled || allowScaledSameSurface,
+              !scaled || (filtered == nil) == (other.filtered == nil),
+              lhs.count == samples.count, rhs.count == other.samples.count,
               samples.count == other.samples.count,
               samples.count == cells || samples.count == 3 * cells else { return true }
         let planes = samples.count / cells
@@ -310,7 +317,7 @@ public struct FrameLumaGrid: Equatable, Sendable {
         let r0 = max(0, min(rows - 1, y0 * rows / height))
         let r1 = max(0, min(rows - 1, y1 * rows / height))
         var changed = 0
-        var minC = Int.max, maxC = -1
+        var caretColumn: Int?, previousRow: Int?
         for r in r0...r1 {
             let rowOffset = r * cols
             for c in c0...c1 {
@@ -318,23 +325,23 @@ public struct FrameLumaGrid: Equatable, Sendable {
                 var differs = false
                 for p in 0..<planes {
                     let off = p * cells + idx
-                    if abs(Int(samples[off]) - Int(other.samples[off])) > lumaThreshold {
+                    if abs(Int(lhs[off]) - Int(rhs[off])) > lumaThreshold {
                         differs = true
                         break
                     }
                 }
                 if differs {
-                    if !allowCaretBlink { return true }
+                    guard allowCaretBlink, changed < 5,
+                          caretColumn == nil || (caretColumn == c && previousRow == r - 1) else { return true }
                     changed += 1
-                    if c < minC { minC = c }
-                    if c > maxC { maxC = c }
+                    caretColumn = c
+                    previousRow = r
                 }
             }
         }
-        if changed == 0 { return false }
-        // A vertical blinking caret inside an input field spans <= 1 grid column.
-        if changed <= 5 && (maxC - minC) == 0 { return false }
-        return true
+        // Only a contiguous vertical stroke qualifies. A single changed
+        // sample may be a status light or a small icon.
+        return changed == 1
     }
 }
 
