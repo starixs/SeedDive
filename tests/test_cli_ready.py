@@ -14,13 +14,13 @@ from freefall.config import Config
 
 
 @pytest.fixture
-def start(monkeypatch, capsys):
+def start(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [])
     monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(decider="local", stt="off"))
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
     monkeypatch.setattr(server, "take_owner_token", lambda: None)
-    monkeypatch.setattr(server, "socket_path", lambda port: port)
+    monkeypatch.setattr(server, "socket_path", lambda port: tmp_path / f"{port}.sock")
     monkeypatch.setattr(server, "_socket_stat", lambda path: None)
 
     def run(host, requested, addresses, failure=None):
@@ -51,7 +51,8 @@ def start(monkeypatch, capsys):
                 yield
 
         async def start_control(handler, path):
-            calls.append(("control", path))
+            assert path.parent == tmp_path
+            calls.append(("control", int(path.stem)))
             if failure == "control":
                 raise OSError(errno.EADDRINUSE, "busy")
             return control()
