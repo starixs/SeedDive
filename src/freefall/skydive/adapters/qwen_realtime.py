@@ -254,6 +254,28 @@ def _check_error(error: object, stage: str) -> None:
         raise GatewayRefusal(realtime_error_message(error, hosted=True), stage, status, retry)
 
 
+def _authorize(base: str, model: str, token: str) -> None:
+    account = raixis_auth.fetch_account(api_base_url=base, access_token=token)
+    models = account.get("realtime_models")
+    if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
+        raise HostedError("当前锐识账号未开通千问实时语音。")
+
+
+@dataclass(frozen=True)
+class _AuthorizationKey:
+    base: str
+    model: str
+    token_digest: bytes
+    authorize: Callable
+    fetch_account: Callable
+
+
+@dataclass(frozen=True)
+class _Authorization:
+    key: _AuthorizationKey
+    expires_at: float
+
+
 class _ObservedSocket:
     def __init__(self, ws: ClientConnection, ordinal: int, observer: WireObserver) -> None:
         self._ws = ws
@@ -298,7 +320,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         max_hot_ws_turns: int | None = None,
     ) -> None:
         self.hosted_session = hosted_session
-        self._authorization: tuple[tuple, float] | None = None
+        self._authorization: _Authorization | None = None
         self.api_key = api_key.strip()
         self.model = model
         self.host = host
@@ -379,6 +401,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             status = exc.response.status_code if isinstance(exc, InvalidStatus) else getattr(exc, "status_code", None)
             if isinstance(exc, ConnectionClosed) and exc.rcvd:
                 status = exc.rcvd.code - 4000
+            if status in (401, 403):
+                self._authorization = None
             if status not in (402, 429, 500, 502, 503, 504):
                 self._clear_voice_goal()
                 self._recovery_allowed = False
@@ -416,18 +440,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await self.close(abort=True)
 
     async def _authorize(self, base: str, model: str, token: str) -> None:
-        fetch = raixis_auth.fetch_account
-        key = (base, model, hashlib.sha256(token.encode()).digest(), fetch)
+        key = _AuthorizationKey(
+            base, model, hashlib.sha256(token.encode()).digest(), _authorize, raixis_auth.fetch_account
+        )
         cached = self._authorization
-        if cached and cached[0] == key and time.monotonic() < cached[1]:
+        if cached and cached.key == key and time.monotonic() < cached.expires_at:
             return
         # Drop the previous identity before I/O. A cancelled lookup cannot publish a late result.
         self._authorization = None
-        account = await asyncio.to_thread(fetch, api_base_url=base, access_token=token)
-        models = account.get("realtime_models")
-        if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
-            raise HostedError("当前锐识账号未开通千问实时语音。")
-        self._authorization = (key, time.monotonic() + _AUTHORIZATION_TTL_S)
+        # Only the standard None-on-success contract grants a reusable check.
+        if await asyncio.to_thread(key.authorize, base, model, token) is None:
+            self._authorization = _Authorization(key, time.monotonic() + _AUTHORIZATION_TTL_S)
 
     async def _dial(self):
         if self.hosted_session is None:

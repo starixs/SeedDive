@@ -5,6 +5,8 @@ import threading
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from websockets.exceptions import ConnectionClosed
+from websockets.frames import Close
 
 from freefall import raixis_auth as auth
 from freefall.live import qwen_duplex
@@ -12,7 +14,7 @@ from freefall.live.base import resample_pcm16
 from freefall.skydive.adapters import qwen_realtime as wire
 from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, until, uploaded
 from test_mac_speaker_lock import SECOND
-from test_skydive_hosted import MODEL
+from test_skydive_hosted import MODEL, Socket
 from test_skydive_ws_window import _Peer, _Turn
 
 pytest_plugins = ["test_hosted_dial"]
@@ -45,6 +47,35 @@ def test_account_reuse_and_upgrade_denial(dial, monkeypatch, status):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("code", [4401, 4403])
+def test_handshake_denial_forces_account_recheck(dial, monkeypatch, code):
+    denied = Socket()
+    denied.events[-1] = ConnectionClosed(Close(code, "denied"), None)
+    monkeypatch.setattr(wire, "hosted_connect", AsyncMock(side_effect=[Socket(), denied, Socket()]))
+
+    async def run():
+        await dial.adapter.open("prompt")
+        await dial.adapter.disconnect_idle()
+        with pytest.raises(wire.HostedError):
+            await dial.adapter.open("prompt")
+        assert dial.accounts == ["Bearer saved"]
+        await dial.adapter.open("prompt")
+        await dial.adapter.close()
+        assert dial.accounts == ["Bearer saved"] * 2
+        dial.refresh.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_logout_closes_idle_account_client(dial, monkeypatch, tmp_path):
+    client = auth._http_client(auth.api_base())
+    monkeypatch.setattr(auth, "_http_client", Mock(return_value=client))
+    auth.fetch_account(access_token="saved")
+    assert not client.is_closed
+    auth.logout(store=auth.FileCredentialStore(tmp_path / "session.json"))
+    assert client.is_closed
+
+
 def test_account_cache_scope_and_expiry(dial, monkeypatch):
     now = [0.0]
     monkeypatch.setattr(wire, "time", Mock(monotonic=lambda: now[0]))
@@ -70,10 +101,15 @@ def test_account_cache_scope_and_expiry(dial, monkeypatch):
         await reconnect()
         await reconnect()
         fetch.assert_called_once()
+        authorize = Mock(wraps=wire._authorize)
+        monkeypatch.setattr(wire, "_authorize", authorize)
+        await reconnect()
+        await reconnect()
+        authorize.assert_called_once_with("https://other.invalid", MODEL, "saved")
         dial.adapter.model = "unavailable"
         with pytest.raises(wire.HostedError, match="开通"):
             await reconnect()
-        assert fetch.call_count == 2
+        assert fetch.call_count == 3
         await dial.adapter.close()
 
     asyncio.run(run())

@@ -1002,31 +1002,50 @@ def get_access_token(
         return refreshed.access_token
 
 
+@dataclass(frozen=True)
+class _AccountClient:
+    base: str
+    timeout: float
+    factory: Callable[..., httpx.Client]
+    client: httpx.Client
+
+
 _account_lock = threading.Lock()
-_idle_account_client: tuple[tuple, httpx.Client] | None = None
+_account_generation = 0
+_idle_account_client: _AccountClient | None = None
+
+
+def _close_idle_account_client() -> None:
+    global _idle_account_client, _account_generation
+    with _account_lock:
+        _account_generation += 1
+        idle, _idle_account_client = _idle_account_client, None
+    if idle:
+        idle.client.close()
 
 
 @contextlib.contextmanager
 def _account_client(base: str, timeout: float) -> Iterator[httpx.Client]:
     """Keep one idle connection for explicit bearer checks. Never share cookies or in-flight clients."""
     global _idle_account_client
-    key = (base, timeout, _http_client)
+    factory = _http_client
     with _account_lock:
+        generation = _account_generation
         idle, _idle_account_client = _idle_account_client, None
-    if idle and idle[0] == key:
-        client = idle[1]
-    else:
+    if not idle or idle.base != base or idle.timeout != timeout or idle.factory is not factory:
         if idle:
-            idle[1].close()
-        client = _http_client(base, timeout=timeout)
+            idle.client.close()
+        idle = _AccountClient(base, timeout, factory, factory(base, timeout=timeout))
     try:
-        yield client
+        yield idle.client
     finally:
-        client.cookies.clear()
+        idle.client.cookies.clear()
         with _account_lock:
-            previous, _idle_account_client = _idle_account_client, (key, client)
-        if previous:
-            previous[1].close()
+            # A request still running at logout must not repopulate the idle slot.
+            if generation == _account_generation:
+                idle, _idle_account_client = _idle_account_client, idle
+        if idle:
+            idle.client.close()
 
 
 def fetch_account(
@@ -1130,7 +1149,10 @@ def logout(
             except (httpx.HTTPError, RaixisAuthError, OSError):
                 remote_revoked = False
     finally:
-        cred_store.clear()
+        try:
+            cred_store.clear()
+        finally:
+            _close_idle_account_client()
     return {
         "logged_out": True,
         "had_session": had_session,
