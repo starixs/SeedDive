@@ -43,6 +43,17 @@ def open_managed_cold_store(
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
 
 
+def purge_before_hydration(store: ColdMemoryStore) -> bool:
+    """A revoked store must be cleared before any workspace can be loaded."""
+    try:
+        store.purge_scope("", vacuum=False)
+    except Exception:
+        with suppress(Exception):
+            store.close()
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class ManagedMemoryPolicy:
     """Single source of truth for whether a fast-brain session persists to disk."""
@@ -78,6 +89,20 @@ def resolve_managed_memory_policy(
         bool(getattr(session, "owner", False)) and bool(getattr(session, "memory_on", False)) and bool(data_dir)
     )
     if authorized:
+        # A live -> text transition can outlast the bounded writer drain.
+        # Never read through a second connection while a clear is outstanding.
+        agents = (
+            getattr(session, "live", None),
+            getattr(session, "_qwen_text_agent", None),
+            *getattr(session, "_retiring_live_agents", ()),
+        )
+        if any(
+            getattr(agent, "_managed_disk_db", False)
+            and not getattr(agent, "_writer_closing_store", False)
+            and getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
+            for agent in agents
+        ):
+            return ManagedMemoryPolicy(False, False, ":memory:", False)
         disk_path = Path(data_dir).expanduser() / MANAGED_DB_FILENAME
         return ManagedMemoryPolicy(
             use_disk=True,
@@ -112,11 +137,9 @@ def upgrade_context_to_managed_disk(
     """
     old_store: ColdMemoryStore = context.store
     new_store = open_managed_cold_store(disk_path, encrypt=True, reuse_frames=True)
-    purged = False
-    if pending_purge:
-        with suppress(Exception):
-            new_store.purge_scope("", vacuum=False)
-            purged = True
+    if pending_purge and not purge_before_hydration(new_store):
+        # Keep RAM and its queue intact, including the current generation.
+        return old_store, False
 
     # Drain any pending writes that captured `old_store` (`:memory:` writes run
     # synchronously on the event loop, never in a worker thread, so draining
@@ -230,4 +253,4 @@ def upgrade_context_to_managed_disk(
     if shutdown_pending:
         context.writes.put_nowait(None)
 
-    return old_store, purged
+    return old_store, pending_purge

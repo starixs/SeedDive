@@ -92,6 +92,7 @@ from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
 from ..skydive.memory_policy import (
     open_managed_cold_store,
+    purge_before_hydration,
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
@@ -411,6 +412,7 @@ class _LiveContext(ContextManager):
         self._proxy_request = 0
         self._proxy_published = 0
         self._purge_on_exit_prefix: str | None = None
+        self._purge_write: Callable[[], Any] | None = None
 
     previewing = False
     steering = False
@@ -597,6 +599,13 @@ class _LiveContext(ContextManager):
         """Synchronously wipe hot state, queued writes, and SQLite tables."""
         self.revoke_all(writer_active=False, purge_entire_db=False, disable_disk=False)
 
+    def queue_purge(self, prefix: str, *, vacuum: bool, archive_ids: tuple[int, ...] = ()) -> None:
+        # Keep the read barrier until this exact write succeeds. A dequeued
+        # write can still be blocked on the other side of asyncio.to_thread.
+        self._purge_on_exit_prefix = prefix
+        self._purge_write = partial(self.store.purge_scope, prefix, vacuum=vacuum, archive_ids=archive_ids)
+        self.writes.put_nowait((self._rev, None, self._purge_write))
+
     def revoke_all(
         self,
         *,
@@ -616,28 +625,22 @@ class _LiveContext(ContextManager):
             self.writes.task_done()
             if item is None:
                 shutdown_pending = True
-        archive_ids = list(self._archive_ids.values())
+        archive_ids = tuple(self._archive_ids.values())
         self.clear_all(purge_store=False)
         target_prefix = "" if purge_entire_db else self._prefix
-        if not writer_active or self.store.path == ":memory:":
-            try:
-                self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
-            except Exception:
-                self._purge_on_exit_prefix = target_prefix
-                raise
-        else:
-            self._purge_on_exit_prefix = target_prefix
-            self.writes.put_nowait(
-                (
-                    self._rev,
-                    None,
-                    partial(self.store.purge_scope, target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids),
-                )
-            )
+        self._purge_write = None
         if disable_disk:
             self._persistence_enabled = False
-        if shutdown_pending:
-            self.writes.put_nowait(None)
+        try:
+            if not writer_active or self.store.path == ":memory:":
+                self._purge_on_exit_prefix = target_prefix
+                self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
+                self._purge_on_exit_prefix = None
+            else:
+                self.queue_purge(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
+        finally:
+            if shutdown_pending:
+                self.writes.put_nowait(None)
 
     def _compact_header(self, summary: str) -> str:
         # Mirror compaction summaries directly into `_compacted_summary` while sharing
@@ -668,25 +671,28 @@ class _LiveContext(ContextManager):
     async def recall(self, step_id: int) -> ScaledFrame | None:
         if frame := self._hot_frame(step_id):
             return frame
-        if not self._persistence_enabled or self._hydration_error:
+        if not self._persistence_enabled or self._hydration_error or self._purge_on_exit_prefix is not None:
             return None
+        revision, store = self._rev, self.store
         archive_id = self._archive_ids.get(step_id)
         try:
-            if archive_id is None:
-                if self._stable_scope and self.store._read_uri is not None:
-                    return await asyncio.to_thread(self.store.load_scope_frame, self._prefix, step_id)
-                if self.store.path == ":memory:":
-                    return self.recall_frame(step_id)
-                return await asyncio.to_thread(self.recall_frame, step_id)
-            frame = await asyncio.to_thread(self.store.load_committed_frame, archive_id, self._prefix)
-            return replace(frame, seq=step_id) if frame is not None else None
+            if store.path == ":memory:":
+                return self.recall_frame(step_id)
+            if archive_id is not None:
+                frame = await asyncio.to_thread(store.load_committed_frame, archive_id, self._prefix)
+            elif self._stable_scope and store._read_uri is not None:
+                frame = await asyncio.to_thread(store.load_scope_frame, self._prefix, step_id)
+            else:
+                frame = await asyncio.to_thread(self.recall_frame, step_id)
         except sqlite3.Error:
             return None
+        # A read may have completed on the worker before revoke + re-enable.
+        if revision != self._rev or store is not self.store or not self._persistence_enabled:
+            return None
+        return replace(frame, seq=step_id) if frame is not None else None
 
     async def persist(self, rev: int, step: int | None, write: Callable[[], int | None]) -> None:
         if rev != self._rev:
-            if step is not None:
-                self._pending.pop(step, None)
             return
         raw_fn = write.func if isinstance(write, partial) else write
         owner = getattr(raw_fn, "__self__", None)
@@ -708,6 +714,9 @@ class _LiveContext(ContextManager):
                 return write()
 
         try:
+            if self._purge_on_exit_prefix is not None and write is not self._purge_write:
+                # A failed clear invalidates queued writes behind it.
+                raise sqlite3.OperationalError("memory clear pending")
             if target_store.path == ":memory:":
                 persist_one()
                 return
@@ -715,7 +724,7 @@ class _LiveContext(ContextManager):
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)
         finally:
-            if step is not None:
+            if step is not None and rev == self._rev:
                 self._pending.pop(step, None)
 
 
@@ -927,9 +936,13 @@ class QwenDirectLiveAgent:
         self._writer_closing_store = False
         self._retiring_writer: asyncio.Task[None] | None = None
         if self._managed_disk_db and getattr(session, "_pending_fastbrain_purge", False):
-            with suppress(Exception):
-                store.purge_scope("", vacuum=False)
+            if purge_before_hydration(store):
                 session._pending_fastbrain_purge = False
+            else:
+                _log.warning("fastbrain_memory_degraded_to_ram reason=clear_pending")
+                self._managed_disk_db = False
+                resolved_db = ":memory:"
+                store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         resolved_scope: str | None = scope_key
         if resolved_scope is None and str(resolved_db) != ":memory:":
             resolved_scope = self._compute_scope_key(resolved_db)
@@ -1174,16 +1187,18 @@ class QwenDirectLiveAgent:
                 exc.returncode,
             )
             return
+        if old_store is self.context.store:
+            _log.warning("fastbrain_memory_upgrade_skipped reason=clear_pending")
+            return
         if purged:
             self.s._pending_fastbrain_purge = False
-        if old_store is not self.context.store:
-            writer_active = self._write_worker is not None and not self._write_worker.done()
-            if writer_active and not self._closed:
-                # Close the old store on the single writer after any in-flight write completes.
-                self.context.writes.put_nowait((self.context._rev, None, old_store.close))
-            else:
-                with suppress(Exception):
-                    old_store.close()
+        writer_active = self._write_worker is not None and not self._write_worker.done()
+        if writer_active and not self._closed:
+            # Close the old store on the single writer after any in-flight write completes.
+            self.context.writes.put_nowait((self.context._rev, None, old_store.close))
+        else:
+            with suppress(Exception):
+                old_store.close()
         self._managed_disk_db = True
 
     def refresh_user_context(self) -> None:
@@ -1192,20 +1207,11 @@ class QwenDirectLiveAgent:
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
         if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self.context._hydration_error:
-            # If an earlier revocation purge failed, execute it BEFORE allowing new writes
-            # so `_purge_on_exit_prefix` never wipes newly persisted data at session shutdown.
-            if self.context._purge_on_exit_prefix is not None and getattr(self.s, "_pending_fastbrain_purge", False):
-                pending_prefix = self.context._purge_on_exit_prefix
-                self.context._purge_on_exit_prefix = None
-                self.context.writes.put_nowait(
-                    (
-                        self.context._rev,
-                        None,
-                        partial(self.context.store.purge_scope, pending_prefix, vacuum=True),
-                    )
-                )
-            elif self.context._purge_on_exit_prefix is not None and self.context.writes.empty():
-                self.context._purge_on_exit_prefix = None
+            # Retry a failed clear once ahead of the next writes. A queued
+            # or running clear already owns this position in the FIFO.
+            pending_prefix = self.context._purge_on_exit_prefix
+            if pending_prefix is not None and self.context._purge_write is None:
+                self.context.queue_purge(pending_prefix, vacuum=True)
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
@@ -1449,29 +1455,38 @@ class QwenDirectLiveAgent:
 
     async def _drain_writes(self) -> None:
         """One store operation in flight per session, including during shutdown."""
+        final_attempt: int | None = None
         try:
             while True:
                 item = await self._write_queue.get()
                 try:
                     if item is None:
+                        # Preserve FIFO and the shutdown sentinel across the
+                        # final cleanup. Revocation can supersede it while
+                        # SQLite is busy. Retry at most once per generation.
+                        prefix = self.context._purge_on_exit_prefix
+                        if prefix is not None and final_attempt != self.context.generation:
+                            final_attempt = self.context.generation
+                            self.context.queue_purge(prefix, vacuum=False)
+                            self._write_queue.put_nowait(None)
+                            continue
                         break
                     _, _, write_fn = item
-                    fn = getattr(write_fn, "func", None)
-                    is_purge = fn == self.context.store.purge_scope or getattr(fn, "__name__", "") == "purge_scope"
                     await self.context.persist(*item)
-                    if is_purge:
+                    if write_fn is self.context._purge_write:
+                        self.context._purge_write = None
                         self.context._purge_on_exit_prefix = None
-                        self.s._pending_fastbrain_purge = False
+                        if self._managed_disk_db:
+                            self.s._pending_fastbrain_purge = False
                     self.stats["async_writes_completed"] += 1
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
                     self.stats["write_failures"] += 1
-                    err_fn = getattr(item[2], "func", None) if item is not None else None
-                    is_purge = (
-                        err_fn == self.context.store.purge_scope or getattr(err_fn, "__name__", "") == "purge_scope"
-                    )
-                    if is_purge:
-                        self.s._pending_fastbrain_purge = True
+                    if item is not None and item[2] is self.context._purge_write:
+                        self.context._purge_write = None
+                        if self._managed_disk_db:
+                            self.context._persistence_enabled = False
+                            self.s._pending_fastbrain_purge = True
                         from ..server.session import log as session_log
 
                         session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
@@ -1489,19 +1504,6 @@ class QwenDirectLiveAgent:
                     # ready input and cancellation callbacks before handing
                     # the next write to the worker, including after stale writes.
                     await asyncio.sleep(0)
-            while self.context._purge_on_exit_prefix is not None:
-                pending_prefix = self.context._purge_on_exit_prefix
-                self.context._purge_on_exit_prefix = None
-                try:
-                    if self.context.store.path == ":memory:":
-                        self.context.store.purge_scope(pending_prefix, vacuum=False)
-                    else:
-                        await asyncio.to_thread(self.context.store.purge_scope, pending_prefix, vacuum=False)
-                    self.s._pending_fastbrain_purge = False
-                except Exception as exc:
-                    self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
-                    self.s._pending_fastbrain_purge = True
-                    break
         finally:
             self._writer_closing_store = True
             store = self.context.store
