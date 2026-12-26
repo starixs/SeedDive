@@ -350,7 +350,8 @@ async def _local_review(s, item, reply, frame, step, stopping):
         not isinstance(token, str)
         or not re.fullmatch(r"[0-9a-f]{64}", token)
         or not isinstance(summary, str)
-        or not 0 < len(summary) <= 80
+        or not summary.strip()
+        or len(summary) > 80
         or not summary.isprintable()
         or stopping()
     ):

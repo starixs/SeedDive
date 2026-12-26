@@ -10,7 +10,7 @@ from freefall.server.session import HEADER, Session
 from test_protocol_spec import DEFS, FakeWS, client_says, errors, jpeg
 
 
-@pytest.mark.parametrize("decision", ["approve", "cancel", "timeout", "scope", "invalid"])
+@pytest.mark.parametrize("decision", ["approve", "cancel", "timeout", "scope", "invalid", "empty", "paused", "refresh"])
 def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
     from brain_host import as_brain_host
 
@@ -65,11 +65,15 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
                             obs = {"via": "none", "posted": "0", "confirm_token": token, "confirm_summary": summary}
                             if decision == "invalid":
                                 obs["posted"] = "1"
+                            if decision == "empty":
+                                obs["confirm_summary"] = "   "
                             result.update(ok=False, error="local_ax_guard_confirm", observed=obs)
                         else:
-                            assert len(commands) == 2 and decision == "approve"
+                            assert len(commands) == 2 and decision in ("approve", "refresh")
                             assert item["confirm_token"] == token and "confirm_handoff" not in item
                             assert item["line"] == commands[0]["line"]
+                            if decision == "refresh":
+                                assert item["frame_seq"] == 18
                         await client_says(s, "computer.command.results", sent, results=[result])
                     elif ev["type"] == "confirm.request":
                         assert not errors(ev)
@@ -82,14 +86,32 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
                         assert not s.pending[key].done()
                         if decision == "scope":
                             s.target_app = "changed"
+                        if decision in ("paused", "refresh"):
+                            if decision == "paused":
+                                s.note_frames_held("synthetic pause")
+                                s.note_frames_held(None)
+                            # Same pixels and geometry can be shared again after a pause.
+                            s.media(HEADER.pack(1, 0.6, 18) + jpeg())
+                            await client_says(
+                                s,
+                                "media.frame.meta",
+                                sent,
+                                seq=18,
+                                width=128,
+                                height=96,
+                                display=1,
+                                scale=2.0,
+                                changed_rect=[],
+                            )
+                            assert s.frame_hold(s.ring.newest()) is None
                         if decision == "timeout":
                             s.resolve(key, None)
                         else:
                             await client_says(s, "confirm.reply", sent, confirm_id=key, approved=decision != "cancel")
                         await client_says(s, "confirm.reply", sent, confirm_id=key, approved=True)
                 await work
-            assert len(cards) == int(decision != "invalid")
-            assert len(commands) == (2 if decision == "approve" else 1)
+            assert len(cards) == int(decision not in ("invalid", "empty"))
+            assert len(commands) == (2 if decision in ("approve", "refresh") else 1)
         finally:
             work.cancel()
             await s.close()
