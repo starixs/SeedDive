@@ -369,9 +369,7 @@ def test_real_writer_authority_blocked_check_records_skip_without_leaking(
         monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", fake_transcribe)
 
         try:
-            await s.create(
-                {"modes": ["drive"], "mode": "drive", "capture": "app", "target_app": "Notes"}
-            )
+            await s.create({"modes": ["drive"], "mode": "drive", "capture": "app", "target_app": "Notes"})
             await start(s, True)
             replay = s.live.replay
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg())

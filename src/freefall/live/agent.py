@@ -34,6 +34,7 @@ from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..platforms import PLATFORM_NAMES
 from ..types import Frame, ToolSpec
+from freefall.ui_surface import CAP_UI_SURFACE, UI_TOOL
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Ambiguous, Found, Resolver
 
@@ -85,16 +86,28 @@ def live_prompt(platform: str | None = None) -> str:
     return _LIVE_TEMPLATE.format(computer=computer, key="cmd+a" if platform == "macos" else "ctrl+a")
 
 
-def windows_desktop_open(session) -> bool:
+def windows_desktop_open(session, mode=None) -> bool:
     """True when a verified Windows desktop full-screen Drive session can run native `open`."""
     return (
         not getattr(session, "local", True)
-        and live_platform(session) == "windows"
-        and session.mode == "drive"
+        and getattr(session, "platform", None) == "windows"
+        and (mode or session.mode) == "drive"
         and session.capture_mode == "screen"
         and not session.target_app
         and bool(getattr(session, "owner", False))
-        and getattr(session, "desktop", None) is not None
+        and bool(getattr(session, "owner_proof", None))
+        and "input.open_app" in session.capabilities
+    )
+
+
+def windows_app_name(name: str) -> bool:
+    """Reject paths, links and switches before the client's exact catalog lookup."""
+    return (
+        bool(name)
+        and name == name.strip()
+        and name.isprintable()
+        and not name.startswith(("-", ".", "~"))
+        and not re.search(r"[\\/:\"<>|?*]|\s-\S", name)
     )
 
 
@@ -419,7 +432,15 @@ class LiveAgent:
         live_context = getattr(self.s, "live_context", None)
         if callable(live_context) and (extra := live_context()):
             instructions = instructions + "\n\n" + extra
-        await self.backend.connect(instructions, TOOLS)
+        tools = list(TOOLS)
+        if CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
+            tools.append(UI_TOOL)
+            instructions += (
+                '\n- ui(...): render a lightweight native micro-surface on screen (e.g. preset="countdown" with '
+                "duration_s and label for a locally ticking pinned countdown, or a concise island card). "
+                "Never use ui for high-risk confirmations or permissions."
+            )
+        await self.backend.connect(instructions, tools)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._pump("events", self._events)),
@@ -825,6 +846,7 @@ class LiveAgent:
             "say": self.tool_say,
             "task": self.tool_task,
             "draw": self.tool_draw,
+            "ui": self.tool_ui,
         }.get(name)
 
     async def _tool(self, ev: LiveEvent) -> None:
@@ -1134,6 +1156,9 @@ class LiveAgent:
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])
         return {"ok": True}
+
+    async def tool_ui(self, **kwargs) -> dict:
+        return await self.s.dispatch_ui_tool(kwargs)
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s

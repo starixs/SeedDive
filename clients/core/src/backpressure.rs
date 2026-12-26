@@ -369,6 +369,7 @@ impl<T: Transport + Send + 'static> IoBackend for GenericBackend<T> {
 pub struct PrioritizedTransport {
     shared: Arc<Shared>,
     incoming_rx: Receiver<Result<Incoming, String>>,
+    shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -383,17 +384,22 @@ impl PrioritizedTransport {
         let wake_shared = Arc::clone(&shared);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_shared.signal_incoming());
         let ws = WsTransport::connect_with_wake(url, timeout, Some(wake))?;
-        Ok(Self::spawn_with_shared(ws, shared))
+        let shutdown_hook = ws.shutdown_handle();
+        Ok(Self::spawn_with_shared(ws, shared, shutdown_hook))
     }
 
     /// Wrap any `Transport + Send + 'static` (e.g. `MemTransport` or a slow mock
     /// transport in tests) with media/control backpressure isolation.
     pub fn from_transport<T: Transport + Send + 'static>(transport: T, cfg: BackpressureConfig) -> Self {
         let shared = Arc::new(Shared::new(cfg));
-        Self::spawn_with_shared(GenericBackend(transport), shared)
+        Self::spawn_with_shared(GenericBackend(transport), shared, None)
     }
 
-    fn spawn_with_shared<B: IoBackend>(backend: B, shared: Arc<Shared>) -> Self {
+    fn spawn_with_shared<B: IoBackend>(
+        backend: B,
+        shared: Arc<Shared>,
+        shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let (incoming_tx, incoming_rx) = channel::<Result<Incoming, String>>();
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -403,6 +409,7 @@ impl PrioritizedTransport {
         Self {
             shared,
             incoming_rx,
+            shutdown_hook,
             worker: Some(worker),
         }
     }
@@ -420,10 +427,19 @@ impl PrioritizedTransport {
     }
 
     /// Explicit graceful shutdown (also invoked automatically on [`Drop`]).
+    /// Breaks any blocked socket write via `shutdown_hook` (`TcpStream::shutdown(Both)`)
+    /// BEFORE joining the I/O worker so app teardown can never deadlock against a
+    /// non-reading peer.
     pub fn shutdown(&mut self) {
         if let Ok(mut guard) = self.shared.state.lock() {
             guard.closed = true;
+            guard.audio.clear();
+            guard.video.clear();
+            guard.control.clear();
             self.shared.wake.notify_all();
+        }
+        if let Some(hook) = self.shutdown_hook.take() {
+            hook();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -810,6 +826,51 @@ mod tests {
         t.send_text(r#"{"type":"live.stop","data":{}}"#.into()).unwrap();
         assert_eq!(t.recv(Duration::from_secs(2)).unwrap(), Some(Incoming::Closed));
         drop(t);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_prioritized_transport_shutdown_unblocks_full_send_buffer_without_deadlock() {
+        // Peer completes the WebSocket handshake and then intentionally stops reading
+        // so the kernel TCP send buffer saturates and blocks the I/O worker mid-write.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}{SESSION_PATH}", listener.local_addr().unwrap());
+        let (release_tx, release_rx) = channel::<()>();
+        let (accepted_tx, accepted_rx) = channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ws = tungstenite::accept(stream).unwrap();
+            let _ = accepted_tx.send(());
+            // Hold the socket open without reading until the client finishes shutdown.
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        });
+
+        let mut t =
+            PrioritizedWsTransport::connect(&url, Duration::from_secs(5), BackpressureConfig::default()).unwrap();
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Flood large control frames (~16 MiB total) so the loopback TCP send buffer
+        // fills completely and parks `stardive-ws-io` inside a blocking `TcpStream::write`.
+        let payload = "x".repeat(256 * 1024);
+        for _ in 0..64 {
+            if t.send_text(payload.clone()).is_err() {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+
+        // `shutdown()` must break the blocked write via `TcpStream::shutdown(Both)`
+        // before joining the worker, returning well within bounded time (never deadlocking
+        // and not even waiting for the 5 s write timeout).
+        let started = Instant::now();
+        t.shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "PrioritizedTransport::shutdown stalled for {elapsed:?} against a non-reading peer"
+        );
+
+        let _ = release_tx.send(());
         server.join().unwrap();
     }
 }

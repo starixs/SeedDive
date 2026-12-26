@@ -203,9 +203,7 @@ def test_declined_step_does_not_run_following_keys_or_retry():
         return False
 
     script = 'type "sample"\npress tab\ndone "filled"\n'
-    brain, provider, backend, _ = make(
-        script, decider=FakeDecider({"risk": 4}), app_response_timeout_s=0.01
-    )
+    brain, provider, backend, _ = make(script, decider=FakeDecider({"risk": 4}), app_response_timeout_s=0.01)
     brain.gate.live = True
     brain.gate.confirm = decline
     result = asyncio.run(brain.run("fill the form"))
@@ -215,9 +213,7 @@ def test_declined_step_does_not_run_following_keys_or_retry():
 
 
 def test_typing_no_at_the_prompt_does_not_trigger_another_attempt():
-    brain, provider, backend, _ = make(
-        'type "sample"\n', decider=FakeDecider({"risk": 4}), app_response_timeout_s=0.01
-    )
+    brain, provider, backend, _ = make('type "sample"\n', decider=FakeDecider({"risk": 4}), app_response_timeout_s=0.01)
 
     async def decline(cmd, verdict):
         # The input monitor also sees the user's answer in the terminal.

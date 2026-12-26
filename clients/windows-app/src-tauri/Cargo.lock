@@ -218,12 +218,27 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec 0.8.0",
+]
+
+[[package]]
+name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.10.2",
 ]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bit-vec"
@@ -734,7 +749,7 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8e6286eca0cd183d236fad42b846e59e925d6cba6e948173d0b2335531346c94"
 dependencies = [
- "bit-set",
+ "bit-set 0.11.1",
  "cssparser",
  "foldhash",
  "html5ever",
@@ -874,6 +889,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -964,8 +990,9 @@ dependencies = [
 
 [[package]]
 name = "freefall-client-core"
-version = "0.0.24"
+version = "0.0.26"
 dependencies = [
+ "freefall-lines",
  "freefall-protocol",
  "getrandom 0.4.4",
  "serde",
@@ -974,16 +1001,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "freefall-lines"
+version = "0.0.26"
+dependencies = [
+ "freefall-pycompat",
+ "serde_json",
+]
+
+[[package]]
 name = "freefall-protocol"
-version = "0.0.24"
+version = "0.0.26"
 dependencies = [
  "serde",
  "serde_json",
 ]
 
 [[package]]
+name = "freefall-pycompat"
+version = "0.0.26"
+dependencies = [
+ "fancy-regex",
+]
+
+[[package]]
 name = "freefall-windows"
-version = "0.0.24"
+version = "0.0.26"
 dependencies = [
  "freefall-client-core",
  "serde_json",
@@ -2925,7 +2967,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stardive-desktop"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "freefall-client-core",
  "freefall-windows",

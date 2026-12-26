@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_compare import read_report  # noqa: E402
 from bench_speed import click_positions, comparable, pct, replay_table, table  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -175,7 +176,7 @@ SECTIONS = (
 
 
 def load(name: str, runs_dir: Path) -> dict:
-    return json.loads((runs_dir / f"{name}.json").read_text(encoding="utf-8"))
+    return read_report(runs_dir / f"{name}.json")
 
 
 def command(args: dict) -> str:
@@ -456,11 +457,15 @@ def render(runs_dir: Path = RUNS) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_picks(runs_dir: Path) -> str:
+    return json.dumps(model_picks(runs_dir), indent=2) + "\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="exit 1 if either output differs from the raw runs")
     args = ap.parse_args()
-    outputs = {OUT: render(), PICKS: json.dumps(model_picks(RUNS), indent=2) + "\n"}
+    outputs = {OUT: render(), PICKS: render_picks(RUNS)}
     for path, text in outputs.items():
         if args.check:
             if not path.exists() or path.read_text(encoding="utf-8") != text:

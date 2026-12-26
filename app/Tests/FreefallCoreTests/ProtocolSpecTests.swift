@@ -55,6 +55,9 @@ import Testing
         "LiveActivity": { _ = try JSONDecoder().decode(LiveActivity.self, from: $0) },
         "AXQuery": { _ = try JSONDecoder().decode(AXQuery.self, from: $0) },
         "FrameRequest": { _ = try JSONDecoder().decode(FrameRequest.self, from: $0) },
+        "UIAction": { _ = try JSONDecoder().decode(UIAction.self, from: $0) },
+        "UISurface": { _ = try JSONDecoder().decode(UISurface.self, from: $0) },
+        "UISurfaceClose": { _ = try JSONDecoder().decode(UISurfaceClose.self, from: $0) },
     ]
 
     @Test func everySpecExampleDecodesIntoItsSwiftType() throws {
@@ -103,5 +106,6 @@ import Testing
         #expect(try keys(InputTextAppend(text: "click", liveProvider: LiveProviders.qwenDirect)).isSubset(of: known("InputTextAppend")))
         #expect(try keys(LiveStop()).isSubset(of: known("LiveStop")))
         #expect(try keys(LiveStop(keepTask: true)).isSubset(of: known("LiveStop")))
+        #expect(try keys(UIAction(surfaceID: "countdown_1", action: "timer_done", epoch: 3, context: ["ok": .bool(true)])).isSubset(of: known("UIAction")))
     }
 }

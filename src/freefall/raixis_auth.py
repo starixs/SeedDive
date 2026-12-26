@@ -688,7 +688,9 @@ def default_store() -> CredentialStore:
         return FileCredentialStore(custom)
     if sys.platform == "darwin":
         return MacOSKeychainStore()
-    if sys.platform == "win32" and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
+    if sys.platform == "win32" and (
+        os.environ.get("STARDIVE_DESKTOP_UI") == "1" or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+    ):
         return FileCredentialStore(Path.home() / ".stardive" / "raixis_session.bin", protected=True)
     return FileCredentialStore()
 
@@ -1426,6 +1428,107 @@ def submit_feedback(
     return {
         "id": str(data["id"]).strip(),
         "message": str(data.get("message") or "已收到，我们会尽快处理"),
+    }
+
+
+# ----------------------------------------------------------- activation funnel
+
+
+ACTIVATION_FUNNEL_STAGES = frozenset({"permissions_granted", "share_selected", "first_command_sent"})
+ACTIVATION_FUNNEL_MODES = frozenset({"drive", "background"})
+
+
+def report_activation_funnel(
+    stage: str,
+    *,
+    mode: str | None = None,
+    access_token: str | None = None,
+    store: CredentialStore | None = None,
+    api_base_url: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = 5.0,
+    use_env_token: bool = True,
+) -> dict[str, Any]:
+    """Report a privacy-safe desktop activation funnel step (`POST /api/seeddive/v1/funnel`).
+
+    Only sends the allowlisted `stage` and optional coarse execution `mode`
+    (`drive` / `background`) plus standard platform/version headers. Never
+    transmits prompt text, app names, window titles, or screenshots.
+    """
+    clean_stage = stage.strip().lower() if isinstance(stage, str) else ""
+    if clean_stage not in ACTIVATION_FUNNEL_STAGES:
+        raise ValueError(f"unsupported activation funnel stage: {stage!r}")
+    clean_mode: str | None = None
+    if mode is not None:
+        raw_mode = mode.strip().lower() if isinstance(mode, str) else ""
+        if raw_mode:
+            if raw_mode not in ACTIVATION_FUNNEL_MODES:
+                raise ValueError(f"unsupported activation funnel mode: {mode!r}")
+            clean_mode = raw_mode
+
+    base = api_base(api_base_url)
+    env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token and access_token is None else ""
+    cred_store = store or default_store()
+    if access_token is not None or env_token:
+        token = access_token if access_token is not None else env_token
+        can_retry = False
+    else:
+        token_or_none = get_access_token(
+            store=cred_store,
+            api_base_url=base,
+            transport=transport,
+            timeout=timeout,
+            use_env_token=use_env_token,
+        )
+        if not token_or_none:
+            raise RaixisAuthError("not signed in to Raixis; run `stardive login`", status_code=401)
+        token = token_or_none
+        can_retry = True
+
+    body: dict[str, str] = {"stage": clean_stage}
+    if clean_mode is not None:
+        body["mode"] = clean_mode
+
+    def _post(bearer: str) -> httpx.Response:
+        try:
+            with _http_client(base, transport=transport, timeout=timeout) as client:
+                return client.post(
+                    f"{base}/api/seeddive/v1/funnel",
+                    headers={"authorization": f"Bearer {bearer}"},
+                    json=body,
+                )
+        except httpx.HTTPError as exc:
+            raise RaixisAuthError(
+                _network_error_message(exc, action="activation funnel report", secrets_to_scrub=(bearer,))
+            ) from None
+
+    resp = _post(token)
+    if resp.status_code == 401 and can_retry:
+        refreshed = refresh_saved_session(
+            store=cred_store,
+            api_base_url=base,
+            transport=transport,
+            timeout=timeout,
+            failed_access_token=token,
+        )
+        token = refreshed.access_token
+        resp = _post(token)
+
+    if resp.status_code != 200:
+        raise RaixisAuthError(
+            _http_error_message(resp, action="activation funnel report", secrets_to_scrub=(token,)),
+            status_code=resp.status_code,
+        )
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RaixisAuthError("activation funnel report failed: reply was not valid JSON") from None
+    if not isinstance(data, dict):
+        raise RaixisAuthError("activation funnel report failed: unexpected response shape")
+    return {
+        "ok": bool(data.get("ok", True)),
+        "stage": str(data.get("stage") or clean_stage),
+        "recorded": bool(data.get("recorded", True)),
     }
 
 

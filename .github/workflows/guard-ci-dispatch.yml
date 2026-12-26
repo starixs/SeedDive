@@ -1,0 +1,143 @@
+# Immediately cancel manual CI (`workflow_dispatch`) runs triggered on Draft PRs
+# or branches without an open ready-for-review PR.
+#
+# Because `workflow_dispatch` evaluates `ci.yml` from the target branch rather
+# than `main`, this `workflow_run` guard always runs from the default branch and
+# cannot be bypassed by unmerged branches. It never checks out repository code.
+name: Guard CI dispatch
+
+on:
+  # zizmor: ignore[dangerous-triggers] -- never checks out code or reads artifacts; only cancels disallowed workflow_dispatch CI runs via GitHub API with minimal actions:write + pull-requests:read
+  workflow_run:
+    workflows: ["CI"]
+    types: [requested]
+  pull_request:
+    types: [converted_to_draft]
+
+permissions: {}
+
+concurrency:
+  group: guard-ci-dispatch-${{ github.event.workflow_run.id || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  guard-draft-dispatch:
+    name: guard-draft-dispatch
+    if: >-
+      (github.event_name == 'workflow_run'
+       && github.event.workflow_run.event == 'workflow_dispatch'
+       && github.event.workflow_run.head_branch != 'main')
+      || (github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Cancel disallowed manual CI runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id || '' }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch || '' }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from urllib.parse import quote
+
+          repo = os.environ["GH_REPO"]
+          owner = repo.split("/", 1)[0]
+          event_name = os.environ["EVENT_NAME"]
+
+          def gh_api(path: str, method: str = "GET", allow_statuses: tuple[str, ...] = ()):
+              cmd = ["gh", "api", "--method", method, path]
+              res = subprocess.run(cmd, capture_output=True, text=True)
+              if res.returncode != 0:
+                  if any(code in res.stderr for code in allow_statuses):
+                      return None
+                  sys.stderr.write(f"gh api {method} {path} failed: {res.stderr}\n")
+                  sys.exit(res.returncode)
+              return json.loads(res.stdout) if res.stdout.strip() else {}
+
+          def open_ready_prs(branch: str) -> list[dict]:
+              if not branch:
+                  return []
+              head = quote(f"{owner}:{branch}", safe="")
+              pulls = gh_api(f"repos/{repo}/pulls?state=open&head={head}&per_page=100")
+              if not isinstance(pulls, list):
+                  return []
+              return [
+                  pr
+                  for pr in pulls
+                  if pr.get("state") == "open"
+                  and pr.get("draft") is False
+                  and (pr.get("head") or {}).get("ref") == branch
+                  and ((pr.get("head") or {}).get("repo") or {}).get("full_name", "").lower() == repo.lower()
+              ]
+
+          def cancel_run(run_id: str, reason: str) -> None:
+              if not run_id.isdigit():
+                  sys.stderr.write(f"invalid run id: {run_id!r}\n")
+                  sys.exit(1)
+              resp = gh_api(f"repos/{repo}/actions/runs/{run_id}/cancel", method="POST", allow_statuses=("409",))
+              if resp is None:
+                  msg = f"skip run {run_id}: already completed or cancelled ({reason})"
+              else:
+                  msg = f"cancelled run {run_id}: {reason}"
+              print(msg)
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"- {msg}\n")
+
+          if event_name == "workflow_run":
+              run_id = os.environ["RUN_ID"]
+              branch = os.environ["RUN_BRANCH"]
+              head_repo = os.environ["RUN_HEAD_REPO"]
+              if branch == "main" and head_repo.lower() == repo.lower():
+                  print(f"allow run {run_id}: main branch")
+                  sys.exit(0)
+              if head_repo.lower() == repo.lower():
+                  ready = open_ready_prs(branch)
+                  if ready:
+                      nums = ", ".join(f"#{pr['number']}" for pr in ready)
+                      print(f"allow run {run_id}: branch {branch!r} has open ready PR {nums}")
+                      sys.exit(0)
+              cancel_run(
+                  run_id,
+                  f"manual CI is disabled for Draft PRs and branches without an open ready-for-review PR "
+                  f"(branch={branch!r}); please run checks locally instead",
+              )
+          elif event_name == "pull_request":
+              branch = os.environ["PR_HEAD_REF"]
+              pr_number = os.environ["PR_NUMBER"]
+              if not branch or branch == "main":
+                  sys.exit(0)
+              if open_ready_prs(branch):
+                  print(f"skip: branch {branch!r} still has another open ready PR")
+                  sys.exit(0)
+              seen = set()
+              for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+                  for page in range(1, 4):
+                      data = gh_api(
+                          f"repos/{repo}/actions/workflows/ci.yml/runs"
+                          f"?event=workflow_dispatch&branch={quote(branch, safe='')}&status={status}&per_page=100&page={page}"
+                      )
+                      batch = data.get("workflow_runs", []) if isinstance(data, dict) else []
+                      for run in batch:
+                          rid = str(run["id"])
+                          if rid in seen or run.get("head_branch") != branch:
+                              continue
+                          seen.add(rid)
+                          cancel_run(rid, f"PR #{pr_number} ({branch}) was converted to draft")
+                      if len(batch) < 100:
+                          break
+          PY

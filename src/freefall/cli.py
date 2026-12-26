@@ -1856,6 +1856,13 @@ def build_parser() -> argparse.ArgumentParser:
     na = nsub.add_parser("add", help='add a note for an app: stardive notes add Mail "Sign emails with Best, Sam"')
     na.add_argument("app")
     na.add_argument("text")
+    nu = nsub.add_parser("update", help="replace one note for an app by 0-based index")
+    nu.add_argument("app")
+    nu.add_argument("index", type=int)
+    nu.add_argument("text")
+    nrl = nsub.add_parser("remove-line", help="forget one note for an app by 0-based index")
+    nrl.add_argument("app")
+    nrl.add_argument("index", type=int)
     nr = nsub.add_parser("remove", help="forget every note for an app")
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
@@ -1883,6 +1890,12 @@ def build_parser() -> argparse.ArgumentParser:
     feedback.add_argument("--image", action="append", default=[], help="optional PNG/JPEG/WebP screenshot path")
     feedback.add_argument("--json", action="store_true", help="machine-readable JSON output")
     feedback.set_defaults(func=cmd_feedback)
+
+    funnel = sub.add_parser("funnel", help="report a privacy-safe desktop activation funnel step to Raixis")
+    funnel.add_argument("stage", choices=["first_command_sent", "permissions_granted", "share_selected"])
+    funnel.add_argument("--mode", choices=["drive", "background"], default=None, help="optional coarse execution mode")
+    funnel.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    funnel.set_defaults(func=cmd_funnel)
     return p
 
 
@@ -1929,6 +1942,12 @@ def cmd_notes(args) -> int:
                         f'so these will not be used. Add them under it: stardive notes add "{shown}" "..."',
                         file=sys.stderr,
                     )
+            case "update":
+                app, lines = store.update_line(args.app, args.index, args.text)
+                print(f"{app}: updated note #{args.index + 1} ({len(lines)} of {MAX_LINES})")
+            case "remove-line":
+                app, lines = store.remove_line(args.app, args.index)
+                print(f"{app}: {len(lines)} of {MAX_LINES} notes remaining")
             case "remove":
                 app = store.remove(args.app)
                 if app is None:
@@ -1973,6 +1992,10 @@ def _notes_json(args, cfg, store) -> int:
         match args.notes_cmd or "list":
             case "add":
                 out["app"], _ = store.add(args.app, args.text)
+            case "update":
+                out["app"], _ = store.update_line(args.app, args.index, args.text)
+            case "remove-line":
+                out["app"], _ = store.remove_line(args.app, args.index)
             case "remove":
                 out["app"] = store.remove(args.app)
                 if out["app"] is None:
@@ -2114,6 +2137,62 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     return f"brain python: {exe} (Python {platform.python_version()}, {origin})"
 
 
+def _watch_windows_stdin_pipe() -> bool:
+    """Drain a Windows stdin pipe via non-blocking PeekNamedPipe until EOF.
+
+    Returns True if stdin was a Windows pipe (and has now closed), or False
+    when stdin is not a pipe (caller falls back to regular blocking read).
+    A blocking synchronous ReadFile/os.read on an open Windows anonymous pipe
+    holds the kernel synchronous file-object lock, which deadlocks DLL
+    initializers (e.g. NumPy/OpenBLAS calling GetFileType(stdin) during import).
+    """
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    FILE_TYPE_PIPE = 3
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFileType.argtypes = [wintypes.HANDLE]
+    k32.GetFileType.restype = wintypes.DWORD
+    k32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.PeekNamedPipe.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
+
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (OSError, ValueError):
+        return False
+    if k32.GetFileType(handle) != FILE_TYPE_PIPE:
+        return False
+
+    buf = ctypes.create_string_buffer(4096)
+    avail = wintypes.DWORD(0)
+    nread = wintypes.DWORD(0)
+    while True:
+        if not k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None):
+            return True
+        if avail.value > 0:
+            to_read = min(4096, avail.value)
+            if not k32.ReadFile(handle, buf, to_read, ctypes.byref(nread), None) or nread.value == 0:
+                return True
+        else:
+            time.sleep(0.05)
+
+
 def exit_with_app(stdin=None) -> None:
     """StarDive.app keeps our stdin open; when the app goes away (even a crash
     or force quit) stdin closes and the brain it started exits with it, so a
@@ -2126,12 +2205,14 @@ def exit_with_app(stdin=None) -> None:
     # sys.stdin.buffer.read() holds the buffer's lock, and a brain that shuts
     # down cleanly then aborts with "Fatal Python error: could not acquire
     # lock for <stdin> at interpreter shutdown" (public #1931).
+    use_win_pipe = stdin is None and sys.platform == "win32"
     read = stdin.read if stdin is not None else functools.partial(os.read, sys.stdin.fileno())
 
     def watch():
         try:
-            while read(4096):
-                pass
+            if not (use_win_pipe and _watch_windows_stdin_pipe()):
+                while read(4096):
+                    pass
         except (OSError, ValueError):
             pass
         # Started here, not only by the SIGTERM handler: a loop stuck in a
@@ -2715,6 +2796,30 @@ def cmd_feedback(args) -> int:
         print(json.dumps({**result, "ok": True}, ensure_ascii=True))
         return 0
     print(f"Feedback submitted (id={result['id']}): {result['message']}")
+    return 0
+
+
+def cmd_funnel(args) -> int:
+    from freefall import raixis_auth
+
+    try:
+        result = raixis_auth.report_activation_funnel(args.stage, mode=args.mode)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps({**result, "ok": True}, ensure_ascii=True))
+        return 0
+    print(f"Funnel reported: {result['stage']}")
     return 0
 
 

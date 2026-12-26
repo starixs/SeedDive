@@ -51,6 +51,61 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+/// Hard upper bound (in samples) for resampled hardware-rate playback output
+/// (`<= 8 seconds` at `hardware_sample_rate`).
+pub fn max_render_pending_samples(hardware_sample_rate: u32) -> usize {
+    (hardware_sample_rate.max(TARGET_SAMPLE_RATE) as usize).saturating_mul(8)
+}
+
+/// Push resampled output samples into `pending_out`, dropping the oldest samples
+/// if the buffer would exceed `cap` so memory stays strictly bounded to `<= 8s`.
+pub fn push_render_pending(pending_out: &mut VecDeque<f32>, samples: &[f32], cap: usize) {
+    let cap = cap.max(1);
+    if samples.len() >= cap {
+        pending_out.clear();
+        pending_out.extend(samples[samples.len() - cap..].iter().copied());
+        return;
+    }
+    let total = pending_out.len() + samples.len();
+    if total > cap {
+        let drop_n = total - cap;
+        pending_out.drain(0..drop_n);
+    }
+    pending_out.extend(samples.iter().copied());
+}
+
+/// Inspect the playback queue under lock before popping samples:
+/// - When `flush_epoch != *seen_flush`, advances `*seen_flush` and returns `true`
+///   WITHOUT popping from `queue` so samples pushed AFTER `flush()` (e.g. a new
+///   utterance after barge-in) are never pulled into `in_scratch` and discarded.
+/// - When `pending_out_len >= pending_out_cap`, pauses draining from `queue` to
+///   respect the hardware-rate `<= 8s` bound.
+pub fn pop_playback_batch(
+    queue: &mut VecDeque<f32>,
+    flush_epoch: u64,
+    seen_flush: &mut u64,
+    pending_out_len: usize,
+    pending_out_cap: usize,
+    max_take: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    if flush_epoch != *seen_flush {
+        *seen_flush = flush_epoch;
+        return true;
+    }
+    out.clear();
+    if pending_out_len >= pending_out_cap {
+        return false;
+    }
+    let take = queue.len().min(max_take);
+    for _ in 0..take {
+        if let Some(s) = queue.pop_front() {
+            out.push(s);
+        }
+    }
+    false
+}
+
 /// Mix raw interleaved WASAPI bytes into mono `f32` samples in `[-1.0, 1.0]`.
 ///
 /// Mirrors macOS `PCMConverter`: standard stereo averages L/R, while discrete
@@ -939,5 +994,55 @@ mod tests {
             Some("{0.0.1.00000000}.{bbb}")
         );
         assert_eq!(match_device(&list, Some("missing"), Some("Nonexistent Mic")), None);
+    }
+
+    #[test]
+    fn playback_flush_preserves_post_flush_samples_and_pending_out_caps_at_8s() {
+        let mut queue: VecDeque<f32> = VecDeque::new();
+        let mut seen_flush = 0u64;
+        let mut scratch = Vec::new();
+        let cap_48k = max_render_pending_samples(48_000);
+        assert_eq!(cap_48k, 48_000 * 8);
+
+        // Simulate flush() having already cleared old samples and incremented epoch to 1,
+        // followed immediately by the first 170 ms (4080 samples @ 24 kHz) of a new reply.
+        let flush_epoch = 1u64;
+        for i in 0..4080 {
+            queue.push_back(i as f32 * 0.0001);
+        }
+
+        // First worker poll sees flushed=true and MUST NOT consume the new post-flush samples.
+        let flushed = pop_playback_batch(&mut queue, flush_epoch, &mut seen_flush, 0, cap_48k, 4096, &mut scratch);
+        assert!(flushed);
+        assert_eq!(seen_flush, 1);
+        assert!(scratch.is_empty());
+        assert_eq!(queue.len(), 4080, "post-flush samples must stay intact in queue");
+
+        // Next iteration drains the post-flush samples cleanly without losing the first 170 ms.
+        let flushed2 = pop_playback_batch(&mut queue, flush_epoch, &mut seen_flush, 0, cap_48k, 4096, &mut scratch);
+        assert!(!flushed2);
+        assert_eq!(scratch.len(), 4080);
+        assert_eq!(scratch[0], 0.0);
+
+        // When pending_out reaches cap, pop_playback_batch pauses draining from queue.
+        queue.push_back(0.5);
+        let flushed3 = pop_playback_batch(
+            &mut queue,
+            flush_epoch,
+            &mut seen_flush,
+            cap_48k,
+            cap_48k,
+            4096,
+            &mut scratch,
+        );
+        assert!(!flushed3);
+        assert!(scratch.is_empty());
+        assert_eq!(queue.len(), 1);
+
+        // push_render_pending enforces the hardware-rate cap and retains freshest samples.
+        let mut pending_out = VecDeque::new();
+        push_render_pending(&mut pending_out, &[1.0, 2.0, 3.0], 4);
+        push_render_pending(&mut pending_out, &[4.0, 5.0, 6.0], 4);
+        assert_eq!(pending_out.into_iter().collect::<Vec<_>>(), vec![3.0, 4.0, 5.0, 6.0]);
     }
 }
