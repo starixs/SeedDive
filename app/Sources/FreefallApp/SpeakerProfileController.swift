@@ -36,6 +36,12 @@ final class SpeakerProfileController: ObservableObject {
                 self.accept(data)
             }
         }
+        input.onFailure = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.recordingID == id else { return }
+                self.micFailed()
+            }
+        }
         do {
             try input.start()
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
@@ -66,6 +72,7 @@ final class SpeakerProfileController: ObservableObject {
         recordingID = nil
         mic = nil
         input?.onChunk = nil
+        input?.onFailure = nil
         input?.stop()
         pcm = Data()
     }
