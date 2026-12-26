@@ -219,6 +219,28 @@ const path=require("node:path"),assert=require("node:assert/strict");
       report("task",{state:"stopped"});
      });
      assert.match(await page.innerText("#caption"),/当前画面无法核对/);
+     // Track just the one-minute idle timer. Changing other preferences is not speech.
+     const idle=await page.evaluate(()=>{
+      const start=window.setTimeout,clear=window.clearTimeout,pending=new Map();
+      let now=0;
+      window.setTimeout=(fn,ms,...args)=>{
+       if(ms!==60000)return start(fn,ms,...args);
+       const token={};pending.set(token,now+ms);return token;
+      };
+      window.clearTimeout=id=>{if(!pending.delete(id))clear(id);};
+      try{
+       output({idlePauseMinutes:1});
+       now=59000;
+       output({dailyUpdates:true});
+       const due=[...pending.values()];
+       output({idlePauseMinutes:0});
+       return [due,pending.size];
+      }finally{
+       window.setTimeout=start;window.clearTimeout=clear;
+       output({idlePauseMinutes:5,dailyUpdates:false});
+      }
+     });
+     assert.deepEqual(idle,[[60000],0]);
     }
    await page.mouse.move(0,0);
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
