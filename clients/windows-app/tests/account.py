@@ -318,6 +318,15 @@ class AccountTests(unittest.TestCase):
         )
         self.assertIsNone(bridge.expected_recipient("openai-compatible", base_url=None))
 
+    def test_ark_task_not_found_points_to_settings_without_echoing_the_endpoint(self):
+        note = bridge.problem("Model call failed (ark:ep-private): Ark HTTP 404", "ark")
+        self.assertIn("404", note)
+        self.assertIn("模型与语音", note)
+        self.assertIn("接入点 ID", note)
+        self.assertNotIn("ep-private", note)
+        self.assertNotIn("404", bridge.problem("Ark HTTP 403", "ark"))
+        self.assertIn("401", bridge.problem("Ark HTTP 401", "ark"))
+
     def test_check_catalog_headers_custom_base_url_and_parsers(self):
         import httpx
 

@@ -682,7 +682,9 @@ def problem(message, provider="raixis"):
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
-        if re.search(r"\bArk HTTP (403|404)\b", message):
+        if re.search(r"\bArk HTTP 404\b", message):
+            return "方舟请求失败（404）。请在「模型与语音」核对模型或推理接入点 ID、接口地址和账号权限。"
+        if re.search(r"\bArk HTTP 403\b", message):
             return "请检查方舟模型或推理接入点是否可用，以及账号的模型权限。"
         return "方舟请求未完成，请检查网络、接口地址和模型服务。"
     if provider in DIRECT:
