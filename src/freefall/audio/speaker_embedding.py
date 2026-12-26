@@ -21,6 +21,7 @@ VAD = "silero_vad.onnx"
 MODEL_SHA256 = "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5"
 FIRERED = "firered_vad.onnx"
 CMVN = "cmvn.json"
+BUNDLED_FIRERED_DIR = "firered-vad"
 FIRERED_BASE = "https://huggingface.co/Mazino0/fire-red-streaming-vad-onnx/resolve/main/"
 MODELS = {
     SPEAKER: (
@@ -76,6 +77,14 @@ def default_speaker_models_root() -> Path:
     return Path(override) if override else Path(Config().data_dir) / "models"
 
 
+def bundled_vad_dirs() -> list[Path]:
+    """Candidate FireRedVAD directories shipped inside Contents/Resources/brain/models/."""
+    import sys
+
+    models = Path(sys.prefix).parent / "models"
+    return [models / BUNDLED_FIRERED_DIR, models / "speaker-eres2netv2-v1"]
+
+
 def models_ready(root: Path) -> bool:
     try:
         for name in (SPEAKER, VAD):
@@ -117,8 +126,6 @@ def prepare_models(root: Path, progress: Callable[[float], None] | None = None) 
             except (OSError, ValueError, HTTPException):
                 continue
         else:
-            if name in (FIRERED, CMVN):
-                break  # Enrollment requires Silero, streaming can fall back to it.
             raise SpeakerModelUnavailableError(f"No verified download for {name}")
     if progress:
         progress(1.0)

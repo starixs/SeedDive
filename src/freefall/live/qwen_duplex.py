@@ -264,7 +264,7 @@ class QwenDuplex:
         if not self.holds:
             self.agent._speech_ready.set()
 
-    def retire(self, reason):
+    def retire(self, reason, *, preserve_goal: bool = True):
         epoch = self.wire_epoch
         self.wire_epoch += 1
         owner, self.owner = self.owner, None
@@ -277,14 +277,15 @@ class QwenDuplex:
                 # Completed predictions already left the transport slot.
                 # Drop their remote conversation items before reuse.
                 if self.wire_epoch == epoch + 1:
-                    await self.agent.adapter.retire_socket(abort=True, preserve_goal=True)
+                    keep_goal = preserve_goal and not self.agent._memory_revoked
+                    await self.agent.adapter.retire_socket(abort=True, preserve_goal=keep_goal)
 
         task = asyncio.create_task(cancel())
         self.cleanup.add(task)
         task.add_done_callback(self.cleanup.discard)
         return task
 
-    def reset_candidate(self, reason):
+    def reset_candidate(self, reason, *, preserve_goal: bool = True):
         if self.worker and not self.worker.done():
             self.worker.cancel()
             self.cleanup.add(self.worker)
@@ -305,21 +306,21 @@ class QwenDuplex:
         if c and c.probe:
             c.probe.cancel()
         if c and c is self.owner:
-            self.retire(reason)
+            self.retire(reason, preserve_goal=preserve_goal)
         self.holds.clear()
         self.release(None)
 
-    def reset(self, *, takeover=False):
+    def reset(self, *, takeover=False, preserve_goal: bool = True):
         self.gate.reset()
         self.calibrate = True
         previous = self.wire_epoch
-        self.reset_candidate("reset")
+        self.reset_candidate("reset", preserve_goal=preserve_goal)
         self.epoch += 1
         self.rebind = takeover
         if not takeover:
             self.mailbox.clear_stale(self.epoch)
         if previous == self.wire_epoch:
-            self.retire("cancelled")
+            self.retire("cancelled", preserve_goal=preserve_goal)
 
     async def close(self):
         if self.audio_eval:

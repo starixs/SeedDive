@@ -12,11 +12,35 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 from .context import ColdMemoryStore
 
 MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
+
+
+def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
+    """Remove a corrupt managed SQLite database and its WAL/SHM sidecars safely."""
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(disk_path) + suffix)
+        with suppress(OSError):
+            if candidate.exists() and not candidate.is_symlink():
+                candidate.unlink()
+
+
+def open_managed_cold_store(
+    disk_path: Path,
+    *,
+    encrypt: bool = True,
+    reuse_frames: bool = True,
+) -> ColdMemoryStore:
+    """Open the managed encrypted disk SQLite store, quarantining corrupt files cleanly."""
+    try:
+        return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
+    except sqlite3.DatabaseError:
+        _unlink_corrupt_sqlite_files(disk_path)
+        return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
 
 
 @dataclass(frozen=True)
@@ -87,7 +111,7 @@ def upgrade_context_to_managed_disk(
     Returns `(old_store, purged_pending)`.
     """
     old_store: ColdMemoryStore = context.store
-    new_store = ColdMemoryStore(disk_path, encrypt=True, reuse_frames=True)
+    new_store = open_managed_cold_store(disk_path, encrypt=True, reuse_frames=True)
     purged = False
     if pending_purge:
         with suppress(Exception):
@@ -129,6 +153,8 @@ def upgrade_context_to_managed_disk(
             disk_max_step = int(new_store.max_logical_step(context._prefix) or 0)
         if disk_max_step > 0:
             context._step_counter += disk_max_step
+            if getattr(context, "_header_step", 0) > 0:
+                context._header_step += disk_max_step
             if context._primary_goal is not None:
                 context._primary_goal = replace(
                     context._primary_goal, step_id=context._primary_goal.step_id + disk_max_step

@@ -237,10 +237,19 @@
     },
     "MemorySet": {
       "x-events": ["memory.set"], "x-direction": "client-to-brain",
-      "description": "The user's local memory (recent tasks, stated preferences) as planner context. The brain keeps it in the session only, adds it to the planner prompt, and leaves it out of run logs. Empty clears it.",
+      "description": "The user's local memory (recent tasks, stated preferences) as planner context. The brain keeps it in the session only, adds it to the planner prompt, and leaves it out of run logs. Empty text clears it unless enabled=true keeps local memory persistence on; clear=true wipes session and managed fast-brain memory immediately while honoring enabled.",
       "type": "object", "required": ["text"], "additionalProperties": false,
-      "properties": {"text": {"type": "string", "maxLength": 2000}},
-      "examples": [{"text": "Stated preferences: I use Arc"}, {"text": ""}]
+      "properties": {
+        "text": {"type": "string", "maxLength": 2000},
+        "enabled": {"type": "boolean"},
+        "clear": {"type": "boolean"}
+      },
+      "examples": [
+        {"text": "Stated preferences: I use Arc"},
+        {"text": ""},
+        {"text": "", "enabled": true},
+        {"text": "", "enabled": true, "clear": true}
+      ]
     },
     "AnswerInsert": {
       "x-events": ["answer.insert"], "x-direction": "client-to-brain",

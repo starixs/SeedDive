@@ -82,7 +82,11 @@ from ..skydive.dsl import (
 from ..skydive.fast_lane import match_fast_lane, plan_fast_lane
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
-from ..skydive.memory_policy import resolve_managed_memory_policy, upgrade_context_to_managed_disk
+from ..skydive.memory_policy import (
+    open_managed_cold_store,
+    resolve_managed_memory_policy,
+    upgrade_context_to_managed_disk,
+)
 from ..skydive.pointer_trail import HumanPointerTrail
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import ClickZoneState, TaskProgress
@@ -214,6 +218,7 @@ class _LiveContext(ContextManager):
         self._pending: dict[int, ScaledFrame] = {}
         self._voice_goal = ""
         self._rev = 0
+        self._revoke_rev = 0
         self._purge_on_exit_prefix: str | None = None
 
     previewing = False
@@ -231,6 +236,10 @@ class _LiveContext(ContextManager):
     @property
     def generation(self) -> int:
         return self._rev
+
+    @property
+    def revoke_generation(self) -> int:
+        return self._revoke_rev
 
     def enable_persistence(self) -> None:
         self._persistence_enabled = True
@@ -393,6 +402,7 @@ class _LiveContext(ContextManager):
     ) -> None:
         """Invalidate queued writes, clear RAM state, and purge all 4 SQLite tables for this scope."""
         self._rev += 1
+        self._revoke_rev += 1
         self._voice_goal = ""
         self._pending.clear()
         shutdown_pending = False
@@ -676,7 +686,11 @@ class QwenDirectLiveAgent:
         )
         resolved_db = mem_policy.db_path
         self._managed_disk_db = mem_policy.managed_disk
-        store = ColdMemoryStore(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+        if mem_policy.managed_disk and isinstance(resolved_db, Path):
+            store = open_managed_cold_store(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+        else:
+            store = ColdMemoryStore(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+        self._writer_closing_store = False
         if mem_policy.managed_disk and getattr(session, "_pending_fastbrain_purge", False):
             with suppress(Exception):
                 store.purge_scope("", vacuum=False)
@@ -1129,19 +1143,21 @@ class QwenDirectLiveAgent:
                                 )
                 finally:
                     self._write_queue.task_done()
-            pending_prefix = self.context._purge_on_exit_prefix
-            if pending_prefix is not None:
+            while self.context._purge_on_exit_prefix is not None:
+                pending_prefix = self.context._purge_on_exit_prefix
+                self.context._purge_on_exit_prefix = None
                 try:
                     if self.context.store.path == ":memory:":
                         self.context.store.purge_scope(pending_prefix, vacuum=False)
                     else:
                         await asyncio.to_thread(self.context.store.purge_scope, pending_prefix, vacuum=False)
-                    self.context._purge_on_exit_prefix = None
                     self.s._pending_fastbrain_purge = False
                 except Exception as exc:
                     self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
                     self.s._pending_fastbrain_purge = True
+                    break
         finally:
+            self._writer_closing_store = True
             self.context.store.close()
 
     def spoken(self, text: str) -> None:
@@ -1526,9 +1542,9 @@ class QwenDirectLiveAgent:
 
     def revoke_memory(self) -> None:
         """Clear hot window, queued turns, session memory state, SQLite 4 tables, and active WS goal."""
-        if self.duplex:
-            self.duplex.reset()
         self._memory_revoked = True
+        if self.duplex:
+            self.duplex.reset(preserve_goal=False)
         self._cancel_idle_timer()
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
@@ -1553,17 +1569,31 @@ class QwenDirectLiveAgent:
         self._opened_windows_fg = None
         self._clicked_field = None
         self._inspect_next_turn = False
-        writer_active = self._write_worker is not None and not self._write_worker.done()
-        try:
-            self.context.revoke_all(
-                writer_active=writer_active,
-                purge_entire_db=self._managed_disk_db,
-                disable_disk=self._managed_disk_db,
-            )
-        except Exception as exc:
-            self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
+        writer_active = (
+            self._write_worker is not None and not self._write_worker.done() and not self._writer_closing_store
+        )
+        if self._writer_closing_store:
+            # Store is already closing on the writer thread: clear RAM state without
+            # racing the closing connection; session.py will purge disk directly.
+            self.context._rev += 1
+            self.context._revoke_rev += 1
+            self.context._voice_goal = ""
+            self.context._pending.clear()
+            self.context.clear_all(purge_store=False)
             if self._managed_disk_db:
+                self.context._persistence_enabled = False
                 self.s._pending_fastbrain_purge = True
+        else:
+            try:
+                self.context.revoke_all(
+                    writer_active=writer_active,
+                    purge_entire_db=self._managed_disk_db,
+                    disable_disk=self._managed_disk_db,
+                )
+            except Exception as exc:
+                self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
+                if self._managed_disk_db:
+                    self.s._pending_fastbrain_purge = True
         if isinstance(self.adapter, QwenRealtimeAdapter):
             detached_ws = self.adapter.detach_socket(abort=True, preserve_goal=False)
             if detached_ws is not None:
@@ -1825,11 +1855,7 @@ class QwenDirectLiveAgent:
 
         # Pre-click zero-decode ROI mutation guard for local pointer clicks:
         # if a sudden popup mutated the target before dispatch, fall back to cloud on the fresh frame.
-        if (
-            self.enable_roi_guard
-            and intent.kind == "click"
-            and planned.target_norm is not None
-        ):
+        if self.enable_roi_guard and intent.kind == "click" and planned.target_norm is not None:
             newest = self._newest_roi_frame(raw_frame)
             if newest is not None:
                 roi = check_frame_roi_mutation(
@@ -2483,7 +2509,13 @@ class QwenDirectLiveAgent:
         self._empty_step_retries = 0
         self._redundant_open_forgiven = False
         self._cancel_idle_timer()
-        turn_gen = self.context.generation
+        turn_revoke_gen = self.context.revoke_generation
+
+        def _turn_write_gen() -> int:
+            if self._memory_revoked or self.context.revoke_generation != turn_revoke_gen:
+                return -1
+            return self.context.generation
+
         if self._managed_disk_db and not getattr(self.s, "memory_on", False):
             self.context._persistence_enabled = False
         else:
@@ -2664,7 +2696,7 @@ class QwenDirectLiveAgent:
                 voice_goal = ""
             else:
                 self._checkpoint_paused = False
-                self.context.queue_goal(voice_goal, "active", source="text", generation=turn_gen)
+                self.context.queue_goal(voice_goal, "active", source="text", generation=_turn_write_gen())
             if (had_failures and not self.context.failures) or (
                 prev_goal_text and self.context.active_primary_goal_text != prev_goal_text
             ):
@@ -2679,7 +2711,7 @@ class QwenDirectLiveAgent:
                 pending_options and local_transcript and matches_option(local_transcript, pending_options)
             )
             if not getattr(self.context, "steering", False) and not matched_voice_option:
-                self.context.clear_primary_goal(generation=turn_gen)
+                self.context.clear_primary_goal(generation=_turn_write_gen())
                 self._click_anchors.clear()
                 self._click_anchor_lumas.clear()
                 self._stalled_click_zones.clear()
@@ -2983,7 +3015,7 @@ class QwenDirectLiveAgent:
                             sensitive_intent=sensitive_intent,
                             text_input=text_input,
                             progress=progress,
-                            generation=turn_gen,
+                            generation=_turn_write_gen(),
                         )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
@@ -3068,7 +3100,7 @@ class QwenDirectLiveAgent:
                                         frame_h=raw_frame.height,
                                         frame_hash=anchor_hash,
                                         hits=zone.hits,
-                                        generation=turn_gen,
+                                        generation=_turn_write_gen(),
                                     )
                                 if progress.consume_inspect_flag():
                                     next_tier = "inspect"
@@ -3122,7 +3154,7 @@ class QwenDirectLiveAgent:
                                 frame_h=raw_frame.height,
                                 frame_hash=frame_hash,
                                 hits=hit_count,
-                                generation=turn_gen,
+                                generation=_turn_write_gen(),
                             )
                             if progress.consume_inspect_flag():
                                 self._inspect_next_turn = True
@@ -3346,7 +3378,9 @@ class QwenDirectLiveAgent:
                 if blocked_by and control == "continue" and not self.adapter.last_telemetry.error:
                     control = "blocked"
                     if not executed:
-                        executed.append("read_only_display" if blocked_by == "read_only_display" else "blocked_readonly")
+                        executed.append(
+                            "read_only_display" if blocked_by == "read_only_display" else "blocked_readonly"
+                        )
                     notice = (
                         "目标屏幕为只读参考屏，未执行操作。请在「隐私与共享」里将该屏设为操作屏后再试。"
                         if blocked_by == "read_only_display"
@@ -3413,9 +3447,7 @@ class QwenDirectLiveAgent:
                         else:
                             control = "done"
                         terminal = True
-                    elif not terminal and (
-                        bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0
-                    ):
+                    elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
                         if (
                             self._empty_step_retries < 1
                             and action_steps + 1 < self.max_steps
@@ -3433,7 +3465,7 @@ class QwenDirectLiveAgent:
                                 "未能识别有效操作，请查看当前画面或换种说法重试。", text_input=text_input
                             )
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
-                self.context.queue_turn(turn_rec, raw_text, last_receipt, generation=turn_gen)
+                self.context.queue_turn(turn_rec, raw_text, last_receipt, generation=_turn_write_gen())
                 if self.flywheel is not None:
                     self.flywheel.record_event(
                         "dsl",
@@ -3536,7 +3568,7 @@ class QwenDirectLiveAgent:
                 ):
                     last_milestone_step = action_steps
                     self.stats["milestones_saved"] += 1
-                    self.context._queue_checkpoint(generation=turn_gen)
+                    self.context._queue_checkpoint(generation=_turn_write_gen())
                     await self.s.emit(
                         "live.transcript",
                         role="agent",
@@ -3549,7 +3581,7 @@ class QwenDirectLiveAgent:
                 self._checkpoint_paused = True
                 if not pause_reason.startswith("stall:"):
                     self.stats["checkpoint_pauses"] += 1
-                self.context._queue_checkpoint(generation=turn_gen)
+                self.context._queue_checkpoint(generation=_turn_write_gen())
                 msg = progress.limit_message(
                     pause_reason,
                     action_steps=action_steps,
@@ -3570,13 +3602,13 @@ class QwenDirectLiveAgent:
                 if is_steering_barge
                 else ("done" if zero_action_plain_reply and status == "incomplete" else status)
             )
-            revoked_mid_turn = self._memory_revoked or self.context.generation != turn_gen
+            revoked_mid_turn = self._memory_revoked or self.context.revoke_generation != turn_revoke_gen
             if voice_goal and not revoked_mid_turn:
                 self.context.queue_goal(
                     voice_goal,
                     goal_status,
                     source="text" if text_input else "voice",
-                    generation=turn_gen,
+                    generation=_turn_write_gen(),
                 )
             elif is_steering_barge and self.context.primary_goal is not None and not revoked_mid_turn:
                 self.context.set_primary_goal_status("paused", persist=False)
@@ -3856,11 +3888,7 @@ class QwenDirectLiveAgent:
             return ("ok", "continue") if drawn else ("draw_failed", "failed")
 
         # Pre-click anti-loop guard: block a 3rd blind click inside the same 16px dead zone.
-        if (
-            progress is not None
-            and not readonly
-            and cmd.verb in ("click", "double_click", "right_click")
-        ):
+        if progress is not None and not readonly and cmd.verb in ("click", "double_click", "right_click"):
             if (
                 progress.should_block_click(
                     cmd,
@@ -3876,11 +3904,7 @@ class QwenDirectLiveAgent:
                 return "loop_blocked_same_zone", "failed"
 
         # Pre-click `<0.1 ms` zero-decode ROI mutation guard: consume Metal 32x32 RGB tile grid first.
-        if (
-            self.enable_roi_guard
-            and not readonly
-            and cmd.verb in ("click", "double_click", "right_click")
-        ):
+        if self.enable_roi_guard and not readonly and cmd.verb in ("click", "double_click", "right_click"):
             newest = self._newest_roi_frame(raw_frame)
             if newest is not None and newest.seq > raw_frame.seq:
                 roi = check_frame_roi_mutation(

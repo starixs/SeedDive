@@ -1305,9 +1305,13 @@ public final class ClientSession {
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
 
-    /// Planner context from the local memory ("" clears it on the brain).
-    public func setMemory(_ text: String) {
-        send(EventType.memorySet, ["text": text.prefixScalars(WireLimits.memoryChars)])  // the brain refuses longer
+    /// Planner context from the local memory ("" clears it unless `enabled == true`).
+    /// Pass `clear: true` to explicitly wipe session and managed fast-brain memory.
+    public func setMemory(_ text: String, enabled: Bool? = nil, clear: Bool? = nil) {
+        var payload: [String: JSONValue] = ["text": .string(text.prefixScalars(WireLimits.memoryChars))]
+        if let enabled { payload["enabled"] = .bool(enabled) }
+        if let clear { payload["clear"] = .bool(clear) }
+        send(EventType.memorySet, payload)  // the brain refuses longer
     }
 
     /// Ask the brain to type `text` into the focused field. It runs as a

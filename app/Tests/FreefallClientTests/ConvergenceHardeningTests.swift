@@ -101,6 +101,33 @@ struct ConvergenceHardeningTests {
         #expect(overlay.model.confirm == nil)
         session.close()
     }
+
+    @Test @MainActor func setMemoryIncludesEnabledAndClearFlags() {
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let session = ClientSession(config: cfg)
+        let sent = Box<[Envelope]>([])
+        session.connection.sentTap = { sent.value.append($0) }
+        session.opened()
+        session.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: ["session": "s1"]))
+
+        session.setMemory("", enabled: true)
+        session.setMemory("", enabled: true, clear: true)
+        let memEvents = sent.value.filter { $0.type == EventType.memorySet }
+        #expect(memEvents.count == 2)
+        if case .object(let d0) = memEvents[0].data {
+            #expect(d0["text"] == .string(""))
+            #expect(d0["enabled"] == .bool(true))
+            #expect(d0["clear"] == nil)
+        } else { Issue.record("Expected object payload") }
+        if case .object(let d1) = memEvents[1].data {
+            #expect(d1["enabled"] == .bool(true))
+            #expect(d1["clear"] == .bool(true))
+        } else { Issue.record("Expected object payload") }
+        session.close()
+    }
 }
 
 private final class Box<T>: @unchecked Sendable {

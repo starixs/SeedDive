@@ -42,7 +42,7 @@ from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import Command, PIXELS
 from .. import raixis_auth
-from ..config import RAIXIS_REALTIME, RAIXIS_SKYDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
+from ..config import RAIXIS_REALTIME, RAIXIS_SEED, RAIXIS_SKYDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -555,6 +555,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self._client_memory_enabled: bool | None = None
         self.desktop_memory = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
@@ -1407,7 +1408,13 @@ class Session:
                     raise ValueError("routines unavailable")
                 self.routines = routines.catalog(d)
             case "memory.set":
-                self.set_memory(d.get("text"))
+                enabled = d.get("enabled")
+                clear = d.get("clear", False)
+                if enabled is not None and not isinstance(enabled, bool):
+                    raise ValueError("invalid memory")
+                if not isinstance(clear, bool):
+                    raise ValueError("invalid memory")
+                self.set_memory(d.get("text"), enabled=enabled, clear=clear)
             case "answer.insert":
                 await self.acknowledge_manual_input()
                 await self.insert_answer(d.get("text"))
@@ -1732,7 +1739,9 @@ class Session:
         if not db_path.exists() or db_path.is_symlink():
             self._pending_fastbrain_purge = False
             return
+        import sqlite3
         from ..skydive.context import ColdMemoryStore
+        from ..skydive.memory_policy import _unlink_corrupt_sqlite_files
 
         def _vacuum_disk() -> None:
             st = ColdMemoryStore(db_path, encrypt=False)
@@ -1747,6 +1756,11 @@ class Session:
                 store.purge_scope("", vacuum=False)
             finally:
                 store.close()
+        except sqlite3.DatabaseError as exc:
+            _unlink_corrupt_sqlite_files(db_path)
+            self._pending_fastbrain_purge = False
+            log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
+            return
         except Exception as exc:
             self._pending_fastbrain_purge = True
             log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
@@ -1775,13 +1789,21 @@ class Session:
         self._live_writes.add(task)
         task.add_done_callback(self._live_writes.discard)
 
-    def set_memory(self, text):
+    def set_memory(self, text, *, enabled: bool | None = None, clear: bool = False):
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
             raise ValueError("invalid memory")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("invalid memory")
+        if not isinstance(clear, bool):
+            raise ValueError("invalid memory")
         updated = text.strip()
+        prev_enabled = self.memory_on
+        memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
-        if not updated:
-            had_memory = bool(self.memory)
+        enabled_changed = prev_enabled != memory_enabled
+        should_revoke = clear or not memory_enabled
+        if should_revoke:
+            had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
                 self.voice_session_id = "s_" + uuid.uuid4().hex
             self.voice_context.reset_history()
@@ -1791,24 +1813,31 @@ class Session:
             if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
                 self.live.revoke_memory()
             elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False):
+                if getattr(self.live, "_managed_disk_db", False) and not getattr(
+                    self.live, "_writer_closing_store", False
+                ):
                     revoked_disk = True
                 self.live.revoke_memory()
             if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False):
+                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
+                    self._qwen_text_agent, "_writer_closing_store", False
+                ):
                     revoked_disk = True
                 self._qwen_text_agent.revoke_memory()
             for retiring in list(self._retiring_live_agents):
                 if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False):
+                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
+                        retiring, "_writer_closing_store", False
+                    ):
                         revoked_disk = True
                     retiring.revoke_memory()
             if not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
-        self.memory = updated
-        if updated and changed:
+        self.memory = updated if memory_enabled else ""
+        self._client_memory_enabled = memory_enabled
+        if memory_enabled and not clear and (changed or enabled_changed):
             if self.live is not None and hasattr(self.live, "refresh_user_context"):
                 self.live.refresh_user_context()
             if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
@@ -1841,6 +1870,8 @@ class Session:
 
     @property
     def memory_on(self):
+        if self._client_memory_enabled is not None:
+            return self._client_memory_enabled
         # A newly enabled Windows store can still be empty on the first voice turn.
         return bool(self.memory) or self.desktop_memory is not None
 
@@ -2324,12 +2355,7 @@ class Session:
         # Only a new user request or accepted local voice turn may authorize a
         # long strategy. Never record its state-dependent moves as a routine.
         options = {}
-        if (
-            not choice
-            and (user or linked_voice)
-            and key is None
-            and not (routine or screen_request.read_only)
-        ):
+        if not choice and (user or linked_voice) and key is None and not (routine or screen_request.read_only):
             options = strategy.eligible(self, b, text)
         if (
             not options
@@ -3149,6 +3175,19 @@ class Session:
         agent.mic_task = None
         agent.mic_overflow = False
 
+    def _make_macos_audio_gate(self, settings):
+        """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
+        from ..audio.silero import SileroDetector
+        from ..skydive.audio_gate import AudioGate
+
+        detector = SileroDetector(require_firered=True)
+        if not detector.available or detector.backend != "firered":
+            raise LiveStartError(
+                f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
+                "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
+            )
+        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
+
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
@@ -3325,11 +3364,10 @@ class Session:
                         from pathlib import Path
 
                         from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
-                        from ..skydive.audio_gate import AudioGate
 
                         root = Path(self.cfg.data_dir).expanduser()
                         settings, mic = MicProfileStore(root).resolve_gate_profile()
-                        gate = AudioGate(profile=settings)
+                        gate = self._make_macos_audio_gate(settings)
                         meta = dict(
                             mic_uid=mic.mic_uid,
                             device_name=mic.device_name,
@@ -3962,12 +4000,18 @@ class Session:
         if self._local_retry is not None:
             self._local_retry.cancel()
             self._local_retry = None
+
+        async def _drain_all_live_writes() -> None:
+            while self._live_writes:
+                pending = list(self._live_writes)
+                await asyncio.gather(*(asyncio.shield(w) for w in pending), return_exceptions=True)
+
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
             cleanup.callback(self.tasks.close)
-            for writer in self._live_writes:
-                cleanup.push_async_callback(asyncio.shield, writer)
+            # LIFO: drain writers AFTER _close_qwen_text_agent and live_stop enqueue them.
+            cleanup.push_async_callback(_drain_all_live_writes)
             cleanup.callback(self._stop_local_capture)
             cleanup.push_async_callback(self._close_qwen_text_agent)
             cleanup.push_async_callback(self.live_stop, notify=False)
