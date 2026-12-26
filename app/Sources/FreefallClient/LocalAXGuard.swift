@@ -533,6 +533,17 @@ public final class LocalAXGuard {
         return nil
     }
 
+    /// True when a pointer command presses down or drags on a target control
+    /// (`click`, `double`, `drag`, `holdMouse`) and must undergo high-risk AX review.
+    public static func needsPointerReview(_ command: Command) -> Bool {
+        switch command {
+        case .click, .double, .drag, .holdMouse:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// True when a keyboard command triggers Return/Enter submission (activating a dialog's
     /// default button, or sending/submitting via Cmd+Return / Ctrl+Return in chat & web forms).
     public static func isReturnSubmit(_ command: Command, held: Set<String> = []) -> Bool {

@@ -16,7 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops
 from .. import draw
 from ..windows_timing import mark as timeline_mark
 from ..act.quartz import RecordingBackend
@@ -236,6 +236,7 @@ def _copy_view_changed(frame, latest):
 
 
 _STALE_CHANNEL_THRESHOLD = 16
+_STALE_THRESHOLD_LUT = [255 if i > _STALE_CHANNEL_THRESHOLD else 0 for i in range(256)]
 _CARET_MAX_WIDTH = 4
 _CARET_MAX_PIXELS = 68
 
@@ -244,33 +245,50 @@ def _patch_changed(a_img, b_img, *, single_point: bool) -> bool:
     w, h = a_img.size
     if w <= 0 or h <= 0 or b_img.size != (w, h):
         return True
-    a = a_img.convert("RGB").tobytes()
-    b = b_img.convert("RGB").tobytes()
-    if a == b:
+    diff = ImageChops.difference(a_img.convert("RGB"), b_img.convert("RGB"))
+    if diff.getbbox() is None:
         return False
-    min_x, max_x = w, -1
-    changed = 0
-    threshold = _STALE_CHANNEL_THRESHOLD
-    for idx in range(0, len(a), 3):
-        if (
-            abs(a[idx] - b[idx]) > threshold
-            or abs(a[idx + 1] - b[idx + 1]) > threshold
-            or abs(a[idx + 2] - b[idx + 2]) > threshold
-        ):
-            changed += 1
-            px = (idx // 3) % w
-            if px < min_x:
-                min_x = px
-            if px > max_x:
-                max_x = px
-    if changed == 0:
+    r, g, b = diff.split()
+    level = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    mask = level.point(_STALE_THRESHOLD_LUT)
+    bbox = mask.getbbox()
+    if bbox is None:
         return False
     # A blinking vertical text caret inside an input box toggles a narrow bar
     # (<= 4 px wide including JPEG edge halo) without moving the target control.
     # Never exempt drags or wider UI changes.
-    if single_point and changed <= _CARET_MAX_PIXELS and (max_x - min_x + 1) <= _CARET_MAX_WIDTH:
-        return False
+    if single_point and (bbox[2] - bbox[0]) <= _CARET_MAX_WIDTH:
+        changed = mask.histogram()[255]
+        if changed <= _CARET_MAX_PIXELS:
+            return False
     return True
+
+
+def _stale_needs_decode(cmd, frame, latest, now) -> bool:
+    if cmd.verb == "copy":
+        return (
+            latest is not None
+            and not any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
+            and (frame.width, frame.height) != (latest.width, latest.height)
+            and _same_scaled_surface(frame, latest)
+        )
+    if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in READS_ITS_FRAME:
+        return False
+    point = target(cmd, frame)
+    if not point or latest is frame or latest is None:
+        return False
+    if (frame.width, frame.height) != (latest.width, latest.height):
+        return False
+    if any(frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
+        return False
+    return now - frame.t > 1.5 and frame.jpeg != latest.jpeg
+
+
+async def _stale_async(cmd, frame, latest, now) -> bool:
+    """Offload JPEG decode + ImageChops diff off the event loop when pixel comparison is needed."""
+    if _stale_needs_decode(cmd, frame, latest, now):
+        return await asyncio.to_thread(stale, cmd, frame, latest, now)
+    return stale(cmd, frame, latest, now)
 
 
 def stale(cmd, frame, latest, now):
@@ -1218,7 +1236,7 @@ class WireSink(Executor):
         if approved:
             s.desktop_approval = None
         if desktop_draw and not self.stopping():
-            if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+            if await _stale_async(cmd, frame, s.ring.newest(), s.clock.now()):
                 if approved:
                     return _expired_approval(s, cmd, "point")
                 return ExecResult(cmd, error="stale_target")
@@ -1309,17 +1327,17 @@ class WireSink(Executor):
             # intervening frame. Do not give it a second, shorter deadline.
             if not await action.check_target(cmd):
                 return ExecResult(cmd, error="stale_target")
-            outdated = stale(cmd, frame, s.ring.newest(), s.clock.now())
+            outdated = await _stale_async(cmd, frame, s.ring.newest(), s.clock.now())
         else:
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
             # A direct live client (macOS Skydive) performs native sub-millisecond
-            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll;
+            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll/move;
             # skip redundant server-side Pillow JPEG decoding only for those natively guarded verbs.
             skip_server_pixel_stale = bool(
                 self.live_step is not None
                 and s.direct_live_client
-                and cmd.verb in ("click", "double", "drag", "scroll")
+                and cmd.verb in ("click", "double", "drag", "scroll", "move")
             )
             outdated = not check_approval and not skip_server_pixel_stale and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
@@ -1957,7 +1975,7 @@ class WireSink(Executor):
             pending = latest if frame.meta.get("meta_received") else frame
             if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
                 return True
-        return stale(cmd, frame, latest, s.clock.now())
+        return await _stale_async(cmd, frame, latest, s.clock.now())
 
 
 # Client refusals the planner can work around. Nothing was posted for any of

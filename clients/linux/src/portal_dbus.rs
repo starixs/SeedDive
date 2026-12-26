@@ -8,11 +8,11 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::{Connection, MessageIterator};
@@ -109,9 +109,15 @@ impl Portal {
                 let _ = answer.send(responses.next());
             })
             .map_err(|err| format!("portal thread: {err}"))?;
-        self.conn
+        if let Err(err) = self
+            .conn
             .call_method(Some(DESTINATION), OBJECT, Some(iface), method, body)
-            .map_err(e)?;
+        {
+            // Close the connection so the spawned response waiter thread
+            // unblocks immediately instead of leaking on failed calls.
+            let _ = self.conn.clone().close();
+            return Err(e(err));
+        }
         let msg = match answered.recv_timeout(timeout) {
             Ok(Some(msg)) => msg,
             Ok(None) => return Err("the portal went away".into()),
@@ -337,7 +343,7 @@ pub struct RawFrame {
 }
 
 pub trait FrameSource {
-    fn latest(&self) -> Option<RawFrame>;
+    fn latest(&self) -> Result<Option<RawFrame>, String>;
 }
 
 /// Capture over a portal stream.
@@ -358,7 +364,7 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
+        self.frames.latest().ok().flatten().map(|f| [f.width, f.height])
     }
 
     fn bounds(&self) -> Option<[f64; 4]> {
@@ -397,7 +403,7 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
+        let f = self.frames.latest()?.ok_or("no frame from the compositor yet")?;
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
@@ -434,14 +440,85 @@ impl Capture for PortalCapture {
 // ------------------------------------------------------------------ drive-mode input
 
 /// RemoteDesktop portal input for drive mode (the user allowed it in the
-/// compositor's dialog).
+/// compositor's dialog). Tracks held keys/buttons for rollback and Drop release.
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    held: Held,
 }
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        RemoteInput {
+            session,
+            held: Held::default(),
+        }
+    }
+
+    fn emit_op(&self, op: Op) -> Result<(), String> {
+        let s = &self.session;
+        let handle = ObjectPath::from(&s.handle);
+        let origin = s.stream.position.unwrap_or([0, 0]);
+        match op {
+            Op::Motion { x, y } => s.notify(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    &handle,
+                    Options::new(),
+                    s.stream.node,
+                    x - origin[0] as f64,
+                    y - origin[1] as f64,
+                ),
+            ),
+            Op::Button { button, press } => s.notify(
+                "NotifyPointerButton",
+                &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+            ),
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if x_button >= 6 { 1 } else { 0 };
+                let steps = if x_button == 4 || x_button == 6 {
+                    -(count as i32)
+                } else {
+                    count as i32
+                };
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
+            }
+            Op::Key { keysym, press } => s.notify(
+                "NotifyKeyboardKeysym",
+                &(&handle, Options::new(), keysym as i32, press as u32),
+            ),
+            Op::Sleep { ms } => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(())
+            }
+        }
+    }
+
+    fn release_with(&mut self, events: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        self.held.clear();
+        let mut first_err: Option<String> = None;
+        for op in input::ops(&events)? {
+            if let Err(err) = self.emit_op(op)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(names)
+    }
+}
+
+impl Drop for RemoteInput {
+    fn drop(&mut self) {
+        if !self.held.is_empty() {
+            let _ = self.let_go();
+        }
     }
 }
 
@@ -459,54 +536,69 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
+        // Validate every key/character upfront before sending any portal call.
+        let _ = input::ops(events)?;
+        for ev in events {
+            let ops = input::ops(std::slice::from_ref(ev))?;
+            let mut held_char: Option<u32> = None;
+            for op in ops {
+                let res = self.emit_op(op.clone());
+                match (&op, &res) {
+                    (Op::Key { keysym, press: true }, Ok(())) if matches!(ev, PlannedEvent::Unicode { .. }) => {
+                        held_char = Some(*keysym);
+                    }
+                    (Op::Key { keysym, press: false }, Ok(())) if held_char == Some(*keysym) => {
+                        held_char = None;
+                    }
+                    _ => {}
                 }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                if let Err(err) = res {
+                    if let Some(sym) = held_char {
+                        let _ = self.emit_op(Op::Key {
+                            keysym: sym,
+                            press: false,
+                        });
+                    }
+                    let _ = self.let_go();
+                    return Err(err);
+                }
             }
+            self.held.apply(ev);
         }
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        let events = self.held.release_events();
+        self.release_with(events)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        let events = self.held.let_go_events();
+        self.release_with(events)
     }
 }
 
 // ------------------------------------------------------------------ stop shortcut
 
 const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
+const REQUEST: &str = "org.freedesktop.portal.Request";
 const SESSION: &str = "org.freedesktop.portal.Session";
 const BUS: &str = "org.freedesktop.DBus";
 
-/// The shortcut monitor has its own bus connection. Queue the signals before
-/// BindShortcuts so an immediate activation or revocation cannot be missed.
-fn shortcut_signals(conn: &Connection, session: &OwnedObjectPath) -> zbus::Result<(MessageIterator, String)> {
+/// The shortcut monitor has its own bus connection. Queue all shortcut,
+/// session, and `BindShortcuts` Request.Response signals on a single
+/// `MessageIterator` before calling `BindShortcuts` so FIFO ordering prevents
+/// pre-bind empty `ShortcutsChanged` signals from racing past `armed`.
+fn shortcut_signals(
+    conn: &Connection,
+    session: &OwnedObjectPath,
+    bind_request: &str,
+) -> zbus::Result<(MessageIterator, String)> {
     use zbus::{MatchRule, message::Type};
     let messages = MessageIterator::from(conn);
     let bus = zbus::blocking::fdo::DBusProxy::new(conn)?;
@@ -529,12 +621,51 @@ fn shortcut_signals(conn: &Connection, session: &OwnedObjectPath) -> zbus::Resul
             .member("Closed")?
             .build(),
     )?;
+    bus.add_match_rule(
+        signal()
+            .sender(owner.as_str())?
+            .path(bind_request)?
+            .interface(REQUEST)?
+            .member("Response")?
+            .build(),
+    )?;
     Ok((messages, owner))
 }
 
-fn shortcut_stop(msg: &zbus::Message, owner: &str, session: &OwnedObjectPath) -> bool {
+/// RAII handle owning the GlobalShortcuts portal session and dedicated bus
+/// connection. Dropping it closes the session and wakes the listener thread.
+#[derive(Debug)]
+#[must_use = "dropping this binding closes the GlobalShortcuts session"]
+pub struct ShortcutBinding {
+    conn: Connection,
+    session: OwnedObjectPath,
+}
+
+impl Drop for ShortcutBinding {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .call_method(Some(DESTINATION), &self.session, Some(SESSION), "Close", &());
+        let _ = self.conn.clone().close();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShortcutEvent {
+    Ignore,
+    BindDone(Result<String, String>),
+    Stop,
+}
+
+fn handle_shortcut_message(
+    msg: &zbus::Message,
+    owner: &str,
+    session: &OwnedObjectPath,
+    bind_request: &str,
+    armed: &mut bool,
+) -> ShortcutEvent {
     if msg.message_type() != zbus::message::Type::Signal {
-        return false;
+        return ShortcutEvent::Ignore;
     }
     let h = msg.header();
     let sender = h.sender().map(|s| s.as_str());
@@ -542,40 +673,78 @@ fn shortcut_stop(msg: &zbus::Message, owner: &str, session: &OwnedObjectPath) ->
     let member = h.member().map(|m| m.as_str());
     let path = h.path().map(|p| p.as_str());
     if (sender, interface, member) == (Some(BUS), Some(BUS), Some("NameOwnerChanged")) {
-        return msg
+        return if msg
             .body()
             .deserialize::<(&str, &str, &str)>()
-            .is_ok_and(|(name, old, _)| name == DESTINATION && old == owner);
+            .is_ok_and(|(name, old, _)| name == DESTINATION && old == owner)
+        {
+            ShortcutEvent::Stop
+        } else {
+            ShortcutEvent::Ignore
+        };
     }
     if sender != Some(owner) {
-        return false;
+        return ShortcutEvent::Ignore;
     }
     match (interface, member, path) {
-        (Some(SESSION), Some("Closed"), Some(p)) => p == session.as_str(),
-        (Some(GS), Some("Activated"), Some(OBJECT)) => msg
-            .body()
-            .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
-            .is_ok_and(|(handle, id, _, _)| handle == *session && monitor::shortcut_activated(&id).is_some()),
+        (Some(REQUEST), Some("Response"), Some(p)) if p == bind_request && !*armed => {
+            let result = msg
+                .body()
+                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                .map_err(e)
+                .and_then(|(code, results)| {
+                    portal::response(code)?;
+                    let keys = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
+                    monitor::bound_trigger(&keys)
+                });
+            if result.is_ok() {
+                *armed = true;
+            }
+            ShortcutEvent::BindDone(result)
+        }
+        (Some(SESSION), Some("Closed"), Some(p)) if p == session.as_str() => ShortcutEvent::Stop,
+        (Some(GS), Some("Activated"), Some(OBJECT)) => {
+            if msg
+                .body()
+                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                .is_ok_and(|(handle, id, _, _)| handle == *session && monitor::shortcut_activated(&id).is_some())
+            {
+                ShortcutEvent::Stop
+            } else {
+                ShortcutEvent::Ignore
+            }
+        }
         (Some(GS), Some("ShortcutsChanged"), Some(OBJECT)) => {
+            if !*armed {
+                // Any ShortcutsChanged queued ahead of BindShortcuts's own
+                // Request.Response on this single FIFO stream reflects pre-bind
+                // state (e.g. an initial empty list) and must not self-kill.
+                return ShortcutEvent::Ignore;
+            }
             type Shortcuts = Vec<(String, HashMap<String, OwnedValue>)>;
             let Ok((handle, shortcuts)) = msg.body().deserialize::<(OwnedObjectPath, Shortcuts)>() else {
-                return true;
+                return ShortcutEvent::Stop;
             };
-            handle == *session
+            if handle == *session
                 && !shortcuts.iter().any(|(id, props)| {
                     id == monitor::STOP_SHORTCUT_ID
                         && props
                             .get("trigger_description")
                             .is_some_and(|v| matches!(&**v, Value::Str(s) if !s.as_str().trim().is_empty()))
                 })
+            {
+                ShortcutEvent::Stop
+            } else {
+                ShortcutEvent::Ignore
+            }
         }
-        _ => false,
+        _ => ShortcutEvent::Ignore,
     }
 }
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<ShortcutBinding, String> {
     let mut p = Portal::connect()?;
     // An unsandboxed client must name an app id on the bus before it can bind
     // GlobalShortcuts; GNOME refuses with "An app id is required" (public
@@ -594,48 +763,76 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         .map(|_| ())
         .map_err(e);
     let session = p.create_session(GS)?;
-    let (messages, owner) = shortcut_signals(&p.conn, &session).map_err(e)?;
     let token = p.token();
+    let unique = p
+        .conn
+        .unique_name()
+        .ok_or("no unique name on the session bus")?
+        .to_string();
+    let bind_request = portal::request_path(&unique, &token);
+    let (messages, owner) = shortcut_signals(&p.conn, &session, &bind_request).map_err(e)?;
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
     let mut props: HashMap<&str, Value> = HashMap::new();
     props.insert("description", Value::from("Stop StarDive (everything it is doing)"));
     props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
     let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
-    // Drain the bounded message queue while the dialog is open. The
-    // iterator keeps this dedicated connection alive after binding.
+    // Consume ShortcutsChanged and BindShortcuts's Request.Response from the
+    // exact same MessageIterator so `armed` flips to true strictly after every
+    // pre-bind signal on this connection has been drained.
+    let (bind_tx, bind_rx) = mpsc::sync_channel::<Result<String, String>>(1);
     let watched = session.clone();
     std::thread::Builder::new()
         .name("freefall-stop-shortcut".into())
         .spawn(move || {
+            let mut armed = false;
+            let mut bind_tx = Some(bind_tx);
             for message in messages {
                 let Ok(msg) = message else { break };
-                if shortcut_stop(&msg, &owner, &watched) {
-                    break;
+                match handle_shortcut_message(&msg, &owner, &watched, &bind_request, &mut armed) {
+                    ShortcutEvent::Ignore => {}
+                    ShortcutEvent::BindDone(res) => {
+                        let ok = res.is_ok();
+                        if let Some(reply) = bind_tx.take() {
+                            let _ = reply.send(res);
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    ShortcutEvent::Stop => break,
                 }
             }
             // ChannelMonitor reports the disconnected sender as one stop,
             // including when the bus itself disappears.
+            drop(bind_tx);
             drop(tx);
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
-    let bound = p
-        .request(
-            GS,
-            "BindShortcuts",
-            &token,
-            &(ObjectPath::from(&session), shortcuts, "", o),
-        )
-        .and_then(|results| {
-            let keys = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-            monitor::bound_trigger(&keys)
-        });
+    if let Err(err) = p.conn.call_method(
+        Some(DESTINATION),
+        OBJECT,
+        Some(GS),
+        "BindShortcuts",
+        &(ObjectPath::from(&session), shortcuts, "", o),
+    ) {
+        let _ = p.conn.close();
+        return Err(monitor::bind_error(e(err), &app_id, &registered));
+    }
+    let bound = match bind_rx.recv_timeout(RESPONSE_TIMEOUT) {
+        Ok(res) => res,
+        Err(RecvTimeoutError::Disconnected) => Err("the portal went away".into()),
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "the portal did not answer BindShortcuts within {} s",
+            RESPONSE_TIMEOUT.as_secs()
+        )),
+    };
     if let Err(err) = bound {
-        // Do not leave a blocked signal reader behind after cancellation.
+        // Do not leave a blocked signal reader behind after cancellation or timeout.
         let _ = p.conn.close();
         return Err(monitor::bind_error(err, &app_id, &registered));
     }
-    Ok(())
+    Ok(ShortcutBinding { conn: p.conn, session })
 }
 
 #[cfg(test)]
@@ -646,9 +843,18 @@ mod tests {
     const OWNER: &str = ":1.42";
     const HERE: &str = "/org/freedesktop/portal/desktop/session/test/here";
     const OTHER: &str = "/org/freedesktop/portal/desktop/session/test/other";
+    const BIND_REQ: &str = "/org/freedesktop/portal/desktop/request/1_42/freefall_1_2";
+    const OTHER_REQ: &str = "/org/freedesktop/portal/desktop/request/1_42/freefall_1_9";
 
     fn stops(msg: Message) -> bool {
-        shortcut_stop(&msg, OWNER, &OwnedObjectPath::try_from(HERE).unwrap())
+        let mut armed = true;
+        handle_shortcut_message(
+            &msg,
+            OWNER,
+            &OwnedObjectPath::try_from(HERE).unwrap(),
+            BIND_REQ,
+            &mut armed,
+        ) == ShortcutEvent::Stop
     }
 
     #[test]
@@ -666,6 +872,91 @@ mod tests {
                 .build(&(ObjectPath::try_from(path).unwrap(), shortcuts))
                 .unwrap()
         };
+        let response = |req_path: &str, code: u32, trigger: Option<&str>| {
+            let mut shortcuts: Vec<(&str, HashMap<&str, Value>)> = Vec::new();
+            if let Some(t) = trigger {
+                let props = HashMap::from([("trigger_description", Value::from(t))]);
+                shortcuts.push((monitor::STOP_SHORTCUT_ID, props));
+            }
+            let results: HashMap<&str, Value> = if code == 0 {
+                HashMap::from([("shortcuts", Value::from(shortcuts))])
+            } else {
+                HashMap::new()
+            };
+            Message::signal(req_path, REQUEST, "Response")
+                .unwrap()
+                .sender(OWNER)
+                .unwrap()
+                .build(&(code, results))
+                .unwrap()
+        };
+        let session = OwnedObjectPath::try_from(HERE).unwrap();
+
+        // Single-queue FIFO sequence: pre-bind empty ShortcutsChanged arrives
+        // ahead of BindShortcuts Response and must be ignored; Response flips
+        // `armed` in-place; post-bind empty ShortcutsChanged then stops.
+        let mut armed = false;
+        assert_eq!(
+            handle_shortcut_message(&changed(HERE, None), OWNER, &session, BIND_REQ, &mut armed),
+            ShortcutEvent::Ignore
+        );
+        assert!(!armed);
+        // Unrelated Request path must not arm the monitor.
+        assert_eq!(
+            handle_shortcut_message(
+                &response(OTHER_REQ, 0, Some("Ctrl+Alt+X")),
+                OWNER,
+                &session,
+                BIND_REQ,
+                &mut armed
+            ),
+            ShortcutEvent::Ignore
+        );
+        assert!(!armed);
+        assert_eq!(
+            handle_shortcut_message(
+                &response(BIND_REQ, 0, Some("Ctrl+Alt+X")),
+                OWNER,
+                &session,
+                BIND_REQ,
+                &mut armed
+            ),
+            ShortcutEvent::BindDone(Ok("Ctrl+Alt+X".into()))
+        );
+        assert!(armed);
+        assert_eq!(
+            handle_shortcut_message(
+                &changed(HERE, Some("Ctrl+Alt+X")),
+                OWNER,
+                &session,
+                BIND_REQ,
+                &mut armed
+            ),
+            ShortcutEvent::Ignore
+        );
+        assert_eq!(
+            handle_shortcut_message(&changed(HERE, None), OWNER, &session, BIND_REQ, &mut armed),
+            ShortcutEvent::Stop
+        );
+
+        // Cancelled BindShortcuts must leave `armed == false` and return BindDone(Err).
+        let mut cancelled_armed = false;
+        assert!(matches!(
+            handle_shortcut_message(
+                &response(BIND_REQ, 1, None),
+                OWNER,
+                &session,
+                BIND_REQ,
+                &mut cancelled_armed
+            ),
+            ShortcutEvent::BindDone(Err(_))
+        ));
+        assert!(!cancelled_armed);
+        assert_eq!(
+            handle_shortcut_message(&changed(HERE, None), OWNER, &session, BIND_REQ, &mut cancelled_armed),
+            ShortcutEvent::Ignore
+        );
+
         assert!(stops(changed(HERE, None)));
         assert!(stops(changed(HERE, Some(" "))));
         assert!(!stops(changed(HERE, Some("Ctrl+Alt+X"))));

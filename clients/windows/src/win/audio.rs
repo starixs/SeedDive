@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
@@ -35,7 +35,8 @@ use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORM
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PropVariantClear};
 use windows::Win32::System::Com::{
-    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree,
+    CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::Win32::System::Variant::VT_BLOB;
@@ -82,21 +83,28 @@ pub struct StartInfo {
     pub loopback_mode: &'static str,
 }
 
-struct ComGuard;
+struct ComGuard {
+    should_uninit: bool,
+}
 impl ComGuard {
     fn init() -> Self {
-        // SAFETY: per-thread COM MTA initialization matched with CoUninitialize on drop.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // SAFETY: per-thread COM MTA initialization; only balance with CoUninitialize
+        // when CoInitializeEx succeeded (S_OK or S_FALSE). On RPC_E_CHANGED_MODE the
+        // thread already owns another COM apartment (e.g. Tauri's STA) that we must
+        // not tear down.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
         }
-        Self
     }
 }
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        // SAFETY: balances `CoInitializeEx` on the same thread.
-        unsafe {
-            CoUninitialize();
+        if self.should_uninit {
+            // SAFETY: balances a matching S_OK / S_FALSE `CoInitializeEx` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -517,7 +525,7 @@ unsafe fn try_open_process_loopback(pid: u32, include_tree: bool) -> Option<Open
     if pid == 0 {
         return None;
     }
-    let mut activation = AUDIOCLIENT_ACTIVATION_PARAMS {
+    let activation = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -530,6 +538,19 @@ unsafe fn try_open_process_loopback(pid: u32, include_tree: bool) -> Option<Open
             },
         },
     };
+    // Allocate the VT_BLOB payload on the COM task heap so `PROPVARIANT::drop`
+    // (`PropVariantClear` -> `CoTaskMemFree`) always frees valid COM memory
+    // instead of attempting to free a stack address (`0xC0000374` heap corruption).
+    let size = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+    let blob_ptr = unsafe { CoTaskMemAlloc(size) }.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+    if blob_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `blob_ptr` is non-null, properly aligned for COM heap allocations,
+    // and sized for `AUDIOCLIENT_ACTIVATION_PARAMS`; ownership transfers to `prop`.
+    unsafe {
+        std::ptr::write(blob_ptr, activation);
+    }
     let mut prop = PROPVARIANT::default();
     let inner = PROPVARIANT_0_0 {
         vt: VT_BLOB,
@@ -538,8 +559,8 @@ unsafe fn try_open_process_loopback(pid: u32, include_tree: bool) -> Option<Open
         wReserved3: 0,
         Anonymous: windows::Win32::System::Com::StructuredStorage::PROPVARIANT_0_0_0 {
             blob: BLOB {
-                cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                pBlobData: (&mut activation as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
+                cbSize: size as u32,
+                pBlobData: blob_ptr.cast(),
             },
         },
     };
@@ -691,7 +712,7 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn shutdown(mut self) {
+    fn shutdown_inner(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.stop_event.signal();
         if let Some(h) = self.capture_thread.take() {
@@ -702,12 +723,32 @@ impl ActiveSession {
         }
         self.ring.clear();
     }
+
+    fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+#[derive(Default)]
+struct ServiceState {
+    active: Option<ActiveSession>,
+    /// Monotonic generation bumped on every `start()` and matching `stop()`,
+    /// ensuring concurrent `start()`/`stop()` calls can never install an
+    /// outdated session or leak capture/loopback worker threads.
+    generation: u64,
+    pending_stream_id: Option<String>,
 }
 
 /// Thread-safe singleton service owning the active native WASAPI capture +
 /// loopback + local AEC session (managed by Tauri state or standalone tests).
 pub struct NativeAudioService {
-    active: Mutex<Option<ActiveSession>>,
+    state: Mutex<ServiceState>,
     packets_sent: Arc<AtomicU64>,
 }
 
@@ -720,7 +761,7 @@ impl Default for NativeAudioService {
 impl NativeAudioService {
     pub fn new() -> Self {
         Self {
-            active: Mutex::new(None),
+            state: Mutex::new(ServiceState::default()),
             packets_sent: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -736,15 +777,34 @@ impl NativeAudioService {
     /// Stop any running session (or only the matching `stream_id` if provided).
     pub fn stop(&self, stream_id: Option<&str>) {
         let prev = {
-            let Ok(mut guard) = self.active.lock() else { return };
-            match (&*guard, stream_id) {
-                (Some(s), Some(target)) if s.stream_id != target => None,
-                (Some(_), _) => guard.take(),
-                (None, _) => None,
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let matches_active = match (&st.active, stream_id) {
+                (Some(s), Some(target)) => s.stream_id == target,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            let matches_pending = match (&st.pending_stream_id, stream_id) {
+                (Some(p), Some(target)) => p == target,
+                (_, None) => true,
+                (None, _) => false,
+            };
+            if stream_id.is_none() || matches_active || matches_pending {
+                st.generation = st.generation.wrapping_add(1);
             }
+            if matches_pending {
+                st.pending_stream_id = None;
+            }
+            if matches_active { st.active.take() } else { None }
         };
         if let Some(session) = prev {
             session.shutdown();
+        }
+    }
+
+    fn clear_pending_if_current(&self, my_gen: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation == my_gen {
+            st.pending_stream_id = None;
         }
     }
 
@@ -757,10 +817,25 @@ impl NativeAudioService {
         on_packet: PacketCallback,
         on_status: Option<StatusCallback>,
     ) -> Result<StartInfo, String> {
-        self.stop(None);
+        let (my_gen, prev) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = st.generation.wrapping_add(1);
+            let next_gen = st.generation;
+            st.pending_stream_id = Some(config.stream_id.clone());
+            (next_gen, st.active.take())
+        };
+        if let Some(session) = prev {
+            session.shutdown();
+        }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_event = Arc::new(EventHandle::create(true)?);
+        let stop_event = match EventHandle::create(true) {
+            Ok(ev) => Arc::new(ev),
+            Err(err) => {
+                self.clear_pending_if_current(my_gen);
+                return Err(err);
+            }
+        };
         let capture_dirty = Arc::new(AtomicBool::new(false));
         let render_dirty = Arc::new(AtomicBool::new(false));
         let ring = Arc::new(LoopbackRing::new(TARGET_SAMPLE_RATE as usize)); // 1s max RAM ring
@@ -776,14 +851,17 @@ impl NativeAudioService {
             let render_dirty_lb = render_dirty.clone();
             let ring_lb = ring.clone();
             let proc_lb = config.process_loopback;
-            Some(
-                thread::Builder::new()
-                    .name("stardive-wasapi-loopback".into())
-                    .spawn(move || {
-                        run_loopback_worker(stop_flag_lb, render_dirty_lb, ring_lb, proc_lb, lb_mode_tx);
-                    })
-                    .map_err(|e| format!("wasapi: spawn loopback thread: {e}"))?,
-            )
+            match thread::Builder::new()
+                .name("stardive-wasapi-loopback".into())
+                .spawn(move || {
+                    run_loopback_worker(stop_flag_lb, render_dirty_lb, ring_lb, proc_lb, lb_mode_tx);
+                }) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    self.clear_pending_if_current(my_gen);
+                    return Err(format!("wasapi: spawn loopback thread: {e}"));
+                }
+            }
         } else {
             let _ = lb_mode_tx.send("off");
             None
@@ -798,7 +876,7 @@ impl NativeAudioService {
         let ring_cap = ring.clone();
         let cfg_cap = config.clone();
 
-        let capture_thread = thread::Builder::new()
+        let capture_thread = match thread::Builder::new()
             .name("stardive-wasapi-mic".into())
             .spawn(move || {
                 run_capture_worker(
@@ -814,8 +892,19 @@ impl NativeAudioService {
                     on_status,
                     ready_tx,
                 );
-            })
-            .map_err(|e| format!("wasapi: spawn capture thread: {e}"))?;
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                stop_flag.store(true, Ordering::Release);
+                stop_event.signal();
+                if let Some(lb) = loopback_thread {
+                    let _ = lb.join();
+                }
+                ring.clear();
+                self.clear_pending_if_current(my_gen);
+                return Err(format!("wasapi: spawn capture thread: {e}"));
+            }
+        };
 
         let start_info = match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(info)) => info,
@@ -827,6 +916,7 @@ impl NativeAudioService {
                     let _ = lb.join();
                 }
                 ring.clear();
+                self.clear_pending_if_current(my_gen);
                 return Err(err);
             }
             Err(_) => {
@@ -837,19 +927,33 @@ impl NativeAudioService {
                     let _ = lb.join();
                 }
                 ring.clear();
+                self.clear_pending_if_current(my_gen);
                 return Err("wasapi: capture startup timed out".into());
             }
         };
 
-        if let Ok(mut guard) = self.active.lock() {
-            *guard = Some(ActiveSession {
-                stream_id: config.stream_id,
-                stop_flag,
-                stop_event,
-                capture_thread: Some(capture_thread),
-                loopback_thread,
-                ring,
-            });
+        let session = ActiveSession {
+            stream_id: config.stream_id,
+            stop_flag,
+            stop_event,
+            capture_thread: Some(capture_thread),
+            loopback_thread,
+            ring,
+        };
+        let (superseded, to_shutdown) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation != my_gen {
+                (true, Some(session))
+            } else {
+                st.pending_stream_id = None;
+                (false, st.active.replace(session))
+            }
+        };
+        if let Some(old) = to_shutdown {
+            old.shutdown();
+        }
+        if superseded {
+            return Err("wasapi: capture superseded before start completed".into());
         }
         Ok(start_info)
     }
@@ -975,7 +1079,7 @@ fn run_capture_worker(
     .into();
     let notifier_registered = unsafe { enumerator.RegisterEndpointNotificationCallback(&notifier).is_ok() };
 
-    let mut current = match unsafe {
+    let initial = match unsafe {
         open_capture_stream(
             &enumerator,
             config.device_id.as_deref(),
@@ -998,14 +1102,15 @@ fn run_capture_worker(
     let aec_active = config.echo_cancel && matches!(loopback_mode, "endpoint_loopback" | "process_loopback");
     let _ = ready_tx.send(Ok(StartInfo {
         mode: if aec_active { "wasapi_aec" } else { "wasapi" },
-        device_id: current.device_id.clone(),
-        device_name: current.device_name.clone(),
-        sample_rate: current.format.sample_rate,
-        low_latency: current.low_latency,
+        device_id: initial.device_id.clone(),
+        device_name: initial.device_name.clone(),
+        sample_rate: initial.format.sample_rate,
+        low_latency: initial.low_latency,
         loopback_mode,
     }));
 
-    let mut resampler = LinearResampler::new(current.format.sample_rate, TARGET_SAMPLE_RATE);
+    let mut resampler = LinearResampler::new(initial.format.sample_rate, TARGET_SAMPLE_RATE);
+    let mut current = Some(initial);
     let mut high_pass = HighPassFilter::new(TARGET_SAMPLE_RATE, 100.0);
     let mut aec = LocalAec::new();
     let mut packetizer = PcmPacketizer::new();
@@ -1018,39 +1123,63 @@ fn run_capture_worker(
 
     while !stop_flag.load(Ordering::Acquire) {
         if capture_dirty.swap(false, Ordering::AcqRel) {
-            unsafe {
-                let _ = current.client.Stop();
+            if let Some(old) = current.take() {
+                unsafe {
+                    let _ = old.client.Stop();
+                }
+                // Drop the old IAudioCaptureClient/IAudioClient before reopening so
+                // Bluetooth/USB drivers that reject overlapping clients can reinitialize.
             }
-            // Brief settle pause when Windows broadcasts device arrival/switch.
-            thread::sleep(Duration::from_millis(80));
+            // Retry route recovery with stepped backoff (100 ms -> 250 ms -> 500 ms -> 1 s -> 1 s)
+            // because USB/Bluetooth endpoint switches often transiently fail right after arrival.
+            const RECONNECT_BACKOFF_MS: [u32; 5] = [100, 250, 500, 1000, 1000];
+            let stop_only = [stop_event.raw()];
+            let mut reconnected = false;
+            let mut last_err: Option<String> = None;
+            for &delay_ms in &RECONNECT_BACKOFF_MS {
+                let waited = unsafe { WaitForMultipleObjects(&stop_only, false, delay_ms) };
+                if stop_flag.load(Ordering::Acquire) || waited == WAIT_OBJECT_0 {
+                    break;
+                }
+                capture_dirty.store(false, Ordering::Release);
+                match unsafe {
+                    open_capture_stream(
+                        &enumerator,
+                        config.device_id.as_deref(),
+                        config.device_label.as_deref(),
+                        data_event.raw(),
+                    )
+                } {
+                    Ok(rebuilt) => {
+                        resampler.reset(rebuilt.format.sample_rate);
+                        high_pass.reset();
+                        aec.clear();
+                        packetizer.clear();
+                        ring.clear();
+                        if let Some(cb) = &on_status {
+                            cb(&config.stream_id, "reconnected", &rebuilt.device_name);
+                        }
+                        current = Some(rebuilt);
+                        reconnected = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
             if stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            match unsafe {
-                open_capture_stream(
-                    &enumerator,
-                    config.device_id.as_deref(),
-                    config.device_label.as_deref(),
-                    data_event.raw(),
-                )
-            } {
-                Ok(rebuilt) => {
-                    resampler.reset(rebuilt.format.sample_rate);
-                    high_pass.reset();
-                    aec.clear();
-                    packetizer.clear();
-                    ring.clear();
-                    if let Some(cb) = &on_status {
-                        cb(&config.stream_id, "reconnected", &rebuilt.device_name);
-                    }
-                    current = rebuilt;
+            if !reconnected {
+                if let Some(cb) = &on_status {
+                    cb(
+                        &config.stream_id,
+                        "error",
+                        last_err.as_deref().unwrap_or("wasapi: capture reconnect failed"),
+                    );
                 }
-                Err(e) => {
-                    if let Some(cb) = &on_status {
-                        cb(&config.stream_id, "error", &e);
-                    }
-                    break;
-                }
+                break;
             }
         }
 
@@ -1063,8 +1192,11 @@ fn run_capture_worker(
             continue;
         }
 
+        let Some(cap) = current.as_ref() else {
+            break;
+        };
         mono.clear();
-        match unsafe { drain_capture_packets(&current.capture, current.format, &mut mono) } {
+        match unsafe { drain_capture_packets(&cap.capture, cap.format, &mut mono) } {
             Ok(()) => {
                 if mono.is_empty() {
                     continue;
@@ -1093,8 +1225,10 @@ fn run_capture_worker(
         }
     }
 
-    unsafe {
-        let _ = current.client.Stop();
+    if let Some(old) = current.take() {
+        unsafe {
+            let _ = old.client.Stop();
+        }
     }
     aec.clear();
     packetizer.clear();

@@ -34,6 +34,23 @@ public enum OwnWindows {
         return (clickThrough, takingClicks.keys.sorted().flatMap { takingClicks[$0] ?? [] })
     }
 
+    /// Cached Quartz-global rectangle of the visible floating Agent Island panel
+    /// (nil when hidden). Updated on the main thread on show/hide/move/resize so
+    /// `CGEventTap` callbacks never issue synchronous WindowServer IPC.
+    private static var islandFrame: CGRect?
+
+    public static func setIslandFrame(_ rect: CGRect?) {
+        lock.lock()
+        defer { lock.unlock() }
+        islandFrame = rect
+    }
+
+    public static var islandFrameSnapshot: CGRect? {
+        lock.lock()
+        defer { lock.unlock() }
+        return islandFrame
+    }
+
     /// The drawing layer's windows and whether frames may show them
     /// (Settings > Drawings: "Let the model see its drawings"). Read by the
     /// capture filter.

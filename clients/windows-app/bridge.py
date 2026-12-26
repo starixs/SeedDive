@@ -93,15 +93,91 @@ class Failure(Exception):
     pass
 
 
+CLIENT_LOG_MAX_BYTES = 4 * 1024 * 1024
+CLIENT_LOG_BACKUPS = 2
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_ERROR_ACCESS_DENIED = 5
+
+
+def _spawn_breakaway(args, *, base_flags=None, **kwargs):
+    """Spawn a third-party user process outside StarDive's ChildJob.
+
+    Falls back to `base_flags` if a nested host Job disallows breakaway
+    (`ERROR_ACCESS_DENIED` / WinError 5).
+    """
+    if base_flags is None:
+        base_flags = getattr(sp, "CREATE_NO_WINDOW", 0)
+    try:
+        return sp.Popen(args, creationflags=base_flags | CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == _ERROR_ACCESS_DENIED:
+            return sp.Popen(args, creationflags=base_flags, **kwargs)
+        raise
+
+
+def _open_external_url(url):
+    """Open a browser URL detached from StarDive's ChildJob on Windows."""
+    if (
+        sys.platform == "win32"
+        and isinstance(url, str)
+        and url.startswith(("https://", "http://"))
+        and not any(ch.isspace() or ch == '"' for ch in url)
+    ):
+        rundll = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "rundll32.exe")
+        try:
+            _spawn_breakaway(
+                [rundll, "url.dll,FileProtocolHandler", url],
+                stdin=sp.DEVNULL,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            return True
+        except OSError:
+            pass
+    import webbrowser
+
+    return bool(webbrowser.open(url))
+
+
+def _rotate_log_file(log_dir, stem, max_bytes, backups):
+    log_path = log_dir / f"{stem}.log"
+    if log_path.is_file() and not log_path.is_symlink() and log_path.stat().st_size > max_bytes:
+        for idx in range(backups, 0, -1):
+            dst = log_dir / f"{stem}.{idx}.log"
+            src = log_dir / (f"{stem}.log" if idx == 1 else f"{stem}.{idx - 1}.log")
+            if src.is_file() and not src.is_symlink():
+                dst.unlink(missing_ok=True)
+                src.replace(dst)
+    return log_path
+
+
 def _open_service_log():
     try:
         log_dir = Path.home() / ".stardive" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "desktop-service.log"
-        if log_path.is_file() and log_path.stat().st_size > 262_144:
-            backup = log_dir / "desktop-service.1.log"
-            backup.unlink(missing_ok=True)
-            log_path.replace(backup)
+        try:
+            _rotate_log_file(log_dir, "desktop-service", 262_144, 1)
+        except OSError:
+            pass
+        if log_path.is_symlink():
+            return None
+        return log_path.open("ab")
+    except OSError:
+        return None
+
+
+def _open_client_log(max_bytes=CLIENT_LOG_MAX_BYTES, backups=CLIENT_LOG_BACKUPS):
+    try:
+        log_dir = Path.home() / ".stardive" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "desktop-client.log"
+        try:
+            _rotate_log_file(log_dir, "desktop-client", max_bytes, backups)
+        except OSError:
+            pass
+        if log_path.is_symlink():
+            return None
         return log_path.open("ab")
     except OSError:
         return None
@@ -216,7 +292,7 @@ def _browser_login(extra):
 
     threading.Thread(target=watch, daemon=True).start()
     try:
-        profile = raixis_auth.login_via_browser(cancel=cancel)
+        profile = raixis_auth.login_via_browser(cancel=cancel, browser_opener=_open_external_url)
     except (raixis_auth.RaixisAuthError, OSError):
         raise Failure("已取消登录。" if cancel.is_set() else "浏览器登录未完成，请重试。") from None
     return _profile(profile)
@@ -1125,19 +1201,47 @@ class Task:
                     self.reply(ident, data.get("ok") is True)
         finally:
             self.cancelled.set()
-            self.record(reason)
+            try:
+                self.record(reason)
+            except Exception:
+                pass
             if self.client:
-                self.client.stdin.close()
+                try:
+                    if self.client.stdin:
+                        self.client.stdin.close()
+                except Exception:
+                    pass
             if self.service:
-                self.service.kill()
+                try:
+                    if self.service.poll() is None:
+                        self.service.kill()
+                except Exception:
+                    pass
+                try:
+                    self.service.wait(timeout=3)
+                except Exception:
+                    pass
             # Close any outstanding native consent window by exiting this
             # one-shot helper. The Rust client observes pipe EOF and releases input.
-            if self.client and self.client.poll() is None:
+            if self.client:
                 try:
-                    self.client.wait(3)
+                    if self.client.poll() is None:
+                        self.client.wait(3)
                 except sp.TimeoutExpired:
                     # Includes a native Drive prompt that never received an answer.
-                    self.client.kill()
+                    try:
+                        self.client.kill()
+                    except Exception:
+                        pass
+                    try:
+                        self.client.wait(2)
+                    except Exception:
+                        pass
+                except Exception:
+                    try:
+                        self.client.kill()
+                    except Exception:
+                        pass
             os._exit(2)
 
     def dismiss_prompt(self, ident=None):
@@ -1798,7 +1902,13 @@ class Task:
                         break
                 except OSError:
                     time.sleep(0.12)
-            probe = sp.run([CLIENT, "--brain", url], timeout=12, env=env, **options)
+            probe_log = _open_client_log()
+            probe_options = {**options, "stderr": probe_log if probe_log is not None else sp.DEVNULL}
+            try:
+                probe = sp.run([CLIENT, "--brain", url], timeout=12, env=env, **probe_options)
+            finally:
+                if probe_log is not None:
+                    probe_log.close()
             if probe.returncode or not verified(
                 probe.stdout.decode("utf8", "replace"), self.provider, spec=spec, base_url=base_url
             ):
@@ -1818,16 +1928,22 @@ class Task:
             if self.service.poll() is not None:
                 raise Failure("服务已退出。")
             emit("status", text="正在处理 · " + description)
-            self.client = sp.Popen(
-                [CLIENT, *args, "--brain", url],
-                env={
-                    **env,
-                    **pin,
-                    "STARDIVE_RESULT": "1",
-                    "STARDIVE_GLIDE": "1" if req.get("pointer") is True else "0",
-                },
-                **options,
-            )
+            client_log = _open_client_log()
+            client_options = {**options, "stderr": client_log if client_log is not None else sp.DEVNULL}
+            try:
+                self.client = sp.Popen(
+                    [CLIENT, *args, "--brain", url],
+                    env={
+                        **env,
+                        **pin,
+                        "STARDIVE_RESULT": "1",
+                        "STARDIVE_GLIDE": "1" if req.get("pointer") is True else "0",
+                    },
+                    **client_options,
+                )
+            finally:
+                if client_log is not None:
+                    client_log.close()
             if island:
                 # One instruction over the existing pipe. Closing it still stops input.
                 if self.cancelled.is_set():
@@ -1844,11 +1960,14 @@ class Task:
                     expired.set()
                     self.client.kill()
 
-            timer = threading.Timer(345 if self.live_id else 220, expire)
+            # Continuous live sessions no longer impose a 5-minute total-duration cutoff;
+            # idle silence is handled by auto-pausing listening in the UI (matching macOS).
+            timer = None if self.live_id else threading.Timer(220, expire)
             startup = threading.Timer(25, self.expire_live_start) if self.live_id else None
             if startup:
                 startup.start()
-            timer.start()
+            if timer:
+                timer.start()
             try:
                 lines_out = []
                 for raw in self.client.stdout:
@@ -1862,7 +1981,8 @@ class Task:
             finally:
                 if startup:
                     startup.cancel()
-                timer.cancel()
+                if timer:
+                    timer.cancel()
             self.live_ready = False
             self.service.kill()
             reader.join(timeout=1)
@@ -1874,10 +1994,34 @@ class Task:
                 raise Failure(self.live_error)
             return self.finish(output, code, expired.is_set())
         finally:
-            if self.client and self.client.poll() is None:
-                self.client.stdin.close()
-            self.service.kill()
-            self.service.wait()
+            if self.client:
+                try:
+                    if self.client.poll() is None and self.client.stdin:
+                        self.client.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    if self.client.poll() is None:
+                        self.client.wait(timeout=3)
+                except Exception:
+                    try:
+                        self.client.kill()
+                    except Exception:
+                        pass
+                    try:
+                        self.client.wait(timeout=2)
+                    except Exception:
+                        pass
+            if self.service:
+                try:
+                    if self.service.poll() is None:
+                        self.service.kill()
+                except Exception:
+                    pass
+                try:
+                    self.service.wait(timeout=3)
+                except Exception:
+                    pass
 
 
 def local_model(req):
@@ -1895,7 +2039,6 @@ def local_model(req):
 def run(req, extra=b""):
     op = req["op"]
     if op == "recharge":
-        import webbrowser
         from freefall import raixis_auth
 
         # Do not accept a URL from the WebView. Use the Mac account page and
@@ -1906,7 +2049,7 @@ def run(req, extra=b""):
             r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*raixis\.com(?:\:443)?(?:/[^\s\\]*)?", url, re.I | re.ASCII
         ):
             url = "https://www.raixis.com/recharge?tab=credits&from=stardive"
-        if not webbrowser.open(url):
+        if not _open_external_url(url):
             raise Failure("无法打开锐识充值页面，请检查默认浏览器。")
         return {}
     if op == "asr_model":
@@ -2386,28 +2529,83 @@ def download_windows_installer(req):
 
 
 def _saved_secrets_for_redaction():
-    secrets = []
+    secret_values = []
     for provider in (*DIRECT, "seed"):
         try:
             key = saved_key(provider)
             if key:
-                secrets.append(key)
+                secret_values.append(key)
         except Exception:
             pass
-    return secrets
+    try:
+        from freefall import raixis_auth
+
+        session = raixis_auth.default_store().load()
+        if session is not None:
+            for token in (session.access_token, session.refresh_token):
+                if isinstance(token, str) and token:
+                    secret_values.append(token)
+    except Exception:
+        pass
+    for env_name in ("RAIXIS_ACCESS_TOKEN", "RAIXIS_REFRESH_TOKEN"):
+        val = os.environ.get(env_name)
+        if val:
+            secret_values.append(val)
+    return list(dict.fromkeys(secret_values))
+
+
+def _redact_traceback_text(tb_text):
+    try:
+        from freefall.redact import redact
+
+        out = redact(tb_text)
+    except Exception:
+        out = tb_text
+    home = str(Path.home())
+    if home and home not in ("/", "\\"):
+        out = out.replace(home, "~")
+    for secret in sorted(_saved_secrets_for_redaction(), key=len, reverse=True):
+        if secret and len(secret) >= 8:
+            out = out.replace(secret, "[redacted]")
+    return out
+
+
+def _log_redacted_exception(exc, *, op=None, stream=None):
+    import traceback
+
+    target = sys.stderr if stream is None else stream
+    try:
+        safe_op = op if isinstance(op, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", op) else "unknown"
+        tb = _redact_traceback_text(traceback.format_exc())
+        print(f"ERROR stardive bridge_unhandled op={safe_op} exc={type(exc).__name__}", file=target)
+        if tb and tb.strip() != "NoneType: None":
+            print(tb.rstrip(), file=target)
+        target.flush()
+    except Exception:
+        pass
 
 
 def _service_logs_for_report(max_bytes=128 * 1024):
     log_dir = Path.home() / ".stardive" / "logs"
     out = []
-    for name in ("desktop-service.log", "desktop-service.1.log"):
+    for name in (
+        "desktop-service.log",
+        "desktop-service.1.log",
+        "desktop-bridge.log",
+        "desktop-bridge.1.log",
+        "desktop-client.log",
+        "desktop-client.1.log",
+        "desktop-client.2.log",
+    ):
         path = log_dir / name
         try:
             if not path.is_file() or path.is_symlink():
                 continue
-            data = path.read_bytes()
-            if len(data) > max_bytes:
-                data = data[-max_bytes:]
+            with path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - max_bytes))
+                data = fh.read(max_bytes)
             out.append((name, data.decode("utf-8", "replace")))
         except OSError:
             continue
@@ -2672,6 +2870,7 @@ if __name__ == "__main__":
     except sp.TimeoutExpired:
         emit("failure", text="等待服务超时，请重试。")
     except Exception as exc:
+        _log_redacted_exception(exc, op=request.get("op") if isinstance(request, dict) else None)
         if isinstance(request, dict) and request.get("op") == "voice":
             code = getattr(exc, "winerror", None)
             detail = f"WinError {code}" if code is not None else type(exc).__name__

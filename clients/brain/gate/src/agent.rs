@@ -71,13 +71,17 @@ fn remove(re: &Fancy, text: &str) -> Result<String, fancy_regex::Error> {
     Ok(out)
 }
 
+fn strip_continuations(p: &Patterns, text: &str) -> Result<String, fancy_regex::Error> {
+    let no_crlf = remove(&p.crlf_continuation, text)?;
+    remove(&p.continuation, &no_crlf)
+}
+
 /// `join_continuations`: the text as the shell reads it after a backslash
 /// before a line break: both gone, the lines joined with nothing between them
 /// (`su\` Return `do` is `sudo`). Any character that types as Return counts,
 /// and so does CR LF. None on an engine error (the caller denies).
 pub fn join_continuations(text: &str) -> Option<String> {
-    let p = patterns();
-    remove(&p.continuation, &remove(&p.crlf_continuation, text).ok()?).ok()
+    strip_continuations(patterns(), text).ok()
 }
 
 /// Python `_QUOTED.sub(...)`: the separators `; & | ` )` inside a quoted
@@ -137,8 +141,8 @@ pub fn starts_freefall_agent(text: &str) -> Option<Action> {
 /// limit (or another engine error).
 pub fn agent_search(text: &str) -> Result<Option<Action>, fancy_regex::Error> {
     let p = patterns();
-    let raw = remove(&p.continuation, text)?;
-    let norm = remove(&p.continuation, &normalize_for_deny(text))?;
+    let raw = strip_continuations(p, text)?;
+    let norm = strip_continuations(p, &normalize_for_deny(text))?;
     let mut found = None;
     // dict.fromkeys in Python: each distinct text once, raw first.
     let texts: &[&str] = if norm == raw { &[&raw] } else { &[&raw, &norm] };
@@ -253,6 +257,20 @@ mod tests {
         }
         assert_eq!(
             starts_freefall_agent("freefall run --live \\\r\n--yes-live --text hi"),
+            Some(Action::Deny)
+        );
+        // Windows CRLF continuation combined with quoted separators (where `norm` strips
+        // quotes so `raw` MUST also join `\\\r\n` instead of leaving a bare `\n`).
+        assert_eq!(
+            starts_freefall_agent("freefall run --live --text \"a;b\" \\\r\n--yes-live"),
+            Some(Action::Deny)
+        );
+        assert_eq!(
+            starts_freefall_agent("stardive run --live --text \"x&y\" \\\r\n--no-confirm"),
+            Some(Action::Deny)
+        );
+        assert_eq!(
+            starts_freefall_agent("free\\\r\nfall run --live --text \"a|b\" \\\r\n--yes-live"),
             Some(Action::Deny)
         );
     }

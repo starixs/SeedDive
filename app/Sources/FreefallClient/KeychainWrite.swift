@@ -3,15 +3,66 @@ import FreefallCore
 import Security
 
 public enum KeychainWrite {
-    public static func save(update: () -> OSStatus, insert: () -> OSStatus) -> Bool {
-        let status = update()
-        if status == errSecItemNotFound { return insert() == errSecSuccess }
-        return status == errSecSuccess
+    public struct SaveResult: Equatable, Sendable {
+        public let ok: Bool
+        public let operation: String
+        public let status: OSStatus
+
+        public init(ok: Bool, operation: String, status: OSStatus) {
+            self.ok = ok
+            self.operation = operation
+            self.status = status
+        }
     }
 
-    /// Deletes and re-adds when replacing an existing item so the login Keychain
-    /// binds the item's ACL to the current app signature instead of preserving a
-    /// stale ACL from an older build.
+    /// Error codes from `SecItemUpdate` where a legacy file-based login Keychain entry
+    /// (e.g. different code-signing ACL or `kSecAttrAccessible` migration to
+    /// `ThisDeviceOnly`) cannot be updated in place and must fall back to delete + add.
+    public static let updateFallbackStatuses: Set<OSStatus> = [
+        errSecItemNotFound,
+        errSecAuthFailed,
+        errSecInteractionNotAllowed,
+        errSecParam,
+    ]
+
+    /// Prefers in-place `SecItemUpdate`. Falls back to `SecItemAdd` directly on
+    /// `errSecItemNotFound`, or `SecItemDelete` + `SecItemAdd` (when `delete` is
+    /// provided) on legacy ACL / accessibility-migration errors (`errSecAuthFailed`,
+    /// `errSecInteractionNotAllowed`, `errSecParam`). Other errors fail without
+    /// deleting the existing entry.
+    public static func saveWithStatus(
+        update: () -> OSStatus,
+        delete: (() -> OSStatus)? = nil,
+        insert: () -> OSStatus
+    ) -> SaveResult {
+        let status = update()
+        if status == errSecSuccess {
+            return SaveResult(ok: true, operation: "SecItemUpdate", status: status)
+        }
+        if status == errSecItemNotFound {
+            let addStatus = insert()
+            return SaveResult(ok: addStatus == errSecSuccess, operation: "SecItemAdd", status: addStatus)
+        }
+        if let delete, updateFallbackStatuses.contains(status) {
+            let delStatus = delete()
+            guard delStatus == errSecSuccess || delStatus == errSecItemNotFound else {
+                return SaveResult(ok: false, operation: "SecItemDeleteFallback", status: delStatus)
+            }
+            let addStatus = insert()
+            return SaveResult(ok: addStatus == errSecSuccess, operation: "SecItemAddFallback", status: addStatus)
+        }
+        return SaveResult(ok: false, operation: "SecItemUpdate", status: status)
+    }
+
+    public static func save(
+        update: () -> OSStatus,
+        delete: (() -> OSStatus)? = nil,
+        insert: () -> OSStatus
+    ) -> Bool {
+        saveWithStatus(update: update, delete: delete, insert: insert).ok
+    }
+
+    /// Legacy helper retained for callers/tests checking delete-then-insert behavior.
     public static func replace(delete: () -> OSStatus, insert: () -> OSStatus) -> Bool {
         let removed = delete()
         guard removed == errSecSuccess || removed == errSecItemNotFound else { return false }
@@ -25,21 +76,49 @@ public enum KeychainWrite {
 /// `FREEFALL_KEYCHAIN_SERVICE` points tests at a throwaway service.
 public enum KeychainStore {
     public static var service = ProcessInfo.processInfo.environment["FREEFALL_KEYCHAIN_SERVICE"] ?? "com.starixs.StarDive"
+    private static let statusLock = NSLock()
+    private static var _lastStatus: OSStatus = errSecSuccess
+    public static var lastStatus: OSStatus { statusLock.withLock { _lastStatus } }
+    static var logger: ClientLogStore = .shared
+
+    static func recordStatus(_ status: OSStatus, operation: String, ignoreNotFound: Bool = false) {
+        statusLock.withLock { _lastStatus = status }
+        guard status != errSecSuccess else { return }
+        if ignoreNotFound && status == errSecItemNotFound { return }
+        // Log ONLY operation name and numeric OSStatus — never keys, values, or account secrets.
+        logger.log(.keychain, level: .error, "keychain op=\(operation) status=\(status)")
+    }
 
     @discardableResult
-    public static func save(_ value: String, account: String, replaceExisting: Bool = true) -> Bool {
+    public static func saveWithStatus(_ value: String, account: String, replaceExisting: Bool = true) -> OSStatus {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service, kSecAttrAccount as String: account]
         let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8),
-                                         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]
+                                         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
         if !replaceExisting {
             // Atomic insert. Even a concurrent GUI save cannot be overwritten.
-            return SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess
+            let status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
+            recordStatus(status, operation: "SecItemAdd")
+            return status
         }
-        return KeychainWrite.replace(
+        let result = KeychainWrite.saveWithStatus(
+            update: {
+                let s = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+                if s != errSecSuccess && s != errSecItemNotFound && KeychainWrite.updateFallbackStatuses.contains(s) {
+                    recordStatus(s, operation: "SecItemUpdateFallbackTrigger")
+                }
+                return s
+            },
             delete: { SecItemDelete(query as CFDictionary) },
             insert: { SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) }
         )
+        recordStatus(result.status, operation: result.operation)
+        return result.status
+    }
+
+    @discardableResult
+    public static func save(_ value: String, account: String, replaceExisting: Bool = true) -> Bool {
+        saveWithStatus(value, account: account, replaceExisting: replaceExisting) == errSecSuccess
     }
 
     /// Only for handing the key to the brain process the app starts; never shown in the UI.
@@ -48,21 +127,27 @@ public enum KeychainStore {
                                 kSecAttrAccount as String: account, kSecReturnData as String: true,
                                 kSecMatchLimit as String: kSecMatchLimitOne]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        recordStatus(status, operation: "SecItemCopyMatching", ignoreNotFound: true)
+        guard status == errSecSuccess, let d = out as? Data else { return nil }
         return String(data: d, encoding: .utf8)
     }
 
     public static func has(account: String) -> Bool {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                 kSecAttrAccount as String: account, kSecReturnAttributes as String: true]
-        return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
+        let status = SecItemCopyMatching(q as CFDictionary, nil)
+        recordStatus(status, operation: "SecItemCopyMatching", ignoreNotFound: true)
+        return status == errSecSuccess
     }
 
     @discardableResult
     public static func delete(account: String) -> Bool {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                 kSecAttrAccount as String: account]
-        return SecItemDelete(q as CFDictionary) == errSecSuccess
+        let status = SecItemDelete(q as CFDictionary)
+        recordStatus(status, operation: "SecItemDelete", ignoreNotFound: true)
+        return status == errSecSuccess
     }
 
     /// The account names saved under this app's service (never the values).
@@ -70,8 +155,9 @@ public enum KeychainStore {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                 kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let items = out as? [[String: Any]] else { return [] }
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        recordStatus(status, operation: "SecItemCopyMatching", ignoreNotFound: true)
+        guard status == errSecSuccess, let items = out as? [[String: Any]] else { return [] }
         return items.compactMap { $0[kSecAttrAccount as String] as? String }.sorted()
     }
 
