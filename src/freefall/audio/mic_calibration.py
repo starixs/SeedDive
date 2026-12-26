@@ -266,7 +266,22 @@ _WINDOW = (
     _COUNTERS
     + "profile_snr_db effective_min_rms effective_vad_threshold speaker_lock_enabled duration_s ambient_rms_p50 ambient_rms_p95 ambient_dbfs_p50 noise_floor_end".split()
 )
-_UTTERANCE = "utterance_id duration_ms voiced_ms speech_rms_p50 noise_floor_at_open snr_db_live".split()
+_UTTERANCE = (
+    "utterance_id duration_ms voiced_ms speech_rms_p50 noise_floor_at_open snr_db_live speaker_similarity".split()
+)
+_SPEAKER_REASONS = frozenset(
+    {
+        "too_short",
+        "mismatch",
+        "insufficient_speech",
+        "model_error",
+        "profile_revoked",
+        "invalid_embedding",
+        "borderline_deferred",
+        "local_stop",
+        "cancelled",
+    }
+)
 
 
 class AudioEvalLog:
@@ -305,6 +320,9 @@ class AudioEvalLog:
                 in ("speaker_rejected", "steady", "audio_error", "silence", "limit", "flush", "semantic", "cancelled")
                 else "other"
             )
+            spk_reason = metrics.get("speaker_reason")
+            if isinstance(spk_reason, str) and spk_reason in _SPEAKER_REASONS:
+                row["speaker_reason"] = spk_reason
         else:
             return
         values = m | metrics

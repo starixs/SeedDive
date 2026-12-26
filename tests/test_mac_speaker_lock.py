@@ -184,16 +184,90 @@ def test_upload_and_execution(policy):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("score,decision", [(0.46, "cancel_to_closed"), (0.67, "cancel_to_closed"), (0.69, "verified")])
+@pytest.mark.parametrize("score,decision", [(0.25, "cancel_to_closed"), (0.49, "cancel_to_closed"), (0.51, "verified")])
 def test_threshold(score, decision):
     lock = make_lock(lambda x: OWNER * score + OTHER * np.sqrt(1 - score**2), verify_window_s=0.85)
     lock.begin_utterance(*KEY)
     assert not lock.can_upload(*KEY)
-    assert asyncio.run(lock.feed_16k(*KEY, FRAME * 43, voiced=True)) == decision
+    first = asyncio.run(lock.feed_16k(*KEY, FRAME * 43, voiced=True))
+    if score < 0.30:
+        # Clearly non-owner score rejects immediately mid-sentence.
+        assert first == "cancel_to_closed"
+    elif score < 0.50:
+        # Borderline mid-sentence score defers (zero upload) and rejects cleanly at final=True.
+        assert first == "pending" and not lock.can_upload(*KEY)
+        assert asyncio.run(lock.feed_16k(*KEY, b"", voiced=False, final=True)) == "cancel_to_closed"
+    else:
+        assert first == "verified"
     assert lock.state.similarity == pytest.approx(score)
     if decision == "cancel_to_closed":
         assert lock.state.reason == "mismatch" and not lock.can_dispatch_action(*KEY)
         assert not lock.can_upload(*KEY) and not lock.take_buffered_audio(*KEY)
+
+
+def test_short_command_verifies_on_final_and_borderline_recovers_on_full_utterance():
+    """Short >=0.45s commands verify on final=True; borderline 1s clips re-verify on full utterance."""
+
+    async def run():
+        # 1. Short 0.60s command (30 voiced frames < 1.0s) verifies cleanly on final=True.
+        lock = make_lock(lambda x: OWNER)
+        lock.begin_utterance(*KEY)
+        for _ in range(30):
+            assert await lock.feed_16k(*KEY, FRAME, voiced=True) == "pending"
+        assert await lock.feed_16k(*KEY, b"", voiced=False, final=True) == "verified"
+        assert lock.can_dispatch_action(*KEY)
+
+        # 2. Very short 0.20s noise (10 voiced frames < 0.45s) still rejects as too_short.
+        lock.begin_utterance(1, "short_noise")
+        for _ in range(10):
+            assert await lock.feed_16k(1, "short_noise", FRAME, voiced=True) == "pending"
+        assert await lock.feed_16k(1, "short_noise", b"", voiced=False, final=True) == "cancel_to_closed"
+        assert lock.state.reason == "too_short"
+
+        # 3. Borderline 1s score (0.40) defers without guillotining, then passes on full 1.6s utterance (0.60).
+        scores = [0.40, 0.60]
+
+        def progressive_extract(_samples):
+            s = scores.pop(0)
+            return OWNER * s + OTHER * np.sqrt(1 - s**2)
+
+        lock2 = make_lock(progressive_extract)
+        lock2.begin_utterance(*KEY)
+        assert await lock2.feed_16k(*KEY, SECOND, voiced=True) == "pending"
+        assert lock2.state.reason == "borderline_deferred"
+        assert not lock2.can_upload(*KEY) and not lock2.can_dispatch_action(*KEY)
+        assert await lock2.feed_16k(*KEY, FRAME * 30, voiced=True) == "pending"
+        assert await lock2.feed_16k(*KEY, b"", voiced=False, final=True) == "verified"
+        assert lock2.can_dispatch_action(*KEY) and lock2.state.similarity == pytest.approx(0.60)
+
+    asyncio.run(run())
+
+
+def test_final_awaits_inflight_mid_verification():
+    """final=True arriving while 1s verification is still running must await it instead of rejecting."""
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def slow_owner(_samples):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return OWNER
+
+        lock = make_lock(slow_owner)
+        lock.begin_utterance(*KEY)
+        mid = asyncio.create_task(lock.feed_16k(*KEY, SECOND, voiced=True))
+        await asyncio.wait_for(entered.wait(), 5)
+        fin = asyncio.create_task(lock.feed_16k(*KEY, b"", voiced=False, final=True))
+        await asyncio.sleep(0.02)
+        assert not fin.done()
+        release.set()
+        assert await mid == "verified"
+        assert await fin == "verified"
+        assert lock.can_dispatch_action(*KEY)
+
+    asyncio.run(run())
 
 
 def test_failure_preserves_main_task():

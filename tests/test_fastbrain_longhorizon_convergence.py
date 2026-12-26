@@ -109,7 +109,11 @@ def test_qwen_duplex_keep_task_pause_retires_after_completion(monkeypatch):
 
             # Let the in-flight duplex turn finish: paused live must retire automatically!
             gate_release.set()
-            await _until(lambda: client.session.live is None)
+            await _until(
+                lambda: (
+                    client.session.live is None and bool(client.states) and client.states[-1]["task_active"] is False
+                )
+            )
             assert client.states[-1]["on"] is False
             assert client.states[-1]["task_active"] is False
         finally:
@@ -839,5 +843,31 @@ def test_duplex_spoken_continue_resumes_paused_pure_voice_checkpoint_and_stop_ca
             assert adapter._pinned_voice_pcm == b""
         finally:
             await agent.close()
+
+    asyncio.run(run())
+
+
+def test_push_live_audio_chunks_large_bursts_to_avoid_4400_frame_overflow(monkeypatch):
+    """Buffered voice bursts (e.g. post-speaker-lock drain or queued 5s turns) must chunk <= 6,400B per WS frame."""
+    from freefall.skydive.audio import CHUNK_BYTES
+
+    async def run():
+        peer = _Peer([_Turn("done ok")])
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[peer]))
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        await adapter.open("sys")
+        try:
+            # 5 seconds of 16 kHz PCM16 (160,000 bytes -> ~213 KB base64 if unchunked!).
+            burst = (VOICE[:640]) * 250
+            assert len(burst) == 160_000
+            assert await adapter.push_live_audio(burst) is True
+            appends = [e for e in peer.sent if e.get("type") == "input_audio_buffer.append"]
+            assert len(appends) == 25  # 160,000 / 6,400
+            decoded = [base64.b64decode(e["audio"]) for e in appends]
+            assert all(len(part) <= CHUNK_BYTES * 10 for part in decoded)
+            assert b"".join(decoded) == burst
+            assert bytes(adapter._prestreamed) == burst
+        finally:
+            await adapter.close()
 
     asyncio.run(run())

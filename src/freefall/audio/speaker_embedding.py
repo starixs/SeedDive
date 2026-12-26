@@ -15,8 +15,23 @@ if TYPE_CHECKING:
 
 RATE = 16000
 DIM = 192
-THRESHOLD = 0.68
+THRESHOLD = 0.50
 SPEAKER = "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
+
+
+def default_threshold() -> float:
+    raw = os.getenv("SKYDIVE_SPEAKER_THRESHOLD", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            pass
+        else:
+            if 0.25 <= val <= 0.95:
+                return val
+    return THRESHOLD
+
+
 VAD = "silero_vad.onnx"
 MODEL_SHA256 = "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5"
 FIRERED = "firered_vad.onnx"
