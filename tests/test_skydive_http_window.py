@@ -567,6 +567,7 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
         pcm = b"\x05\x00" * 16000
 
         try:
+            compactions = []
             for step in range(1, 6):
                 fr = _frame(step)
                 rec = ctx.start_turn(user_text="", frame=fr, receipt=f"ok_{step - 1}" if step > 1 else "")
@@ -578,8 +579,12 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
                 ]
                 assert chunks
                 ctx.finish_turn(rec, "".join(chunks), receipt=f"ok_{step}")
+                compactions.append(ctx.compactions)
 
             key = "input" if adapter_cls is ArkSeedAdapter else "messages"
+            # With the real system prompt, a second frame must still reuse
+            # the prefix. The third must exercise the token-budget rollover.
+            assert compactions[:3] == [0, 0, 1]
             assert payloads[1][key][: len(payloads[0][key])] == payloads[0][key]
             a1 = _count_media(payloads[0][key])[2]
             assert len(a1) == 1 and _count_media(payloads[1][key])[2] == a1
