@@ -45,6 +45,7 @@ from ..commands import (
 from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
+from ..skydive import vision
 from ..act.keys import normalize_key
 from freefall.safety.gate import (
     AX_FOCUS_FAILED,
@@ -223,13 +224,12 @@ def _copy_view_changed(frame, latest):
         return False
     # Same shared surface across inspect (2048px) and cruise (1280px or 32px-aligned)
     # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
-    if not (_same_scaled_surface(frame, latest) or _same_tiled_surface(frame, latest)):
+    if not vision.matches_capture_sizes(frame, latest):
         return True
     from ..skydive.progress import _frame_stalled
-    from ..skydive.vision import frame_tile_grid_luma
 
-    fl = frame_tile_grid_luma(frame)
-    ll = frame_tile_grid_luma(latest)
+    fl = vision.frame_tile_grid_luma(frame)
+    ll = vision.frame_tile_grid_luma(latest)
     if fl is None or ll is None:
         return True
     return not _frame_stalled(frame.jpeg, latest.jpeg, before_luma=fl, after_luma=ll)
@@ -270,7 +270,7 @@ def _stale_needs_decode(cmd, frame, latest, now) -> bool:
             latest is not None
             and not any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
             and (frame.width, frame.height) != (latest.width, latest.height)
-            and _same_scaled_surface(frame, latest)
+            and vision.matches_capture_sizes(frame, latest)
         )
     if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in READS_ITS_FRAME:
         return False
@@ -402,67 +402,6 @@ def _bind_windows_field(cmd, table, previous):
     return (table, n) if cmd.verb == "el_focus" else None
 
 
-def _same_scaled_surface(frame, latest) -> bool:
-    """True when two frames cover the same shared surface at different capture resolutions
-    (e.g. cruise 1280px vs inspect 2048px), within 1-pixel integer rounding tolerance."""
-    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
-        return False
-    return abs(frame.width * latest.height - latest.width * frame.height) <= max(
-        frame.width, latest.width, frame.height, latest.height
-    )
-
-
-def _same_tiled_surface(frame, latest) -> bool:
-    """Match both capture sizes after the shared geometry has been checked."""
-    if not (frame.meta.get("meta_received") and latest.meta.get("meta_received")):
-        return False
-    from ..config import Config
-    from ..live.qwen_direct import INSPECT_CAPTURE_MAX_EDGE
-    from ..skydive.vision import compute_tile_dimensions
-
-    first = (frame.width, frame.height)
-    second = (latest.width, latest.height)
-    region = frame.meta.get("region")
-    scale = frame.meta.get("scale")
-    if scale is not None and (type(scale) not in (int, float) or not 0 < scale < 1e8):
-        return False
-    if region is not None:
-        if (
-            scale is None
-            or not isinstance(region, list)
-            or len(region) != 4
-            or not all(type(v) in (int, float) and abs(v) < 1e8 for v in region)
-        ):
-            return False
-        w, h = region[2] * scale, region[3] * scale
-        if not (0 < w < 1e8 and 0 < h < 1e8):
-            return False
-        # Mapping.alignedFrameSize truncates physical pixels. Mapping.frameSize
-        # instead caps the unrounded dimensions, then rounds ties away from zero.
-        cruise = compute_tile_dimensions(int(w), int(h))[:2]
-        if cruise not in (first, second):
-            return False
-        for edge in (INSPECT_CAPTURE_MAX_EDGE, Config.max_edge):
-            k = min(1, edge / max(w, h))
-            source = (max(1, int(w * k + 0.5)), max(1, int(h * k + 0.5)))
-            if {first, second} == {source, cruise}:
-                return True
-        return False
-
-    # Uncropped frames omit the source rectangle. Only a capped inspect
-    # frame can need rounding compensation. Probe the short edge at +/-0.5
-    # pixels using doubled dimensions, still requiring an exact tile grid.
-    for (w, h), cruise in ((first, second), (second, first)):
-        if compute_tile_dimensions(w, h)[:2] == cruise:
-            return True
-        if scale is not None and max(w, h) == INSPECT_CAPTURE_MAX_EDGE:
-            for delta in (-1, 1):
-                candidate = (2 * w, 2 * h + delta) if w > h else (2 * w + delta, 2 * h)
-                if compute_tile_dimensions(*candidate)[:2] == cruise:
-                    return True
-    return False
-
-
 def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
@@ -472,12 +411,10 @@ def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False
         or "display" not in latest.meta
     ):
         return "age"
-    if any(
-        frame.meta.get(k) != latest.meta.get(k) for k in ("display", "region", "scale", "windows", "hold_generation")
-    ):
+    if not vision.same_surface_geometry(frame, latest):
         return "geometry"
     if (frame.width, frame.height) != (latest.width, latest.height):
-        if allow_scaled_surface and (_same_scaled_surface(frame, latest) or _same_tiled_surface(frame, latest)):
+        if allow_scaled_surface and vision.matches_capture_sizes(frame, latest):
             return "pixels"
         return "geometry"
     if latest.jpeg != frame.jpeg:

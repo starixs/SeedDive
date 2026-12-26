@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from PIL import Image, ImageFile
 
+from ..config import Config
+
 if TYPE_CHECKING:
+    from ..types import Frame
     from .dsl import ActionCommand
 
 TILE_SIZE = 32
@@ -27,6 +30,7 @@ TILE_GRID_RGB_BYTES = TILE_GRID_TILES * 3
 TILE_GRID_LUMA_BYTES = TILE_GRID_TILES
 CRUISE_TOKEN_BUDGET = 768
 INSPECT_TOKEN_BUDGET = 2048
+INSPECT_CAPTURE_MAX_EDGE = 2048
 # DashScope `qwen3.8-omni-flash-realtime` enforces a hard 256 KiB (262,144 B)
 # single WebSocket frame limit (close code 1009; Raixis maps it to 4503) and
 # server-side downsamples each `input_image_buffer.append` frame to ~594-640
@@ -181,6 +185,20 @@ class ClickCalibration:
         return cx, cy, False
 
 
+def _minimum_tiles(target: int) -> int:
+    return max(1, math.floor(target * 0.88))
+
+
+def is_cruise_size(width: int, height: int) -> bool:
+    """Without source bounds, recognize a full-budget downscaled cruise grid."""
+    tiles = (width // TILE_SIZE) * (height // TILE_SIZE)
+    return (
+        width % TILE_SIZE == 0
+        and height % TILE_SIZE == 0
+        and _minimum_tiles(CRUISE_TOKEN_BUDGET) <= tiles <= CRUISE_TOKEN_BUDGET
+    )
+
+
 def compute_tile_dimensions(
     src_width: int,
     src_height: int,
@@ -214,7 +232,7 @@ def compute_tile_dimensions(
     # Search nearby 32x32 grid sizes within budget to minimize aspect-ratio
     # distortion while keeping high effective pixel utilization (no letterboxing).
     target_tiles = min(budget_tokens, max(1, int(round(ideal_cols * ideal_rows))))
-    min_tiles = max(1, int(math.floor(target_tiles * 0.88)))
+    min_tiles = _minimum_tiles(target_tiles)
     c_lo = max(1, int(math.floor(ideal_cols)) - 3)
     c_hi = max(1, int(math.ceil(ideal_cols)) + 2)
     r_lo = max(1, int(math.floor(ideal_rows)) - 3)
@@ -245,6 +263,86 @@ def compute_tile_dimensions(
                 break
 
     return cols * tile_size, rows * tile_size, cols * rows
+
+
+def same_surface_geometry(frame: Frame, latest: Frame) -> bool:
+    return all(
+        frame.meta.get(k) == latest.meta.get(k) for k in ("display", "region", "scale", "windows", "hold_generation")
+    )
+
+
+def same_scaled_surface(frame: Frame, latest: Frame) -> bool:
+    """Allow one pixel of rounding when capturing at different long-edge caps."""
+    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
+        return False
+    return abs(frame.width * latest.height - latest.width * frame.height) <= max(
+        frame.width, latest.width, frame.height, latest.height
+    )
+
+
+def matches_capture_sizes(frame: Frame, latest: Frame) -> bool:
+    """After checking shared geometry, accept proportional or tile-aligned scaling."""
+    return same_scaled_surface(frame, latest) or same_tiled_surface(frame, latest)
+
+
+def _valid_scale(scale: object) -> bool:
+    return isinstance(scale, (int, float)) and not isinstance(scale, bool) and 0 < scale < 1e8
+
+
+def physical_region_size(region: object, scale: Any) -> tuple[float, float] | None:
+    """Validate shared point bounds before applying either capture rounding rule."""
+    if (
+        not _valid_scale(scale)
+        or not isinstance(region, list)
+        or len(region) != 4
+        or not all(type(v) in (int, float) and abs(v) < 1e8 for v in region)
+    ):
+        return None
+    w, h = region[2] * scale, region[3] * scale
+    return (w, h) if 0 < w < 1e8 and 0 < h < 1e8 else None
+
+
+def same_tiled_surface(frame: Frame, latest: Frame) -> bool:
+    """Match both capture sizes after the shared geometry has been checked."""
+    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
+        return False
+    if not (frame.meta.get("meta_received") and latest.meta.get("meta_received")):
+        return False
+    first = (frame.width, frame.height)
+    second = (latest.width, latest.height)
+    region = frame.meta.get("region")
+    scale = frame.meta.get("scale")
+    if region is not None:
+        size = physical_region_size(region, scale)
+        if size is None:
+            return False
+        w, h = size
+        # Mapping.alignedFrameSize truncates physical pixels. Mapping.frameSize
+        # instead caps the unrounded dimensions, then rounds ties away from zero.
+        cruise = compute_tile_dimensions(int(w), int(h))[:2]
+        if cruise not in (first, second):
+            return False
+        for edge in (INSPECT_CAPTURE_MAX_EDGE, Config.max_edge):
+            k = min(1, edge / max(w, h))
+            source = (max(1, int(w * k + 0.5)), max(1, int(h * k + 0.5)))
+            if {first, second} == {source, cruise}:
+                return True
+        return False
+
+    if scale is not None and not _valid_scale(scale):
+        return False
+    # Uncropped frames omit the source rectangle. Only a capped inspect
+    # frame can need rounding compensation. Probe the short edge at +/-0.5
+    # pixels using doubled dimensions, still requiring an exact tile grid.
+    for (w, h), cruise in ((first, second), (second, first)):
+        if compute_tile_dimensions(w, h)[:2] == cruise:
+            return True
+        if scale is not None and max(w, h) == INSPECT_CAPTURE_MAX_EDGE:
+            for delta in (-1, 1):
+                candidate = (2 * w, 2 * h + delta) if w > h else (2 * w + delta, 2 * h)
+                if compute_tile_dimensions(*candidate)[:2] == cruise:
+                    return True
+    return False
 
 
 def compute_roi_crop_box(

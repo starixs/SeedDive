@@ -102,6 +102,7 @@ from ..skydive.readonly_guard import evaluate_readonly_dispatch
 from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
+    INSPECT_CAPTURE_MAX_EDGE,
     INSPECT_REALTIME_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
     REALTIME_MAX_IMAGE_BYTES,
@@ -110,8 +111,10 @@ from ..skydive.vision import (
     TileDiffDetector,
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
+    is_cruise_size,
     logical_to_norm,
     passthrough_jpeg,
+    physical_region_size,
     remap_dsl_command_from_crop,
     scale_frame,
 )
@@ -129,8 +132,6 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
-# Request up to 2048px on the long edge when escalating from cruise (768t) to inspect (2048t).
-INSPECT_CAPTURE_MAX_EDGE = 2048
 INSPECT_FRAME_WAIT_S = 0.8
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
@@ -4728,36 +4729,16 @@ class QwenDirectLiveAgent:
 
     def _inspect_at_limit(self, frame: Frame, edge: int) -> bool:
         """Can a fresh capture succeed without increasing the long edge?"""
-        from ..skydive.vision import TILE_SIZE
-
         if edge >= INSPECT_CAPTURE_MAX_EDGE:
             return True
         region = frame.meta.get("region")
         if region is None:
             region = shared_frame_bounds(self.s, frame)
-        scale = frame.meta.get("scale")
-        if (
-            isinstance(region, list)
-            and len(region) == 4
-            and all(type(v) in (int, float) and abs(v) < 1e8 for v in region)
-            and min(region[2:]) > 0
-            and type(scale) in (int, float)
-            and 0 < scale < 1e8
-        ):
+        size = physical_region_size(region, frame.meta.get("scale"))
+        if size is not None:
             # Mapping.alignedFrameSize truncates physical pixels before tiling.
-            phys_edge = max(int(region[2] * scale), int(region[3] * scale))
-            return phys_edge <= edge
-
-        # Without source bounds, a downscaled cruise can be shorter than the
-        # legacy capture cap. Mapping.alignedFrameSize uses at least 88% of
-        # the tile budget (rounded down) when shrinking a large screen.
-        tiles = (frame.width // TILE_SIZE) * (frame.height // TILE_SIZE)
-        cruise = (
-            frame.width % TILE_SIZE == 0
-            and frame.height % TILE_SIZE == 0
-            and int(CRUISE_TOKEN_BUDGET * 0.88) <= tiles <= CRUISE_TOKEN_BUDGET
-        )
-        return edge < Config.max_edge and not cruise
+            return int(max(size)) <= edge
+        return edge < Config.max_edge and not is_cruise_size(frame.width, frame.height)
 
     async def _request_inspect_frame(
         self,
