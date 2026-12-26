@@ -23,6 +23,7 @@ from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _
         ("digit", "dispatched_check_new_frame", 0.25, 0.50),
         ("unproven", "effect_unknown", 0.95, 1.25),
         ("no_meta_change", "dispatched_check_new_frame", 0.19, 0.42),
+        ("no_meta_change_coarse_clock", "dispatched_check_new_frame", 0.19, 0.30),
         ("stale_meta_change", "effect_unknown", 0.95, 1.25),
         ("flash", "effect_unknown", 0.95, 1.25),
         ("flash_then_paint", "dispatched_check_new_frame", 0.44, 0.70),
@@ -42,12 +43,18 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
 
             def deliver():
+                if scenario == "no_meta_change_coarse_clock":
+                    # Align delivery with a Windows 3.12 tick so the 50 ms grace wakes on tick 3 (46.875 ms).
+                    tick = 0.015625
+                    origin, start = loop.time(), time.perf_counter()
+                    monkeypatch.setattr(loop, "_clock_resolution", tick)
+                    monkeypatch.setattr(loop, "time", lambda: origin + (time.perf_counter() - start) // tick * tick)
                 if scenario == "unproven":
                     _push_frame(session, 2, 640, 400, base, ts=at)
                     _push_frame(session, 3, 640, 400, base, ts=at + 0.15).meta.pop("captured")
                     frame = _push_frame(session, 4, 640, 400, base, ts=at + 0.15)
                     frame.meta.pop("meta_received")
-                elif scenario in ("no_meta_change", "stale_meta_change"):
+                elif scenario in ("no_meta_change", "no_meta_change_coarse_clock", "stale_meta_change"):
                     frame = _push_frame(session, 2, 640, 400, repaint, ts=at + 0.15)
                     frame.meta.pop("captured")
                     frame.meta.pop("meta_received")

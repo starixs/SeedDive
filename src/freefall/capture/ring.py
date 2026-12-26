@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections import deque
+from collections.abc import Callable
 
 from ..types import Frame
 
@@ -112,7 +113,21 @@ class FrameRing:
         return await self.wait_for(lambda f: True, timeout)
 
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
-        """First frame marked changed that shows the screen after an action.
+        """First frame marked changed that shows the screen after an action."""
+        return await self.wait_observation_after(t, timeout, client_t)
+
+    async def wait_observation_after(
+        self,
+        t: float,
+        timeout: float,
+        client_t: float | None = None,
+        *,
+        after_seq: int | None = None,
+        accept_quiet: Callable[[Frame], bool] | None = None,
+    ) -> Frame | None:
+        """Wait past `after_seq` for a change or a quiet frame proven by `accept_quiet`.
+
+        Only changed frames can fall back to arrival time after the metadata grace.
 
         `t` is session time (for a client, when its acknowledgement arrived).
         With `client_t`, when the client posted the input on its own clock, a
@@ -131,11 +146,16 @@ class FrameRing:
         timers: dict[int, asyncio.TimerHandle] = {}
 
         def wake(key: int) -> None:
+            # A coarse loop clock can wake early. Let the rescan rearm the same deadline.
             timers.pop(key, None)
             self.notify()
 
         def shows(f: Frame) -> bool:
-            if not (f.changed and shows_after(f, t, client_t)):
+            if after_seq is not None and f.seq <= after_seq:
+                return False
+            if not f.changed:
+                return accept_quiet is not None and accept_quiet(f)
+            if not shows_after(f, t, client_t):
                 return False
             if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
                 return True

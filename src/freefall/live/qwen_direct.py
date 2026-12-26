@@ -26,7 +26,7 @@ from ..act.keys import parse_combo
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
-from ..capture.ring import META_GRACE_S, shows_after
+from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line, quote
 from ..platforms import resolve_platform
 from ..config import (
@@ -5038,30 +5038,13 @@ class QwenDirectLiveAgent:
                     # Without a client clock, only a change can advance observation.
                     if step.client_at is None and seq == raw_frame.seq:
                         return await self.s.ring.wait_change_after(acknowledged_at, remaining)
-
-                    loop = asyncio.get_running_loop()
-                    grace: dict[int, asyncio.TimerHandle] = {}
-
-                    def ready(f: Frame) -> bool:
-                        if f.seq <= seq:
-                            return False
-                        if not f.changed:
-                            return is_proven_post_action_frame(f)
-                        if not shows_after(f, acknowledged_at, step.client_at):
-                            return False
-                        # Match FrameRing.wait_change_after while also watching for
-                        # quiet frames. A late capture timestamp overrides arrival.
-                        if step.client_at is None or "captured" in f.meta or f.meta.get("meta_received"):
-                            return True
-                        if f.seq not in grace:
-                            grace[f.seq] = loop.call_later(META_GRACE_S, self.s.ring.notify)
-                        return loop.time() >= grace[f.seq].when()
-
-                    try:
-                        return await self.s.ring.wait_for(ready, remaining)
-                    finally:
-                        for timer in grace.values():
-                            timer.cancel()
+                    return await self.s.ring.wait_observation_after(
+                        acknowledged_at,
+                        remaining,
+                        step.client_at,
+                        after_seq=seq,
+                        accept_quiet=is_proven_post_action_frame,
+                    )
 
                 # A quiet capture proves liveness, not success. Give it and
                 # small off-target paints one shared window for a late redraw.
