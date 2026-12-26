@@ -19,6 +19,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -1007,6 +1009,7 @@ class _AccountClient:
     base: str
     timeout: float
     factory: Callable[..., httpx.Client]
+    proxies: tuple[tuple[str, str], ...]
     client: httpx.Client
 
 
@@ -1024,26 +1027,39 @@ def _close_idle_account_client() -> None:
         idle.client.close()
 
 
+atexit.register(_close_idle_account_client)
+
+
 @contextlib.contextmanager
 def _account_client(base: str, timeout: float) -> Iterator[httpx.Client]:
     """Keep one idle connection for explicit bearer checks. Never share cookies or in-flight clients."""
     global _idle_account_client
     factory = _http_client
+    proxies = tuple(sorted(urllib.request.getproxies().items()))
     with _account_lock:
         generation = _account_generation
         idle, _idle_account_client = _idle_account_client, None
-    if not idle or idle.base != base or idle.timeout != timeout or idle.factory is not factory:
+    if (
+        not idle
+        or idle.base != base
+        or idle.timeout != timeout
+        or idle.factory is not factory
+        or idle.proxies != proxies
+    ):
         if idle:
             idle.client.close()
-        idle = _AccountClient(base, timeout, factory, factory(base, timeout=timeout))
+        idle = _AccountClient(base, timeout, factory, proxies, factory(base, timeout=timeout))
+    keep = False
     try:
         yield idle.client
+        keep = True
     finally:
         idle.client.cookies.clear()
-        with _account_lock:
-            # A request still running at logout must not repopulate the idle slot.
-            if generation == _account_generation:
-                idle, _idle_account_client = _idle_account_client, idle
+        if keep:
+            with _account_lock:
+                # A request still running at logout must not repopulate the idle slot.
+                if generation == _account_generation:
+                    idle, _idle_account_client = _idle_account_client, idle
         if idle:
             idle.client.close()
 

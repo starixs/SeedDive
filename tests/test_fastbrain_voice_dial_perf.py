@@ -80,6 +80,42 @@ def test_logout_closes_idle_account_client(dial, monkeypatch, tmp_path):
     assert client.is_closed
 
 
+def test_account_client_discards_errored_and_proxy_changed_clients(monkeypatch):
+    import httpx
+
+    created = []
+    fail_first = [True]
+
+    def handler(_request):
+        if fail_first[0]:
+            fail_first[0] = False
+            raise httpx.ConnectError("stale proxy")
+        return httpx.Response(200, json={"realtime_models": [MODEL]})
+
+    def make_client(base, *, timeout=auth.HTTP_TIMEOUT_S, transport=None):
+        client = httpx.Client(transport=httpx.MockTransport(handler), timeout=timeout)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(auth, "_http_client", make_client)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    auth._close_idle_account_client()
+    try:
+        with pytest.raises(auth.RaixisAuthError):
+            auth.fetch_account(access_token="saved", api_base_url="https://example.invalid", timeout=0.2)
+        assert len(created) == 1 and created[0].is_closed
+        monkeypatch.delenv("HTTPS_PROXY", raising=False)
+        account = auth.fetch_account(access_token="saved", api_base_url="https://example.invalid", timeout=0.2)
+        assert account["realtime_models"] == [MODEL]
+        assert len(created) == 2 and not created[1].is_closed
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:2")
+        account2 = auth.fetch_account(access_token="saved", api_base_url="https://example.invalid", timeout=0.2)
+        assert account2["realtime_models"] == [MODEL]
+        assert len(created) == 3 and created[1].is_closed
+    finally:
+        auth._close_idle_account_client()
+
+
 def test_account_cache_scope_and_expiry(dial, monkeypatch):
     now = [0.0]
     monkeypatch.setattr(wire, "time", Mock(monotonic=lambda: now[0]))
