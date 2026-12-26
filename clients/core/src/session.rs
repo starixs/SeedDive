@@ -108,7 +108,10 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+// Retain enough lightweight (seq, Mapping) entries (~48 B each) to cover slow
+// HTTP planner turns (10-30 s) and multi-click batches without evicting the
+// source frame's coordinate mapping mid-turn.
+const KEEP_FRAMES: usize = 128;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -263,6 +266,7 @@ pub struct Client<T: Transport> {
     stopped: bool,
     interrupted: bool,
     seed_live: bool,
+    hosted_qwen_text: bool,
     raixis_qwen_live: bool,
     private_click_owner: Option<String>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
@@ -328,6 +332,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             interrupted: false,
             seed_live: false,
+            hosted_qwen_text: false,
             raixis_qwen_live: false,
             private_click_owner: None,
             monitor: None,
@@ -680,10 +685,13 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text_with_live_provider(&mut self, text: &str, live_provider: Option<&str>) -> Result<(), String> {
         let mut payload = json!({ "text": text });
-        if let Some(provider) = live_provider.map(str::trim).filter(|p| !p.is_empty()) {
+        let provider = live_provider.map(str::trim).filter(|p| !p.is_empty());
+        if let Some(provider) = provider {
             payload["live_provider"] = json!(provider);
         }
-        self.send(ev::INPUT_TEXT_APPEND, &payload)
+        self.send(ev::INPUT_TEXT_APPEND, &payload)?;
+        self.hosted_qwen_text = provider == Some("raixis-realtime:qwen3.8-omni-flash-realtime");
+        Ok(())
     }
 
     /// Send one raw 24 kHz mono PCM16LE microphone frame (`MediaKind::AudioIn`, kind 2).
@@ -731,6 +739,7 @@ impl<T: Transport> Client<T> {
         self.final_gate.reset_epoch_for_new_live_run();
         let is_qwen = provider
             .is_some_and(|p| p == "raixis-realtime:qwen3.8-omni-flash-realtime" || p.starts_with("qwen-direct:"));
+        self.hosted_qwen_text = false;
         self.raixis_qwen_live = false;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
@@ -747,6 +756,7 @@ impl<T: Transport> Client<T> {
         self.flush_voice();
         if !keep_task {
             self.seed_live = false;
+            self.hosted_qwen_text = false;
             self.raixis_qwen_live = false;
             self.reset_private_state();
         }
@@ -797,6 +807,7 @@ impl<T: Transport> Client<T> {
         };
         self.reset_private_state();
         self.final_gate.reset_epoch_for_new_live_run();
+        self.hosted_qwen_text = false;
         self.raixis_qwen_live = false;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
@@ -809,6 +820,7 @@ impl<T: Transport> Client<T> {
 
     pub(crate) fn stop_seed_live(&mut self) -> Result<(), String> {
         self.seed_live = false;
+        self.hosted_qwen_text = false;
         self.raixis_qwen_live = false;
         self.reset_private_state();
         self.send(ev::LIVE_STOP, &json!({}))
@@ -966,10 +978,13 @@ impl<T: Transport> Client<T> {
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
-            mapping_floor: (self.seed_live && !private).then(|| seq.saturating_sub(KEEP_FRAMES as u32 - 1)),
+            mapping_floor: ((self.seed_live || self.hosted_qwen_text) && !private)
+                .then(|| seq.saturating_sub(KEEP_FRAMES as u32 - 1)),
             tile_grid: tile.as_ref().map(|t| t.base64_rgb()),
             tile_diff_ratio: tile.as_ref().map(|t| t.luma_change_ratio),
             tile_rgb_diff_ratio: tile.as_ref().map(|t| t.rgb_change_ratio),
+            diff_tiles: tile.as_ref().map(|t| t.diff_tiles.clone()),
+            diff_tile_overflow: tile.as_ref().map(|t| t.diff_tile_overflow),
         };
         if let Err(err) = self.send_frame_meta(&meta) {
             self.invalidate_private_frames();
@@ -4733,6 +4748,60 @@ mod tests {
         assert_eq!(frames[1]["data"], json!({"text": ""}));
         assert_eq!(frames[2]["type"], ev::MEMORY_SET);
         assert_eq!(frames[2]["data"], json!({"text": "", "enabled": true, "clear": true}));
+    }
+
+    #[test]
+    fn hosted_qwen_live_text_enables_mapping_floor_without_flipping_seed_live() {
+        let (wire, mut peer) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("stardive-windows/test");
+        cfg.mode = Mode::Drive;
+        cfg.scope = CaptureScope::FullScreen { display: 1 };
+        let mut c = Client::new(cfg, wire, backends);
+        c.session = Some("s".into());
+
+        // Plain text task does not advertise mapping_floor.
+        c.send_text("plain").unwrap();
+        assert!(c.capture_once().unwrap());
+        assert!(last_frame_meta(&mut peer).get("mapping_floor").is_none());
+        assert!(!c.seed_live);
+
+        // Hosted Raixis Qwen live text task advertises mapping_floor so server click_history activates,
+        // without misrepresenting voice live session state (`seed_live`).
+        c.send_text_with_live_provider("open calc", Some("raixis-realtime:qwen3.8-omni-flash-realtime"))
+            .unwrap();
+        assert!(!c.seed_live);
+        assert!(c.capture_once().unwrap());
+        assert_eq!(last_frame_meta(&mut peer)["mapping_floor"], 0);
+
+        // Switching back to a plain text task clears hosted_qwen_text cleanly.
+        c.send_text("plain again").unwrap();
+        assert!(c.capture_once().unwrap());
+        assert!(last_frame_meta(&mut peer).get("mapping_floor").is_none());
+    }
+
+    #[test]
+    fn slow_planner_turn_retains_frame_mapping_beyond_old_16_frame_window() {
+        let (wire, mut peer) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("stardive-windows/test");
+        cfg.mode = Mode::Drive;
+        cfg.scope = CaptureScope::FullScreen { display: 1 };
+        let mut c = Client::new(cfg, wire, backends);
+        c.session = Some("s".into());
+
+        assert!(c.capture_once().unwrap()); // seq 1
+        // Simulate a slow ~18 s HTTP planner turn at ~3.3 FPS (60 intervening frames).
+        for _ in 0..60 {
+            assert!(c.capture_once().unwrap());
+        }
+        drain(&mut peer);
+        let results = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{"cmd_id": "slow_click", "line": "click 640 360", "frame_seq": 1, "mode": "drive"}]),
+        );
+        assert_eq!(results[0]["ok"], true, "{results:?}");
     }
 
     #[test]
