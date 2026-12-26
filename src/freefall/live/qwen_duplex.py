@@ -9,7 +9,7 @@ import time
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
@@ -38,7 +38,7 @@ class Speech:
     key: tuple[int, str]
     onset: float
     busy: bool
-    interrupted_early: bool = False
+    early_interrupt: Literal["barge_in", "stop"] | None = None
     blocked: str | None = None
     eou: EOUController = field(default_factory=EOUController)
     released: tuple = ()
@@ -106,17 +106,14 @@ _ONSET_HOLD_S = 1.9
 
 async def _await_probe_bounded(task, timeout_s: float):
     """Wait at most `timeout_s` for local SenseVoice probe so it never stalls Realtime API."""
-    if task.done():
-        try:
-            return task.result()
-        except Exception:
-            return None
     try:
         async with asyncio.timeout(timeout_s):
             return await asyncio.shield(task)
     except Exception:
-        task.cancel()
         return None
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 class QwenDuplex:
@@ -284,7 +281,7 @@ class QwenDuplex:
                     ):
                         # No local verdict can arrive. Keep recording for upstream
                         # verification, but stop the old input at confirmed onset.
-                        speech.interrupted_early = True
+                        speech.early_interrupt = "barge_in"
                         a._interrupt_for_voice()
                 if self.audio_eval:
                     speech.metrics = self.gate.last_utterance_metrics()
@@ -342,11 +339,11 @@ class QwenDuplex:
             self.gate.close_utterance()
             self.put("flush", ("flush", self.gate.last_utterance_metrics() if self.audio_eval else {}))
 
-    def _hold(self, c):
+    def _hold(self, c, *, probe=None):
         uid = int(c.key[1])
         if c.busy and uid not in self.holds:
             self.agent._speech_ready.clear()
-            self.holds[uid] = asyncio.create_task(self._bound_hold(c))
+            self.holds[uid] = probe or asyncio.create_task(self._bound_hold(c))
 
     def _decide(self, c, text):
         a = self.agent
@@ -360,48 +357,47 @@ class QwenDuplex:
             frame_ts=self.frame_ts(),
         )
 
-    async def _bound_hold(self, c):
+    def _can_interrupt(self, c):
         a = self.agent
+        return (
+            not c.early_interrupt
+            and (a._busy or a._has_queued_task())
+            and self.speaker.can_dispatch_action(*c.key)
+            and not a._authority_block_reason(c.authority)
+        )
 
-        def can_interrupt():
-            return (
-                (a._busy or a._has_queued_task())
-                and self.speaker.can_dispatch_action(*c.key)
-                and not a._authority_block_reason(c.authority)
-            )
+    def _resolve_hold(self, c, text):
+        if self.current is not c or c.eou.state == EOUState.COMMITTED:
+            # finish() owns the final verdict and release after commitment.
+            return
+        if self._can_interrupt(c):
+            decision = self._decide(c, text or "")
+            if text is None or decision.cancel_inflight_step:
+                c.early_interrupt = "stop" if decision.clear_mailbox else "barge_in"
+                self.keep_live_connection = (
+                    self.agent._busy and decision.force_steering and decision.keep_live_connection
+                )
+                self.agent._interrupt_for_voice(stop=decision.clear_mailbox)
+        self.release(c)
 
+    async def _bound_hold(self, c):
         await asyncio.sleep(_ONSET_HOLD_S)
-        if self.current is not c or c.interrupted_early or not can_interrupt():
+        if self.current is not c or not self._can_interrupt(c):
             self.release(c)
             return
         if c.eou.state == EOUState.COMMITTED:
             # finish() already owns the bounded final transcription.
             return
 
-        # Classify the prefix locally without committing, uploading or cutting
-        # the utterance. Only the final verdict may enqueue a new instruction.
-        probe = c.probe or asyncio.create_task(self.transcribe(bytes(c.eou.pcm_buf)))
-        try:
-            done, _ = await asyncio.wait([probe], timeout=ARBITER_PROBE_WAIT_S)
-            text = probe.result() if done and not probe.cancelled() else None
-        finally:
-            if probe is not c.probe:
-                probe.cancel()
-        if self.current is not c or c.eou.state == EOUState.COMMITTED:
-            return
-        if can_interrupt():
-            decision = self._decide(c, text or "")
-            if text is None or decision.cancel_inflight_step:
-                c.interrupted_early = True
-                self.keep_live_connection = a._busy and decision.force_steering and decision.keep_live_connection
-                a._interrupt_for_voice(stop=decision.clear_mailbox)
-        self.release(c)
+        # Resuming speech cancels the EOU probe, never this onset snapshot.
+        snapshot = asyncio.create_task(self.transcribe(bytes(c.eou.pcm_buf)))
+        self._resolve_hold(c, await _await_probe_bounded(snapshot, ARBITER_PROBE_WAIT_S))
 
     def release(self, c):
         if c:
-            timer = self.holds.pop(int(c.key[1]), None)
-            if timer and timer is not asyncio.current_task():
-                timer.cancel()
+            owner = self.holds.pop(int(c.key[1]), None)
+            if owner and owner is not asyncio.current_task():
+                owner.cancel()
         if not self.holds:
             self.agent._speech_ready.set()
 
@@ -463,8 +459,8 @@ class QwenDuplex:
             c.probe.cancel()
         if c and c is self.owner:
             self.retire(reason, preserve_goal=preserve_goal)
-        for timer in self.holds.values():
-            timer.cancel()
+        for owner in self.holds.values():
+            owner.cancel()
         self.holds.clear()
         self.release(None)
 
@@ -496,7 +492,7 @@ class QwenDuplex:
             kind, value = queue.get_nowait()
             try:
                 if kind == "begin":
-                    if value.interrupted_early:
+                    if value.early_interrupt:
                         # A prior segment can have queued its turn since feed().
                         self.agent._discard_queued_turns("superseded")
                     self.current = value
@@ -591,21 +587,28 @@ class QwenDuplex:
         if self.owner is c or (not c.busy and self.owner is None):
             await self.retire(reason)
 
-    async def transcribe(self, pcm):
+    async def transcribe(self, pcm, *, timeout_s=2):
         try:
             if self.recognizer is None:
                 if not self.has_bundled_speech():
                     return None
                 self.recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
-            async with asyncio.timeout(2):
+            async with asyncio.timeout(timeout_s):
                 return await self.recognizer.transcribe(pcm, 16000)
         except Exception:
             self.agent._trace("local_transcription_unavailable")
             return None
 
     async def probe(self, c, token, pcm):
-        text = await self.transcribe(pcm)
+        # After the onset verdict a pause can hold only for its own ASR.
+        owns_hold = self.holds.get(int(c.key[1])) is asyncio.current_task()
+        if owns_hold:
+            text = await _await_probe_bounded(asyncio.create_task(self.transcribe(pcm)), ARBITER_PROBE_WAIT_S)
+        else:
+            text = await self.transcribe(pcm)
         if self.current is c and c.eou.utterance_id == token:
+            if owns_hold:
+                self._resolve_hold(c, text)
             self.put("probe", (c, token, text))
         return text
 
@@ -645,7 +648,10 @@ class QwenDuplex:
         if voiced:
             c.transcript = None
             if c.probe:
-                c.probe.cancel()
+                if self.holds.get(int(c.key[1])) is c.probe:
+                    self.release(c)
+                else:
+                    c.probe.cancel()
                 c.probe = None
         actions = c.eou.on_frame(
             voiced=voiced,
@@ -700,9 +706,9 @@ class QwenDuplex:
             await self.send(c, data)
         for action in actions:
             if action.kind == "probe_asr":
-                if self.speaker.can_dispatch_action(*c.key):
-                    self._hold(c)
                 c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
+                if self._can_interrupt(c):
+                    self._hold(c, probe=c.probe)
             elif action.kind == "start_speculation" and c.eou.state != EOUState.COMMITTED:
                 if c.sent and self.speaker.can_dispatch_action(*c.key):
                     self.preview(c)
@@ -769,11 +775,7 @@ class QwenDuplex:
             or self.speaker.state.status == "collecting"
             or (paused_resume_eligible and (self.recognizer is not None or self.has_bundled_speech()))
         ):
-            try:
-                async with asyncio.timeout(ARBITER_PROBE_WAIT_S):
-                    c.transcript = await self.transcribe(pcm)
-            except Exception:
-                c.transcript = None
+            c.transcript = await self.transcribe(pcm, timeout_s=ARBITER_PROBE_WAIT_S)
         if self.current is not c:  # A cancelled recognizer may still return text.
             return
         text = c.transcript or ""
@@ -792,7 +794,7 @@ class QwenDuplex:
                 return
             if reason := a._authority_block_reason(c.authority) or c.blocked:
                 await self.discard(c, reason)
-                if (not c.busy or c.interrupted_early) and reason != "cancelled":
+                if (not c.busy or c.early_interrupt) and reason != "cancelled":
                     await a._reject_blocked(reason)
                 return
         self._evaluate(c, "finished", c.close_reason)
@@ -803,7 +805,7 @@ class QwenDuplex:
             self.current = None
             self.epoch += 1
             self.mailbox.clear_stale(self.epoch)
-            if not (c.interrupted_early and a._last_barge_was_stop):
+            if c.early_interrupt != "stop":
                 a._interrupt_for_voice(stop=True)
             if had_pending_confirm:
                 await a._emit_reply("已取消该操作。", text_input=False)
@@ -830,7 +832,7 @@ class QwenDuplex:
             # Unknown speech needs upstream ASR. Cancel before releasing the
             # dispatch hold, but only after the speaker and scope checks above.
             c.steering = decision.force_steering or resume or resume_paused
-            if not c.interrupted_early and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
+            if not c.early_interrupt and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
                 self.keep_live_connection = c.steering and decision.keep_live_connection
                 a._interrupt_for_voice()
             if decision.enqueue_mailbox:

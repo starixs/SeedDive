@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("numpy")
 
-from test_fastbrain_full_duplex_e2e import BusyClient, live, until, uploaded  # noqa: E402
+from test_fastbrain_full_duplex_e2e import SILENCE, BusyClient, live, until, uploaded  # noqa: E402
 from test_mac_speaker_lock import OTHER, OWNER, make_lock  # noqa: E402
 from test_qwen_live_control import Client  # noqa: E402
 from test_skydive_ws_window import _Peer, _Turn  # noqa: E402
@@ -168,6 +168,85 @@ def test_long_open_mic_checks_for_correction_before_resuming_click(monkeypatch, 
                 assert client.answers == ["好"]
                 assert len(uploaded(peer)) == len(original) + 200 * 640
             assert agent.stats["barge_ins"] == int(bool(text))
+
+    asyncio.run(run())
+
+
+def test_resuming_filler_during_onset_check_keeps_inflight_click(monkeypatch):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            old = agent.turn
+            probing, resume = asyncio.Event(), asyncio.Event()
+
+            async def delayed_filler(pcm, rate):
+                probing.set()
+                await resume.wait()
+                return "嗯"
+
+            mic.transcribe = delayed_filler
+            await mic.feed(12)
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + 1.5)
+            await mic.feed(10, SILENCE)
+            await probing.wait()
+            # Cross the onset deadline while the 200 ms pause probe is pending.
+            monkeypatch.setattr(loop, "time", lambda: clock() + 2)
+            crossed = asyncio.Event()
+            loop.call_later(0, crossed.set)
+            await crossed.wait()
+            await mic.feed(5)
+            resume.set()
+            peer.send_delta.set()
+            await until(old.done)
+            assert not agent.stats["barge_ins"]
+            assert client.commands == ["click 320 200"] and client.answers == ["好"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("verdict", ["嗯", "改成右边", None], ids=["filler", "correction", "resumed"])
+def test_repeated_short_pauses_do_not_restart_onset_hold(monkeypatch, verdict):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            old = agent.turn
+            mic.text = "嗯"
+            await mic.feed(20)
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + 2)
+            await until(lambda: not agent.holding_input())
+            await mic.feed(10, SILENCE)
+            await mic.feed(12)
+            probing, resolve = asyncio.Event(), asyncio.Event()
+
+            async def delayed_probe(pcm, rate):
+                probing.set()
+                await resolve.wait()
+                return verdict
+
+            mic.transcribe = delayed_probe
+            await mic.feed(10, SILENCE)
+            await probing.wait()
+            peer.send_delta.set()
+            await until(peer.done_read.is_set)
+            assert not client.commands
+            if verdict is None:
+                await mic.feed(5)
+            else:
+                resolve.set()
+            async with asyncio.timeout(0.5):
+                await until(old.done)
+            assert agent.duplex.gate.state == "open"
+            corrected = verdict == "改成右边"
+            assert client.commands == ([] if corrected else ["click 320 200"])
+            assert agent.stats["barge_ins"] == int(corrected)
 
     asyncio.run(run())
 
