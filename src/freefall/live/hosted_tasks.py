@@ -34,9 +34,49 @@ def explicit_switch(text: str) -> bool:
 
 
 _STANDALONE_VERBS_ZH = (
-    r"打开|进入|双击|单击|点击|点一下|点开|轻点|点|搜索|查找|查看|切换到|切换|展示|演示|标注|教我|"
-    r"输入|打字|填写|填入|写入|键入|发送|回复|按下|按|滚动|滑动|选择|勾选|新建|创建|关闭|刷新|复制|粘贴"
+    "打开",
+    "进入",
+    "双击",
+    "单击",
+    "点击",
+    "点一下",
+    "点开",
+    "轻点",
+    "点",
+    "搜索",
+    "查找",
+    "查看",
+    "切换到",
+    "切换",
+    "展示",
+    "演示",
+    "标注",
+    "教我",
+    "输入",
+    "打字",
+    "填写",
+    "填入",
+    "写入",
+    "键入",
+    "发送",
+    "回复",
+    "按下",
+    "按",
+    "滚动",
+    "滑动",
+    "选择",
+    "勾选",
+    "新建",
+    "创建",
+    "关闭",
+    "刷新",
+    "复制",
+    "粘贴",
 )
+# Longest first, without regex backtracking: "点击" alone must not fall back
+# to verb "点" with target "击" (same for 点开, 按下, 切换到).
+_ZH_VERBS_BY_LENGTH = tuple(sorted(_STANDALONE_VERBS_ZH, key=len, reverse=True))
+_ZH_VERBS_PATTERN = "|".join(_STANDALONE_VERBS_ZH)
 _STANDALONE_VERBS_EN = (
     r"(?:please\s+)?(?:open|double[- ]click|click|show|find|search for|"
     r"type|enter|write|input|send|reply|press|scroll|select|create|close|copy|paste)\s+"
@@ -61,19 +101,20 @@ def standalone_request(text: str, *, scoped=False) -> bool:
             return False
         words = re.sub(
             r"^((?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s))*)"
-            rf"(?:在|从|用|通过|往|向)[\w -]{{1,30}}?[，,]?\s*(?={_STANDALONE_VERBS_ZH})",
+            rf"(?:在|从|用|通过|往|向)[\w -]{{1,30}}?[，,]?\s*(?={_ZH_VERBS_PATTERN})",
             r"\1",
             words,
         )
-    match = re.fullmatch(
-        r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s)*)"
-        rf"(?:{_STANDALONE_VERBS_ZH}|{_STANDALONE_VERBS_EN})(.+)",
-        words,
-        re.I,
-    )
-    if not match:
-        return False
-    target = match[1].strip().lower()
+    prefix = re.match(r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s)*)", words)
+    after = words[prefix.end() :]
+    zh_target = next((after[len(v) :] for v in _ZH_VERBS_BY_LENGTH if after.startswith(v)), None)
+    if zh_target is not None:
+        target = zh_target.strip().lower()
+    else:
+        match = re.fullmatch(rf"{_STANDALONE_VERBS_EN}(.+)", after, re.I)
+        if not match:
+            return False
+        target = match[1].strip().lower()
     return target not in {"", "了", "一下", "文件夹", "它", "it", "this", "that", "again"} and not re.search(
         r"\b(it|that|this|again|same|previous)\b", target
     )

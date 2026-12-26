@@ -616,6 +616,41 @@ def test_bare_dian_without_a_target_is_not_a_new_task(text):
     assert not standalone_request(text, scoped=True)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "点击",
+        "点开",
+        "按下",
+        "切换到",
+        "帮我点击",
+        "麻烦点开",
+        "请按下",
+        "再切换到",
+        "在对话框点击",
+    ],
+)
+def test_bare_multi_character_verb_without_target_is_not_a_new_task(text):
+    from freefall.live.hosted_tasks import standalone_request
+
+    assert not standalone_request(text, scoped=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "点击一下保存",
+        "切换到设置",
+        "在对话框按下回车",
+        "双击保存",
+    ],
+)
+def test_multi_character_verb_keeps_its_target(text):
+    from freefall.live.hosted_tasks import standalone_request
+
+    assert standalone_request(text, scoped=True)
+
+
 @pytest.mark.parametrize("op", ["supplement", "replace"])
 @pytest.mark.parametrize(
     "words",
