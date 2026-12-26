@@ -175,7 +175,10 @@ def test_scaled_surface_jitter_does_not_accumulate_across_the_neighborhood(oppos
 @pytest.mark.parametrize(
     "mutation, source, scaled",
     [
-        ("icon", (2048, 1330), (1280, 831)),
+        ("blue_to_red", (2048, 1330), (1280, 831)),
+        ("gray_to_red", (2048, 1330), (1280, 831)),
+        ("white_to_red", (2048, 1330), (1280, 831)),
+        ("blue_to_black", (2048, 1330), (1280, 831)),
         ("popup", (2048, 1330), (1280, 831)),
         ("glyph", (2048, 1330), (1280, 831)),
         ("glyph", (2880, 1800), (1280, 800)),
@@ -190,7 +193,15 @@ def test_scaled_surface_still_blocks_target_replacement_at_four_tile_corner(muta
     if mutation == "popup":
         ImageDraw.Draw(after).rectangle((x - 180, y - 90, x + 180, y + 90), fill=(32, 36, 44))
     else:
-        for image, color in [(before, (30, 120, 240)), (after, (230, 50, 50))]:
+        blue, red = (30, 120, 240), (230, 50, 50)
+        old, new = {
+            "blue_to_red": (blue, red),
+            "gray_to_red": ((220, 222, 226), red),
+            "white_to_red": (background, red),
+            "blue_to_black": (blue, (30, 30, 30)),
+            "glyph": (blue, red),
+        }[mutation]
+        for image, color in [(before, old), (after, new)]:
             draw = ImageDraw.Draw(image)
             draw.rectangle((x - 10, y - 10, x + 9, y + 9), fill=color)
             if mutation == "glyph":

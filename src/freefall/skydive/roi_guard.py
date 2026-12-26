@@ -187,9 +187,9 @@ def check_tile_grid_roi_mutation(
             if t_chroma >= eff_chroma_floor:
                 if not resampled or t_max >= noise_floor:
                     sum_chroma += t_chroma
-                elif t_chroma > t_max:
-                    # Opposing channel shifts can be a color swap split across
-                    # tiles. Sum signed deltas so alternating edge jitter cancels.
+                else:
+                    # Signed deltas preserve even one-sided color shifts split
+                    # across tiles while alternating resampling jitter cancels.
                     weak_r += dr
                     weak_g += dg
                     weak_b += db
