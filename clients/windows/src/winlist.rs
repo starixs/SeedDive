@@ -7,6 +7,7 @@
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
 use std::collections::VecDeque;
+use std::num::NonZeroIsize;
 use std::time::Duration;
 
 use freefall_client_core::lines::Button;
@@ -145,6 +146,25 @@ pub fn inspect_foreground_target(
         pid,
         start_time: start_time(pid)?,
     })
+}
+
+/// True when `w` is our own process's native DirectComposition zero-focus
+/// overlay popup whose `GWLP_USERDATA` matches `active_indicator`.
+pub fn is_same_process_native_ink(
+    self_pid: u32,
+    active_indicator: Option<NonZeroIsize>,
+    w: &RawWindow,
+    tag: isize,
+    style: isize,
+) -> bool {
+    let Some(expected) = active_indicator else {
+        return false;
+    };
+    w.pid == self_pid
+        && tag == expected.get()
+        && w.tool
+        && w.class == crate::draw::OVERLAY_CLASS
+        && crate::draw::overlay_ex_style_has_zero_focus(style)
 }
 
 /// Top-level windows of the Windows shell that explorer.exe owns besides its
@@ -2211,5 +2231,35 @@ mod placement_tests {
             classify_placement(&[frame], target, 51, &start),
             WindowPlacement::Foreground
         );
+    }
+
+    #[test]
+    fn same_process_native_ink_requires_pid_class_tool_zero_focus_and_active_indicator() {
+        let indicator = NonZeroIsize::new(98765).unwrap();
+        let flags = crate::draw::OVERLAY_EX_STYLE_BITS as isize;
+        let mut popup = RawWindow {
+            hwnd: 501,
+            pid: 42,
+            tool: true,
+            class: crate::draw::OVERLAY_CLASS.into(),
+            ..Default::default()
+        };
+        assert!(is_same_process_native_ink(42, Some(indicator), &popup, 98765, flags));
+        assert!(!is_same_process_native_ink(42, None, &popup, 98765, flags));
+        assert!(!is_same_process_native_ink(42, Some(indicator), &popup, 0, flags));
+        assert!(!is_same_process_native_ink(42, Some(indicator), &popup, 11111, flags));
+        assert!(!is_same_process_native_ink(99, Some(indicator), &popup, 98765, flags));
+        assert!(!is_same_process_native_ink(
+            42,
+            Some(indicator),
+            &popup,
+            98765,
+            flags & !0x0800_0000
+        ));
+        popup.tool = false;
+        assert!(!is_same_process_native_ink(42, Some(indicator), &popup, 98765, flags));
+        popup.tool = true;
+        popup.class = "OtherOverlay".into();
+        assert!(!is_same_process_native_ink(42, Some(indicator), &popup, 98765, flags));
     }
 }

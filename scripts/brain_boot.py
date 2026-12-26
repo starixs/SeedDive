@@ -179,8 +179,8 @@ def _dispatch(mode: str, target: str, rest: list[str]) -> int:
         runpy.run_module(target, run_name="__main__", alter_sys=True)
         return 0
     if mode == "entry":
-        fn = _load_console_entry(target)
         sys.argv = [target, *rest]
+        fn = _load_console_entry(target)
         code = fn()
         return int(code or 0)
     script_path = str(Path(target).resolve())
@@ -215,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write("error: -m requires a module name\n")
             return 2
         mode, target, rest = "-m", remaining[1], remaining[2:]
-    elif remaining[0] == "stardive" and not Path(remaining[0]).is_file():
+    elif remaining[0] == "stardive":
         mode, target, rest = "entry", "stardive", remaining[1:]
     else:
         mode, target, rest = "script", remaining[0], remaining[1:]

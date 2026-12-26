@@ -553,9 +553,9 @@ def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
     finally:
         sys.path.remove(str(root / "scripts"))
 
-    # Mark SPEC as bundled and seed local cache so staging stays completely offline.
+    # Mark SPEC as the only bundled model and seed local cache so staging stays completely offline.
     bundled_model = dataclasses.replace(local_speech.MODELS[SPEC], bundled=True)
-    monkeypatch.setitem(local_speech.MODELS, SPEC, bundled_model)
+    monkeypatch.setattr(local_speech, "MODELS", {SPEC: bundled_model})
     cache = tmp_path / "cache"
     seed = cache / "models" / bundled_model.folder
     seed.mkdir(parents=True)
@@ -568,6 +568,7 @@ def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
     args = ["stage-models", "--brain", str(brain), "--cache", str(cache), "--report", str(report)]
     assert dmg_brain.main(args) == 0
     rows = json.loads(report.read_text(encoding="utf-8"))
-    assert len(rows) == 1 and rows[0]["spec"] == SPEC
+    speech_rows = [row for row in rows if row["spec"] == SPEC]
+    assert len(speech_rows) == 1
     dest = brain / "models" / bundled_model.folder
     assert all((dest / name).read_bytes() == content for name, content in files.items())

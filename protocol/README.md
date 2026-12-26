@@ -251,6 +251,11 @@ Older clients ignore these optional fields. Strict guarded commands
 (`private_click_seq`, `single_window`, and Windows `after_click`) must omit
 them so their minimal wire proofs stay intact.
 
+Windows desktop clients advertise `input.open_app` for native activation by
+exact installed display name in owner-authenticated, full-screen Drive sessions.
+After `open`, check the matching `windows-app` receipt and query `open_cmd_id`
+on a fresh frame to confirm foreground focus before continuing.
+
 Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
 `coord_space: "norm_1000"` (plus optional `frame_ts` and `epoch`), mapping the
 0..1000 normalized screen grid directly to display coordinates in one step.

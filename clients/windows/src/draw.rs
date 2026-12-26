@@ -5,17 +5,135 @@
 //! Windows DirectComposition + Direct2D/DirectWrite overlay and unit-tested on
 //! any OS.
 
+use std::collections::hash_map::RandomState;
 use std::f32::consts::PI;
+use std::hash::BuildHasher;
+use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 pub const MAX_ON_SCREEN: usize = 24;
 pub const MAX_KEPT: usize = 8;
 pub const DEFAULT_LIFE_S: f64 = 6.0;
+pub const MIN_LIFE_S: f64 = 0.2;
+pub const MAX_LIFE_S: f64 = 60.0;
 pub const DEFAULT_DRAW_TIME_S: f64 = 0.45;
 pub const FADE_IN_S: f64 = 0.15;
 pub const FADE_OUT_S: f64 = 0.80;
 pub const MIN_ALPHA_BYTE: u8 = 0x40;
+pub const MAX_STROKE_POINTS: usize = 2048;
+pub const MAX_SURFACE_DIM: f32 = 32768.0;
+
+/// Win32 class name registered exclusively by StarDive's native DComp overlay.
+pub const OVERLAY_CLASS: &str = "StarDiveNativeDCompOverlay";
+/// Extended styles guaranteeing zero focus stealing and click-through behavior:
+/// `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+///  WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`.
+pub const OVERLAY_EX_STYLE_BITS: u32 =
+    0x0020_0000 | 0x0008_0000 | 0x0000_0020 | 0x0800_0000 | 0x0000_0008 | 0x0000_0080;
+
+pub fn overlay_ex_style_has_zero_focus(style: isize) -> bool {
+    (style as u32) & OVERLAY_EX_STYLE_BITS == OVERLAY_EX_STYLE_BITS
+}
+
+static ACTIVE_OVERLAY_INDICATOR: AtomicIsize = AtomicIsize::new(0);
+static NEXT_OVERLAY_INDICATOR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate an unpredictable, process-unique non-zero indicator tag for
+/// `GWLP_USERDATA` on our native DirectComposition overlay popup.
+pub fn allocate_overlay_indicator() -> NonZeroIsize {
+    loop {
+        let seq = NEXT_OVERLAY_INDICATOR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let h = RandomState::new().hash_one((std::process::id(), seq));
+        // Force bit 0 = 1 so the cast to `isize` is guaranteed non-zero on 32/64-bit.
+        let candidate = (h as isize) | 1;
+        if let Some(nz) = NonZeroIsize::new(candidate) {
+            return nz;
+        }
+    }
+}
+
+/// Register the active process-level DComp overlay indicator so `private_click`
+/// can exclude our own zero-focus overlay surface from Private-mode occluders.
+pub fn register_active_overlay_indicator(indicator: NonZeroIsize) {
+    ACTIVE_OVERLAY_INDICATOR.store(indicator.get(), Ordering::Release);
+}
+
+/// Read the active process-level DComp overlay indicator if one was registered.
+pub fn active_overlay_indicator() -> Option<NonZeroIsize> {
+    NonZeroIsize::new(ACTIVE_OVERLAY_INDICATOR.load(Ordering::Acquire))
+}
+
+/// Resolve a caller-supplied indicator tag, automatically allocating a valid
+/// non-zero tag whenever `requested == 0` so `GWLP_USERDATA == 0` is never used.
+pub fn resolve_overlay_indicator(requested: isize) -> NonZeroIsize {
+    NonZeroIsize::new(requested).unwrap_or_else(allocate_overlay_indicator)
+}
+
+/// Stepwise exponential backoff + circuit breaker for native overlay creation
+/// and `DXGI_ERROR_DEVICE_REMOVED` recovery so GPU/Win32 failures can never
+/// spin a 60 Hz create/destroy loop.
+#[derive(Debug, Clone)]
+pub struct OverlayBackoff {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+    max_failures: u32,
+}
+
+impl Default for OverlayBackoff {
+    fn default() -> Self {
+        Self::new(6)
+    }
+}
+
+impl OverlayBackoff {
+    pub const fn new(max_failures: u32) -> Self {
+        Self {
+            consecutive_failures: 0,
+            retry_after: None,
+            max_failures,
+        }
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    pub fn is_tripped(&self) -> bool {
+        self.consecutive_failures >= self.max_failures
+    }
+
+    pub fn can_attempt(&self, now: Instant) -> bool {
+        if self.is_tripped() {
+            return self.retry_after.is_some_and(|at| now >= at);
+        }
+        self.retry_after.is_none_or(|at| now >= at)
+    }
+
+    pub fn next_retry_wait(&self, now: Instant) -> Option<Duration> {
+        self.retry_after.map(|at| at.saturating_duration_since(now))
+    }
+
+    pub fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = if self.is_tripped() {
+            Duration::from_secs(30)
+        } else {
+            // 250 ms, 500 ms, 1 s, 2 s, 4 s, capped at 10 s.
+            let shift = (self.consecutive_failures.saturating_sub(1)).min(6);
+            let ms = (250u64).saturating_mul(1u64 << shift).min(10_000);
+            Duration::from_millis(ms)
+        };
+        self.retry_after = Some(now + delay);
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pt {
@@ -533,14 +651,17 @@ fn has_xy(args: &Value) -> bool {
 }
 
 fn has_segment(args: &Value) -> bool {
-    let (pairs, mut origin) = if let Some(points) = absolute_points(args) {
-        (points, None)
+    let (pairs, mut origin, max_pairs) = if let Some(points) = absolute_points(args) {
+        (points, None, MAX_STROKE_POINTS)
     } else if let Some(moves) = args["moves"].as_array().filter(|_| has_xy(args)) {
-        // Relative moves need at least one nonzero delta.
-        (moves, Some(Pt::new(0.0, 0.0)))
+        // Relative moves need at least one nonzero delta (plus origin counts as 1 point).
+        (moves, Some(Pt::new(0.0, 0.0)), MAX_STROKE_POINTS.saturating_sub(1))
     } else {
         return false;
     };
+    if pairs.len() > max_pairs {
+        return false;
+    }
     let mut moved = false;
     for pair in pairs {
         let Some(p) = point(&pair[0], &pair[1]) else {
@@ -893,9 +1014,9 @@ impl DrawBoard {
             let x2 = arg_f32(&ev.args, "x2") * sx;
             let y2 = arg_f32(&ev.args, "y2") * sy;
 
-            // Accept both `pts` (windows_ui.py) and `points` (generic JSON).
+            // Accept both `pts` (windows_ui.py) and `points` (generic JSON), bounded to MAX_STROKE_POINTS.
             if let Some(arr) = absolute_points(&ev.args) {
-                for p in arr {
+                for p in arr.iter().take(MAX_STROKE_POINTS) {
                     if let Some(pair) = p.as_array() {
                         if pair.len() >= 2 {
                             let px = pair[0].as_f64().unwrap_or(0.0) as f32 * sx;
@@ -908,7 +1029,7 @@ impl DrawBoard {
                 let mut cx = x;
                 let mut cy = y;
                 points.push(Pt::new(cx, cy));
-                for m in moves {
+                for m in moves.iter().take(MAX_STROKE_POINTS.saturating_sub(1)) {
                     if let Some(pair) = m.as_array() {
                         if pair.len() >= 2 {
                             cx += pair[0].as_f64().unwrap_or(0.0) as f32 * sx;
@@ -955,10 +1076,11 @@ impl DrawBoard {
         } else {
             DEFAULT_DRAW_TIME_S
         };
+        let life_s = parse_life_s(&ev.args);
         let until_s = if keep {
             f64::INFINITY
         } else {
-            now_s + draw_time_s + DEFAULT_LIFE_S
+            now_s + draw_time_s + life_s
         };
 
         if let Some(ref nm) = name {
@@ -1045,6 +1167,24 @@ fn scale_factors(bounds: RectF, src_w: Option<f64>, src_h: Option<f64>) -> (f32,
     let sw = src_w.filter(|v| *v > 0.0).unwrap_or(bounds.w as f64) as f32;
     let sh = src_h.filter(|v| *v > 0.0).unwrap_or(bounds.h as f64) as f32;
     (bounds.w / sw, bounds.h / sh)
+}
+
+fn parse_life_s(args: &Value) -> f64 {
+    if let Some(ms) = args
+        .get("ttl_ms")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return (ms / 1000.0).clamp(MIN_LIFE_S, MAX_LIFE_S);
+    }
+    if let Some(secs) = args
+        .get("life")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return secs.clamp(MIN_LIFE_S, MAX_LIFE_S);
+    }
+    DEFAULT_LIFE_S
 }
 
 fn parse_speed(args: &Value) -> f32 {
@@ -1153,7 +1293,15 @@ impl PointerState {
     pub fn begin(&mut self, spec: PointerSpec, now_s: f64, live_cursor_global: Option<(f32, f32)>) -> bool {
         let [left, top, w, h] = spec.region;
         let [fw, fh] = spec.frame;
-        if !(w >= 1.0 && h >= 1.0 && fw >= 1.0 && fh >= 1.0) {
+        if !(left.is_finite()
+            && top.is_finite()
+            && (1.0..=MAX_SURFACE_DIM).contains(&w)
+            && (1.0..=MAX_SURFACE_DIM).contains(&h)
+            && (1.0..=MAX_SURFACE_DIM).contains(&fw)
+            && (1.0..=MAX_SURFACE_DIM).contains(&fh)
+            && (left + w).is_finite()
+            && (top + h).is_finite())
+        {
             return false;
         }
         let to = Pt::new((spec.target_x + 0.5) * w / fw, (spec.target_y + 0.5) * h / fh);
@@ -1735,5 +1883,143 @@ mod tests {
         assert!((r.y - (720.0 - 0.72)).abs() < 0.05);
         assert!((r.w - 1280.0).abs() < 0.05);
         assert!((r.h - 360.0).abs() < 0.05);
+        // ttl_ms = 4000 -> 4.0 s life honored instead of DEFAULT_LIFE_S (6.0 s).
+        assert!((board.items[0].until_s - (1.0 + DEFAULT_DRAW_TIME_S + 4.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_at_honors_and_clamps_ttl_ms_and_caps_stroke_points() {
+        let mut board = DrawBoard::new([0.0, 0.0, 1920.0, 1080.0]);
+        let ev_short = RawDrawEvent::from_value(&json!({
+            "shape": "box",
+            "args": {"x": 10, "y": 10, "w": 50, "h": 50, "ttl_ms": 50}
+        }))
+        .unwrap();
+        board.apply_at(&ev_short, 2.0);
+        assert!((board.items[0].until_s - (2.0 + DEFAULT_DRAW_TIME_S + MIN_LIFE_S)).abs() < 1e-6);
+
+        let ev_long = RawDrawEvent::from_value(&json!({
+            "shape": "box",
+            "args": {"x": 10, "y": 10, "w": 50, "h": 50, "ttl_ms": 999_999}
+        }))
+        .unwrap();
+        board.apply_at(&ev_long, 2.0);
+        assert!((board.items[1].until_s - (2.0 + DEFAULT_DRAW_TIME_S + MAX_LIFE_S)).abs() < 1e-6);
+
+        // Excess pts (> 2048) rejected by from_value and capped defensively in apply_at.
+        let too_many_pts: Vec<Value> = (0..=(MAX_STROKE_POINTS + 10)).map(|i| json!([i, i])).collect();
+        assert!(RawDrawEvent::from_value(&json!({"shape": "stroke", "args": {"pts": too_many_pts}})).is_err());
+        let direct = RawDrawEvent {
+            event: None,
+            id: None,
+            shape: "stroke".into(),
+            args: json!({"pts": too_many_pts}),
+            region: None,
+            width: None,
+            height: None,
+        };
+        board.apply_at(&direct, 0.0);
+        assert_eq!(board.items.last().unwrap().points.len(), MAX_STROKE_POINTS);
+
+        // Excess moves (>= 2048 -> 2049 points with origin) rejected by from_value and capped in apply_at.
+        let too_many_moves: Vec<Value> = (0..MAX_STROKE_POINTS).map(|_| json!([1, 0])).collect();
+        assert!(
+            RawDrawEvent::from_value(&json!({"shape": "pen", "args": {"x": 0, "y": 0, "moves": too_many_moves}}))
+                .is_err()
+        );
+        let direct_moves = RawDrawEvent {
+            event: None,
+            id: None,
+            shape: "pen".into(),
+            args: json!({"x": 0, "y": 0, "moves": too_many_moves}),
+            region: None,
+            width: None,
+            height: None,
+        };
+        board.apply_at(&direct_moves, 0.0);
+        assert_eq!(board.items.last().unwrap().points.len(), MAX_STROKE_POINTS);
+    }
+
+    #[test]
+    fn pointer_state_rejects_oversized_or_non_finite_regions() {
+        let mut st = PointerState::default();
+        for bad_region in [
+            [0.0, 0.0, 32769.0, 1080.0],
+            [0.0, 0.0, 1920.0, 32769.0],
+            [0.0, 0.0, 0.0, 1080.0],
+            [f32::NAN, 0.0, 1920.0, 1080.0],
+            [0.0, f32::INFINITY, 1920.0, 1080.0],
+        ] {
+            assert!(
+                !st.begin(
+                    PointerSpec {
+                        serial: 1,
+                        region: bad_region,
+                        frame: [1280.0, 720.0],
+                        target_x: 100.0,
+                        target_y: 100.0,
+                        verb: "click".into(),
+                        live: false,
+                    },
+                    0.0,
+                    None,
+                ),
+                "expected invalid region {bad_region:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_indicator_is_always_nonzero_and_registers_globally() {
+        let a = allocate_overlay_indicator();
+        let b = allocate_overlay_indicator();
+        assert_ne!(a.get(), 0);
+        assert_ne!(b.get(), 0);
+        assert_ne!(a, b);
+
+        // Requesting 0 automatically allocates a valid non-zero tag.
+        let resolved_zero = resolve_overlay_indicator(0);
+        assert_ne!(resolved_zero.get(), 0);
+        let explicit = NonZeroIsize::new(4242).unwrap();
+        assert_eq!(resolve_overlay_indicator(4242), explicit);
+
+        register_active_overlay_indicator(explicit);
+        assert_eq!(active_overlay_indicator(), Some(explicit));
+    }
+
+    #[test]
+    fn overlay_backoff_steps_up_trips_breaker_and_resets_on_recovery() {
+        let t0 = Instant::now();
+        let mut backoff = OverlayBackoff::default();
+        assert!(backoff.can_attempt(t0));
+        assert!(!backoff.is_tripped());
+
+        // Step 1: 250 ms cooldown.
+        backoff.record_failure(t0);
+        assert_eq!(backoff.consecutive_failures(), 1);
+        assert!(!backoff.can_attempt(t0 + Duration::from_millis(100)));
+        assert!(backoff.can_attempt(t0 + Duration::from_millis(260)));
+
+        // Step 2: 500 ms cooldown.
+        let t1 = t0 + Duration::from_millis(260);
+        backoff.record_failure(t1);
+        assert!(!backoff.can_attempt(t1 + Duration::from_millis(400)));
+        assert!(backoff.can_attempt(t1 + Duration::from_millis(510)));
+
+        // Trip breaker at 6 consecutive failures -> 30 s cooldown.
+        let mut t = t1;
+        for _ in 0..4 {
+            t += Duration::from_secs(11);
+            backoff.record_failure(t);
+        }
+        assert!(backoff.is_tripped());
+        assert!(!backoff.can_attempt(t + Duration::from_secs(15)));
+        assert!(backoff.can_attempt(t + Duration::from_secs(31)));
+
+        // Reset clears failures and allows immediate retry.
+        backoff.reset();
+        assert!(!backoff.is_tripped());
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert!(backoff.can_attempt(t));
     }
 }

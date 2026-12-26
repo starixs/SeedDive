@@ -86,16 +86,28 @@ def live_prompt(platform: str | None = None) -> str:
     return _LIVE_TEMPLATE.format(computer=computer, key="cmd+a" if platform == "macos" else "ctrl+a")
 
 
-def windows_desktop_open(session) -> bool:
+def windows_desktop_open(session, mode=None) -> bool:
     """True when a verified Windows desktop full-screen Drive session can run native `open`."""
     return (
         not getattr(session, "local", True)
-        and live_platform(session) == "windows"
-        and session.mode == "drive"
+        and getattr(session, "platform", None) == "windows"
+        and (mode or session.mode) == "drive"
         and session.capture_mode == "screen"
         and not session.target_app
         and bool(getattr(session, "owner", False))
-        and getattr(session, "desktop", None) is not None
+        and bool(getattr(session, "owner_proof", None))
+        and "input.open_app" in session.capabilities
+    )
+
+
+def windows_app_name(name: str) -> bool:
+    """Reject paths, links and switches before the client's exact catalog lookup."""
+    return (
+        bool(name)
+        and name == name.strip()
+        and name.isprintable()
+        and not name.startswith(("-", ".", "~"))
+        and not re.search(r"[\\/:\"<>|?*]|\s-\S", name)
     )
 
 

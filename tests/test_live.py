@@ -1704,7 +1704,8 @@ def test_live_prompt_offers_windows_open_for_verified_desktop_drive():
     async def run():
         s = Session(Config(provider="fake", decider="local"), ws=AsyncMock())
         s.mode, s.platform, s.capture_mode, s.target_app = "drive", "windows", "screen", None
-        s.owner, s.desktop = True, windows_ui
+        s.owner, s.desktop, s.owner_proof = True, windows_ui, "verified"
+        s.capabilities.add("input.open_app")
         backend = FakeLiveBackend()
         agent = LiveAgent(s, backend, None, None)
         try:

@@ -163,7 +163,7 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(
     monkeypatch.setattr(server, "serve", fake_serve)
     monkeypatch.setattr(cli, "_run_async", fake_run)
     cli.main(["serve", "--port", "0"])
-    assert cli.main(["run", "--yes-live", "--text", "hi", "--no-tap"]) == 0
+    assert cli.main(["run", "--yes-live", "--text", "hi"]) == 0
     assert seen == [RAIXIS_SEED] * 2
     out = capsys.readouterr().out
     assert f"(provider={RAIXIS_SEED} " in out
@@ -182,8 +182,8 @@ def test_a_named_provider_is_used_as_named(official_build, no_keys, empty_config
         return 0
 
     monkeypatch.setattr(cli, "_run_async", fake_run)
-    assert cli.main(["run", "--yes-live", "--provider", "raixis:doubao-seed-custom", "--text", "hi", "--no-tap"]) == 0
+    assert cli.main(["run", "--yes-live", "--provider", "raixis:doubao-seed-custom", "--text", "hi"]) == 0
     assert seen == ["raixis:doubao-seed-custom"]
     # Non-Raixis providers such as chatgpt:default are refused on the CLI.
-    assert cli.main(["run", "--yes-live", "--provider", "chatgpt:default", "--text", "hi", "--no-tap"]) == 2
+    assert cli.main(["run", "--yes-live", "--provider", "chatgpt:default", "--text", "hi"]) == 2
     assert "raixis:*" in capsys.readouterr().err
