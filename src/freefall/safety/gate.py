@@ -680,6 +680,12 @@ def _ps_built_name(match: re.Match[str]) -> str:
     return "& " + "".join(a or b for a, b in re.findall(_PS_STRING, match.group(1)))
 
 
+def _may_expand_windows(text: str) -> bool:
+    # Variable syntax needs a percent or exclamation mark. A constructed
+    # command name requires an opening parenthesis.
+    return "%" in text or "!" in text or "(" in text
+
+
 def normalize_windows_for_deny(text: str, expand: bool = False) -> str:
     """Undo cmd caret (^) and PowerShell backtick (`) escapes and quote
     splitting for the Windows deny check only; backslashes stay, as they are
@@ -687,6 +693,10 @@ def normalize_windows_for_deny(text: str, expand: bool = False) -> str:
     With expand, also read a command name built from strings and run with
     & or . (`& ('Remove'+'-Item')`) and drop cmd variables inside a word: windows_deny_texts checks that as a third text,
     as it can also remove what made a deny (a %COMSPEC% touching a word)."""
+    # Plain input has nothing to unescape. The caller still runs every
+    # applicable deny expression against the returned text.
+    if not any(ch in text for ch in "^`'\"") and not (expand and _may_expand_windows(text)):
+        return text
     # cmd joins the next line on after a caret at the end of a line (d^ then
     # el on the next line runs del); a PowerShell backtick there continues
     # the command like a space.
@@ -714,10 +724,7 @@ def windows_deny_texts(text: str) -> tuple[str, ...]:
     equal to an earlier one gives the same answer, so it is not read again:
     at the type cap that halves the time on text with nothing to undo)."""
     normalized = normalize_windows_for_deny(text)
-    # Expanding a variable requires % or !, and a constructed call requires
-    # an opening parenthesis. Without those the two normalized readings
-    # are identical and we can avoid a second full normalization.
-    if "%" not in text and "!" not in text and "(" not in text:
+    if not _may_expand_windows(text):
         return (text,) if normalized == text else (text, normalized)
     expanded = normalize_windows_for_deny(text, expand=True)
     return tuple(dict.fromkeys((text, normalized, expanded)))
