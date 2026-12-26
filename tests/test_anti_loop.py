@@ -112,7 +112,8 @@ def test_dead_button_hits_same_16px_zone_at_most_twice_and_triggers_inspect():
             # Strictly <= 2 desktop clicks in the same 16px region (never spins to 16 steps!).
             assert len(client.commands) == 2
             assert agent.stats["steps"] == 3
-            assert any("tier=inspect" in txt and "(500, 500)" in txt and "px" not in txt for txt in adapter.turn_texts)
+            assert "(500, 500)" in adapter.turn_texts[2] and "px" not in adapter.turn_texts[2]
+            assert "局部高清放大视图" not in adapter.turn_texts[2]
             assert any(f.reason == "loop_blocked_same_zone" for f in agent.context.failures)
             assert any("同一区域连续点击无进展" in ans for ans in client.answers)
 
@@ -171,13 +172,12 @@ def test_structured_failures_recorded_for_roi_stale_and_effect_unknown():
         try:
             await a2._run_utterance(bytes(640))
             assert any(f.reason == "effect_unknown" and (f.x_norm, f.y_norm) == (250, 750) for f in a2.context.failures)
-            # The 320x200 crop covers the lower-left quarter. Keep targeting
-            # the same global zone (252,751 then 251,749) in crop coordinates.
-            a2.adapter._replies.append("click 504 502\n")
+            # A non-Qwen adapter must still receive full-screen coordinates on later turns.
+            a2.adapter._replies.append("click 252 751\n")
             await a2._run_utterance(bytes(640))
-            a2.adapter._replies.append("click 502 498\n")
+            a2.adapter._replies.append("click 251 749\n")
             await a2._run_utterance(bytes(640))
-            assert len(c_frozen.commands) <= 2
+            assert c_frozen.commands == ["click 160 300", "click 161 300"]
             assert a2.stats["last_error"] == "loop_blocked_same_zone"
         finally:
             await a2.close()

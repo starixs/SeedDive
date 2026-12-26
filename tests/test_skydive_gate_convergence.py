@@ -149,11 +149,11 @@ def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(verb)
         holder[0] = s
 
         def on_turn(idx):
-            if idx == 0:
+            if idx == 1:
                 # Cruise 1280x831 frame arrives while model thinks on 2048x1330 inspect frame
                 _push_frame(s, 3, 1280, 831, _jpeg(1280, 831, (22, 22, 22)))
 
-        adapter = _ScriptedAdapter([f"{verb} 900 900", "key right", "done ok"], on_turn=on_turn)
+        adapter = _ScriptedAdapter(["inspect 250 750", f"{verb} 900 900", "key right", "done ok"], on_turn=on_turn)
         agent = s.live = QwenDirectLiveAgent(
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
@@ -173,8 +173,6 @@ def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(verb)
                     _push_frame(s, 2, 2048, 1330, _jpeg(2048, 1330, (20, 20, 20)))
 
             s.emit = intercept_emit
-            agent._inspect_next_turn = True
-            agent._inspect_next_reason = "click_loop"
             await agent._run_utterance(bytes(640))
             assert [c["line"] for c in ws.commands] == [f"{verb} 1843 1197", "press right"]
             assert ws.commands[0]["frame_seq"] == 2

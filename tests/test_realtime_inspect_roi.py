@@ -14,6 +14,7 @@ from io import BytesIO
 from typing import AsyncIterator
 from unittest.mock import AsyncMock
 
+import pytest
 from PIL import Image, ImageDraw
 
 from freefall.agent_trace import format_agent_trace, sanitize_agent_trace_line
@@ -297,7 +298,25 @@ def test_ensure_realtime_image_cap_handles_zero_tiles_without_squashing_to_32px(
     assert capped.width >= 640 and capped.tiles >= 300
 
 
-def test_qwen_direct_direct_mode_enforces_cap_and_focused_roi_remaps_to_fullscreen_click(capsys):
+class _RecordingRealtimeAdapter(QwenRealtimeAdapter):
+    def __init__(self, monkeypatch, replies, *, reconnect=False):
+        from test_skydive_ws_window import _Peer, _Turn
+
+        turns = [_Turn(reply=reply) for reply in replies]
+        peers = [_Peer(turns[:1]), _Peer(turns[1:])] if reconnect else [_Peer(turns)]
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=peers))
+        super().__init__("offline", max_hot_ws_turns=4)
+        self.frames: list[ScaledFrame] = []
+        self.texts: list[str] = []
+
+    async def stream_turn(self, **kwargs):
+        self.frames.append(kwargs["frame"])
+        self.texts.append(kwargs["user_text"])
+        async for delta in super().stream_turn(**kwargs):
+            yield delta
+
+
+def test_qwen_direct_direct_mode_enforces_cap_and_focused_roi_remaps_to_fullscreen_click(capsys, monkeypatch):
     """End-to-end offline verification:
     1) Direct mode (hosted=False) enforces <= REALTIME_MAX_IMAGE_BYTES and 1280t inspect ceiling.
     2) `inspect 670 631` crops 45% around (670, 631) at <= 640t, injects local crop hint, hides global cursor.
@@ -305,29 +324,6 @@ def test_qwen_direct_direct_mode_enforces_cap_and_focused_roi_remaps_to_fullscre
        so downstream `LiveStep`/client receive full-screen pixel coords and action history records `click 671 629`.
     4) Next step clears `crop_box` cleanly back to full-screen.
     """
-
-    class _StubInspectAdapter(ModelSessionAdapter):
-        arch = "realtime_ws"
-        model = "qwen3.8-omni-flash-realtime"
-        name = "stub:direct"
-
-        def __init__(self, replies: list[str]) -> None:
-            super().__init__()
-            self._replies = list(replies)
-            self.frames: list[ScaledFrame] = []
-            self.texts: list[str] = []
-
-        async def stream_turn(
-            self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None
-        ) -> AsyncIterator[str]:
-            assert frame is not None
-            self.frames.append(frame)
-            self.texts.append(user_text)
-            txt = self._replies.pop(0) if self._replies else "done 完成\n"
-            self.last_telemetry = TurnTelemetry(
-                model=self.model, arch=self.arch, audio_mode="text_only", ttft_ms=5.0, raw_text=txt
-            )
-            yield txt
 
     class _FakeWS:
         def __init__(self, holder: list[Session | None]) -> None:
@@ -406,7 +402,7 @@ def test_qwen_direct_direct_mode_enforces_cap_and_focused_roi_remaps_to_fullscre
         s.mode = "drive"
         s.modes.add("drive")
         s.capabilities.add("frame.inspect")
-        adapter = _StubInspectAdapter(["inspect 670 631\n", "click 503 496\n", "done 已点击驳回\n"])
+        adapter = _RecordingRealtimeAdapter(monkeypatch, ["inspect 670 631\n", "click 503 496\n", "done 已点击驳回\n"])
         agent = QwenDirectLiveAgent(
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
@@ -503,106 +499,111 @@ def test_qwen_direct_streaming_overlay_preview_remaps_crop_coords():
     assert abs(p["x2"] - 2291) <= 4 and abs(p["y2"] - 1233) <= 4
 
 
-def test_qwen_direct_revoke_clears_pending_inspect_flag():
-    cfg = Config(stt="none", live_silence_ms=650)
-    s = Session(cfg, AsyncMock())
-    agent = QwenDirectLiveAgent(s, adapter=_NoopAdapter())
-    agent._inspect_next_turn = True
-    agent._inspect_next_reason = "click_loop"
-    agent._inspect_next_focus = (500, 500)
-    agent.revoke_memory()
-    assert agent._inspect_next_turn is False
-    assert agent._inspect_next_reason == "none"
-    assert agent._inspect_next_focus is None
-
-
-def test_qwen_direct_click_loop_focuses_stalled_target_and_preserves_model_zoom(capsys):
-    class _LoopAdapter(ModelSessionAdapter):
-        arch = "realtime_ws"
-        model = "qwen3.8-omni-flash-realtime"
-        name = "stub:loop"
-
-        def __init__(self, replies: list[str]) -> None:
-            super().__init__()
-            self._replies = list(replies)
-            self.frames: list[ScaledFrame] = []
-
-        async def stream_turn(
-            self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None
-        ) -> AsyncIterator[str]:
-            assert frame is not None
-            self.frames.append(frame)
-            txt = self._replies.pop(0)
-            self.last_telemetry = TurnTelemetry(
-                model=self.model, arch=self.arch, audio_mode="text_only", ttft_ms=2.0, raw_text=txt
-            )
-            yield txt
-
-    class _NoChangeWS:
-        def __init__(self, holder: list[Session | None]) -> None:
-            self._holder = holder
-
-        async def send(self, raw) -> None:
-            msg = json.loads(raw) if isinstance(raw, str) else {}
-            s = self._holder[0]
-            assert s is not None
-            if msg.get("type") == "computer.commands":
-                for item in msg["data"]["cmds"]:
-                    res = json.dumps(
-                        {
-                            "type": "computer.command.results",
-                            "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
-                        }
-                    )
-                    asyncio.get_running_loop().call_soon(lambda payload=res: asyncio.create_task(s.receive(payload)))
+@pytest.mark.parametrize(
+    "case", ["continue", "new_goal", "new_screen", "both", "late_switch", "disconnect", "empty_ws", "revoke"]
+)
+def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypatch, capsys):
+    from test_qwen_live_control import Client
 
     async def run():
-        holder: list[Session | None] = [None]
-        ws = _NoChangeWS(holder)
-        cfg = Config(stt="none", live_silence_ms=650)
-        s = Session(cfg, ws)
-        holder[0] = s
-        s.mode = "drive"
-        s.modes.add("drive")
-        adapter = _LoopAdapter(["click 670 631\n", "inspect 670 631\n", "done ok\n"])
-        agent = QwenDirectLiveAgent(
-            s,
-            "qwen-direct:qwen3.8-omni-flash-realtime",
-            adapter=adapter,
-            heartbeat_s=0.05,
-            max_steps=3,
-            enable_roi_guard=False,
+        client = Client("frozen")
+        s = client.session
+        reconnect = case in ("disconnect", "empty_ws")
+        replies = ["click 250 750", "done ok"]
+        if case == "continue":
+            replies.insert(1, "inspect 670 631")
+        adapter = _RecordingRealtimeAdapter(monkeypatch, replies, reconnect=reconnect)
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=adapter, heartbeat_s=0.05, max_steps=3, enable_roi_guard=False, db_path=":memory:"
         )
-        s.live = agent
-        await agent.start()
-        jpg = _jpeg_bytes(Image.new("RGB", (1280, 720), (30, 40, 50)), quality=85)
-        s.media(HEADER.pack(1, 0.1, 1) + jpg)
-        await s.receive(
-            json.dumps(
-                {
-                    "type": "media.frame.meta",
-                    "id": "m_1",
-                    "session": s.id,
-                    "ts": 0.1,
-                    "data": {"seq": 1, "width": 1280, "height": 720, "display": 1, "scale": 2},
-                }
-            )
-        )
-        await agent._run_utterance(None, "点击按钮", text_input=True)
-        assert agent._inspect_next_turn is True
-        await agent._run_utterance(None, "重试点击", text_input=True)
-        await agent.close()
-        return adapter.frames
 
-    frames = asyncio.run(run())
-    assert len(frames) == 3
+        async def show(seq, color, width=1280, height=720):
+            jpg = _jpeg_bytes(Image.new("RGB", (width, height), color), quality=85)
+            s.media(HEADER.pack(1, float(seq), seq) + jpg)
+            await s.receive(
+                json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": f"m_{seq}",
+                        "session": s.id,
+                        "ts": float(seq),
+                        "data": {"seq": seq, "width": width, "height": height, "display": 1, "scale": 2},
+                    }
+                )
+            )
+
+        await agent.start()
+        try:
+            await show(1, (30, 40, 50))
+            await agent._run_utterance(None, "点击左下角按钮", text_input=True)
+            assert client.commands == ["click 320 540"]
+            assert agent.stats["last_error"] == "effect_unknown"
+            if case == "revoke":
+                agent.revoke_memory()
+                assert agent._inspect_next_turn is None
+                return adapter.frames, adapter.texts
+            if reconnect:
+                await adapter.disconnect_idle()
+                if case == "empty_ws":
+                    await adapter.open(agent.context.system_prompt)
+            if case in ("new_screen", "both"):
+                await show(2, (220, 220, 220))
+            if case == "late_switch":
+                s.capabilities.add("frame.inspect")
+                emit = s.emit
+
+                async def switch_on_inspect(kind, **data):
+                    await emit(kind, **data)
+                    if kind == "frame.request":
+                        await show(2, (220, 220, 220), 2048, 1152)
+
+                s.emit = switch_on_inspect
+            prompt = "算了，帮我点右上角设置" if case in ("new_goal", "both") else "继续"
+            await agent._run_utterance(None, prompt, text_input=True)
+            return adapter.frames, adapter.texts
+        finally:
+            await agent.close()
+
+    frames, texts = asyncio.run(run())
     assert frames[0].tier == "cruise" and frames[0].crop_box is None
-    assert frames[1].tier == "inspect"
-    assert frames[1].crop_box == compute_roi_crop_box(1280, 720, (670, 631))
-    assert any("inspect_src=click_loop" in line and "roi=1" in line for line in capsys.readouterr().err.splitlines())
-    # Explicit `inspect 670 631` zooms into the focused local ROI crop.
-    assert frames[2].tier == "inspect" and frames[2].crop_box is not None
-    assert frames[2].tiles <= ROI_CROP_TOKEN_BUDGET
+    if case == "revoke":
+        return
+    if case == "continue":
+        assert frames[1].tier == "inspect"
+        assert frames[1].crop_box == compute_roi_crop_box(1280, 720, (250, 750))
+        assert any(
+            "inspect_src=click_loop" in line and "roi=1" in line for line in capsys.readouterr().err.splitlines()
+        )
+        assert frames[2].tier == "inspect" and frames[2].crop_box is not None
+        assert frames[2].tiles <= ROI_CROP_TOKEN_BUDGET
+    else:
+        if case == "late_switch":
+            assert frames[1].seq == 2
+        assert frames[1].crop_box is None
+        assert frames[1].tier == "cruise"
+        assert "上一轮整屏画面仍在会话上下文中" not in texts[1]
+
+
+def test_oscillation_keeps_full_screen_for_another_route(monkeypatch):
+    import brain_host
+    from test_progress_driven_autonomy import _distinct_jpeg, _new_session, _SteppingWS
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _SteppingWS(lambda step, _line: _distinct_jpeg(step % 2))
+        s = _new_session(ws)
+        adapter = _RecordingRealtimeAdapter(monkeypatch, ["click 200 200", "click 400 200", "done ok"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "找到导出报表页面", text_input=True)
+            assert "震荡" in adapter.texts[2] and "请切高清" not in adapter.texts[2]
+            assert adapter.frames[2].tier == "cruise" and adapter.frames[2].crop_box is None
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
 
 
 def test_qwen_duplex_preview_and_legacy_qwen_backend_cap_oversize_frames():
