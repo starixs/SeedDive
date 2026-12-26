@@ -76,6 +76,60 @@ def run_virtual(test):
         runner.run(run())
 
 
+@pytest.mark.parametrize("mode", ["cancel", "commit", "upload"])
+def test_upload_error_ownership_and_cleanup(monkeypatch, mode, caplog):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    async def run():
+        errors = []
+
+        def observe(name, code):
+            errors.append((name, code))
+            raise RuntimeError("diagnostics unavailable")
+
+        class FailingPeer(Peer):
+            async def send(self, raw):
+                await super().send(raw)
+                if self.sent[-1]["type"] == "input_audio_buffer.append":
+                    await self.release.wait()
+                    raise ConnectionClosedError(Close(4400, "synthetic-remote-detail"), None, None)
+
+        peer = FailingPeer()
+
+        async def dial(*args, **kwargs):
+            return peer
+
+        monkeypatch.setattr(wire, "ws_connect", dial)
+        context = ContextManager()
+        adapter = wire.QwenRealtimeAdapter("test")
+        transport = LazyTransport(adapter, context, on_upload_error=observe)
+        try:
+            async with asyncio.timeout(3):
+                await transport.send(1, 1, 0, b"aa")
+                await peer.appended.wait()
+                if mode == "cancel":
+                    await transport.cancel(1, "cancelled")
+                elif mode == "commit":
+                    asyncio.get_running_loop().call_soon(peer.release.set)
+                    with pytest.raises(ConnectionClosedError):
+                        await transport.commit(1, 1, audio_pcm=b"aa")
+                else:
+                    peer.release.set()
+                    await transport._turn.task
+                    with pytest.raises(ConnectionClosedError):
+                        await transport.send(1, 1, 1, b"bb")
+                assert errors == ([("ConnectionClosedError", 4400)] if mode == "upload" else [])
+                assert "synthetic-remote-detail" not in caplog.text
+                assert transport._turn is None and adapter._ws is None
+        finally:
+            peer.release.set()
+            await transport.close()
+            context.store.close()
+
+    asyncio.run(run())
+
+
 def test_idle_prefix_tail_and_resume(setup):
     transport, peers, started, adapter = setup
 

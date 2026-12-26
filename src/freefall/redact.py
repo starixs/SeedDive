@@ -381,7 +381,14 @@ def error_text(exc: BaseException, limit: int = 300) -> str:
     cut to its scheme and host, so a path or query that carries a key never
     shows; a network error that names no host gets the host it was talking to;
     a reply that was not JSON says so. Line breaks become spaces."""
+    from websockets.exceptions import ConnectionClosed
+
     name = type(exc).__name__
+    if isinstance(exc, ConnectionClosed):
+        # str(exc) includes free-form close reasons from both peers. Those
+        # can echo a transcript even when no credential pattern matches.
+        code = getattr(exc.rcvd, "code", None)
+        return (f"{name}: code={int(code)}" if isinstance(code, int) else name)[:limit]
     detail = str(exc).strip()
     if name == "JSONDecodeError":
         detail = f"the reply was not valid JSON ({detail})"

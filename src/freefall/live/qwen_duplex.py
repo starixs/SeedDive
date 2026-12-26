@@ -20,7 +20,7 @@ from freefall.skydive.arbiter import BargeInArbiter
 from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 from freefall.skydive.context import is_checkpoint_resume_phrase
 from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
-from freefall.skydive.lazy_transport import LazyTransport
+from freefall.skydive.lazy_transport import LazyTransport, transport_status_code
 from freefall.skydive.mailbox import IntentMailbox, QueuedIntent
 from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
 from freefall.types import Frame
@@ -155,6 +155,7 @@ class QwenDuplex:
         self.active: Speech | None = None
         self.owner: Speech | None = None
         self.authority = None
+        self._traced_upload: tuple[int, str, int | None] | None = None
         self.transport = LazyTransport(
             agent.adapter,
             agent.context,
@@ -162,6 +163,7 @@ class QwenDuplex:
             handshake_timeout_s=5.0,
             max_pending_bytes=_DEFAULT_DUPLEX_MAX_PENDING_BYTES,
             allowed=self.allowed,
+            on_upload_error=self._trace_upload_error,
         )
         self.events = asyncio.Queue()
         self.worker = None
@@ -169,6 +171,26 @@ class QwenDuplex:
         self.cleanup = set()
         self.holds: dict[int, asyncio.Task] = {}
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
+
+    def _trace_audio_error(self, name: str, code: int | None) -> None:
+        self.agent._emit_diag_trace(
+            turn=self.agent.stats["turns"],
+            step=0,
+            idx=0,
+            ev="step",
+            **{"in": "voice"},
+            mode=self.agent.s.mode,
+            ctrl="failed",
+            rcpt=["error"],
+            err=name,
+            **({"code": code} if code is not None else {}),
+        )
+
+    def _trace_upload_error(self, name: str, code: int | None) -> None:
+        self._trace_audio_error(name, code)
+        # send() still propagates this error on the next packet. Keep only
+        # the diagnostic fields, never the exception or its audio traceback.
+        self._traced_upload = (self.wire_epoch, name, code)
 
     def report_dial_failure(self, exc):
         a = self.agent
@@ -640,32 +662,12 @@ class QwenDuplex:
                     else:
                         verification = await self.audio(c, *value)
             except Exception as exc:
-                _log.warning(
-                    "duplex_process_error kind=%s exc_type=%s err=%s",
-                    kind,
-                    type(exc).__name__,
-                    redact_provider_text(error_text(exc, limit=256))[:200],
-                )
-                self.agent.stats["last_error"] = type(exc).__name__
-                rcvd = getattr(exc, "rcvd", None)
-                resp = getattr(exc, "response", None)
-                ws_code = (
-                    getattr(rcvd, "code", None)
-                    or getattr(resp, "status_code", None)
-                    or getattr(exc, "status_code", None)
-                )
-                self.agent._emit_diag_trace(
-                    turn=self.agent.stats["turns"],
-                    step=0,
-                    idx=0,
-                    ev="step",
-                    **{"in": "voice"},
-                    mode=self.agent.s.mode,
-                    ctrl="failed",
-                    rcpt=["error"],
-                    err=type(exc).__name__,
-                    **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
-                )
+                name, code = type(exc).__name__, transport_status_code(exc)
+                self.agent.stats["last_error"] = name
+                if self._traced_upload != (self.wire_epoch, name, code):
+                    _log.warning("duplex_process_error kind=%s exc_type=%s code=%s", kind, name, code)
+                    self._trace_audio_error(name, code)
+                self._traced_upload = None
                 target = self.current or self.finishing
                 if target is not None:
                     await self.discard(target, "audio_error")

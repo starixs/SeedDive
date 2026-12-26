@@ -492,7 +492,7 @@ def test_agent_trace_preserves_ws_code_and_speaker_rejected_fields():
         assert sanitize_agent_trace_line(bad) is None, bad
 
 
-def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400(monkeypatch, capsys):
+def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400(monkeypatch, capsys, caplog):
     from websockets.exceptions import ConnectionClosedError
     from websockets.frames import Close
     from test_fastbrain_full_duplex_e2e import OTHER, OWNER, VOICE, _Peer, _Turn, live, make_lock
@@ -505,10 +505,13 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
             await mic.say(None, 30)
 
         # 2. Live push_live_audio 4400 error emits sanitized ev=step err=ConnectionClosedError code=4400 to stderr.
+        failed = asyncio.Event()
+
         class _FailAppendPeer(_Peer):
             async def send(self, raw):
                 await super().send(raw)
                 if self.sent[-1].get("type") == "input_audio_buffer.append":
+                    failed.set()
                     raise ConnectionClosedError(Close(4400, "private-secret-marker"), None, None)
 
         async with live(monkeypatch, [_FailAppendPeer([_Turn("done ok")])], make_lock(lambda _: OWNER)) as (
@@ -522,6 +525,8 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
                 a2.feed_audio_packet(VOICE, round(mic2.now * 50), mic2.now)
                 await asyncio.sleep(0.005)
             await a2.duplex.events.join()
+            async with asyncio.timeout(3):
+                await failed.wait()
 
     asyncio.run(run())
     err = capsys.readouterr().err
@@ -529,7 +534,52 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
     spk = [ln for ln in traces if "ev=speaker_rejected" in ln]
     ws4400 = [ln for ln in traces if "err=ConnectionClosedError" in ln and "code=4400" in ln]
     assert spk and "speaker_reason=mismatch" in spk[0] and "speaker_similarity=0.250" in spk[0]
-    assert ws4400
+    assert len(ws4400) == 1
+    assert "private-secret-marker" not in caplog.text
     for ln in (*spk, *ws4400):
         assert sanitize_agent_trace_line(ln) == ln, ln
         assert "private-secret-marker" not in ln
+
+
+def test_last_audio_append_failure_is_traced_without_another_packet(monkeypatch, capsys, caplog):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+    from test_fastbrain_full_duplex_e2e import OWNER, _Peer, _Turn, live, make_lock
+
+    async def run():
+        attempted, release = asyncio.Event(), asyncio.Event()
+
+        class PausedPeer(_Peer):
+            async def send(self, raw):
+                await super().send(raw)
+                if self.sent[-1].get("type") == "input_audio_buffer.append":
+                    attempted.set()
+                    await release.wait()
+                    raise ConnectionClosedError(Close(4400, "synthetic-close-detail"), None, None)
+
+        peer = PausedPeer([_Turn("done ok")])
+        async with live(monkeypatch, [peer], make_lock(lambda _: OWNER)) as (agent, client, mic, _):
+            async with asyncio.timeout(3):
+                await mic.feed(56)
+                await attempted.wait()
+                turn = agent.duplex.transport._turn
+                assert turn is not None and not turn.committing
+                # Complete the failing write after all microphone events have
+                # drained. No new packet or shutdown may be needed for a trace.
+                release.set()
+                await turn.task
+                assert isinstance(turn.failure, ConnectionClosedError)
+                first = capsys.readouterr().err
+                traces = [ln for ln in first.splitlines() if ln.startswith("agent.trace ") and "code=4400" in ln]
+                assert len(traces) == 1 and "err=ConnectionClosedError" in traces[0]
+                assert sanitize_agent_trace_line(traces[0]) == traces[0]
+                # A later send still consumes the failure, without double counting.
+                await mic.feed(1)
+                assert agent.stats["last_error"] == "ConnectionClosedError"
+                assert not client.commands
+        remaining = capsys.readouterr().err
+        assert "code=4400" not in remaining
+        assert "synthetic-close-detail" not in first + remaining + caplog.text
+        assert caplog.text.count("code=4400") == 1
+
+    asyncio.run(run())

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
-from freefall.redact import error_text, redact_provider_text
 from freefall.skydive.adapters.base import TurnTelemetry
 from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
 from freefall.skydive.audio import CHUNK_BYTES
@@ -17,6 +17,19 @@ from freefall.skydive.vision import ScaledFrame
 
 _log = logging.getLogger(__name__)
 MAX_TURN_QUEUE_ITEMS = 32_768  # >10 min of 20ms packets; last slot reserved for _Commit
+
+
+def transport_status_code(exc: Exception) -> int | None:
+    """Read only a numeric protocol status. Close reasons can contain user data."""
+    with suppress(Exception):
+        code = (
+            getattr(getattr(exc, "rcvd", None), "code", None)
+            or getattr(getattr(exc, "response", None), "status_code", None)
+            or getattr(exc, "status_code", None)
+        )
+        if isinstance(code, int) and 100 <= code <= 4999:
+            return int(code)
+    return None
 
 
 @dataclass
@@ -62,6 +75,7 @@ class LazyTransport:
         handshake_timeout_s: float = 1.5,
         max_pending_bytes: int | None = None,
         allowed: Callable[[int, int], bool] = lambda epoch, utterance_id: True,
+        on_upload_error: Callable[[str, int | None], None] | None = None,
     ):
         if not 15 <= hot_tail_s <= 30:
             raise ValueError("hot tail must be 15–30 seconds")
@@ -70,6 +84,7 @@ class LazyTransport:
         self._adapter = adapter
         self._context = context
         self._allowed = allowed
+        self._on_upload_error = on_upload_error
         self._tail = hot_tail_s
         self._handshake_timeout_s = float(handshake_timeout_s)
         self._max_pending_bytes = max_pending_bytes
@@ -307,12 +322,25 @@ class LazyTransport:
             raise
         except Exception as exc:
             t.failure = exc
+            name, code = type(exc).__name__, transport_status_code(exc)
             _log.warning(
-                "lazy_transport_pump_failed key=%s exc_type=%s err=%s",
+                "lazy_transport_pump_failed key=%s exc_type=%s code=%s",
                 t.key,
-                type(exc).__name__,
-                redact_provider_text(error_text(exc, limit=256))[:200],
+                name,
+                code,
             )
+            # A producer only enqueues audio. The last append can fail after
+            # its caller has returned, with no later packet to observe it.
+            # A commit has its own waiter and reports its own failure.
+            if (
+                self._on_upload_error is not None
+                and self._turn is t
+                and not t.committing
+                and not self._closed
+                and t.key[0] > self._cancelled
+            ):
+                with suppress(Exception):
+                    self._on_upload_error(name, code)
             await self._retire_turn_socket(t, reason=type(exc).__name__)
 
     async def commit(

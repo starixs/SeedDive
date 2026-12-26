@@ -21,6 +21,20 @@ ODD_KEY = "zz9plural-z-alpha-synthetic-777"  # no known shape: only caught as a 
 GOOGLE_KEY = "AIza" + "S" * 35
 
 
+@pytest.mark.parametrize("received", [True, False])
+def test_close_error_records_only_type_and_received_status(received):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    from freefall.redact import error_text
+
+    incoming = Close(4400, "synthetic remote text") if received else None
+    error = ConnectionClosedError(incoming, Close(1000, "synthetic local text"), True if received else None)
+    expected = "ConnectionClosedError: code=4400" if received else "ConnectionClosedError"
+    assert error_text(error) == expected
+    assert error_text(error, limit=7) == expected[:7]
+
+
 @pytest.fixture
 def keys(monkeypatch):
     for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
