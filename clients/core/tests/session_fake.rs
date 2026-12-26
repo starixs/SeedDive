@@ -1380,6 +1380,65 @@ fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
 }
 
 #[test]
+fn emergency_latches_before_poll_rejects_late_actions_and_allows_a_fresh_run() {
+    use freefall_client_core::final_gate::RunInterrupt;
+    let (mut c, mut brain, h) = drive_session();
+    let old = RunInterrupt::default();
+    c.final_gate().bind_run(old.clone());
+    brain.say(
+        "computer.commands",
+        json!({"cmds":[cmd("held","hold shift"),cmd("delay","wait 5000"), cmd("late","press a")]}),
+    );
+    c.pump(T).unwrap();
+    brain.expect("computer.command.results");
+    assert!(old.stop());
+    assert!(c.stopped());
+    assert!(
+        !c.final_gate()
+            .check_temporal_and_epoch(None, None, None, false)
+            .is_allowed()
+    );
+    assert!(c.send_confirm_reply("old", true).is_err());
+    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(nack["scope"], "escape");
+    assert_eq!(nack["cmd_ids"], json!(["delay", "late"]));
+    assert_eq!(nack["released"], json!(["shift"]));
+    brain.expect("computer.command.results");
+    assert!(h.held.borrow().is_empty());
+    assert!(c.last_frame_captured_at().is_none());
+    let n = h.posted.borrow().len();
+    brain.say("computer.commands", json!({"cmds":[cmd("late","press a")]}));
+    c.pump(T).unwrap();
+    assert_eq!(h.posted.borrow().len(), n);
+    assert!(brain.idle());
+    c.reset_stopped_for_new_run();
+    assert!(c.stopped());
+    let next = RunInterrupt::default();
+    c.final_gate().bind_run(next.clone());
+    assert!(!old.stop());
+    assert!(!c.stopped());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let result = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id":"fresh","line":"press b","mode":"drive","frame_seq":2}]),
+    );
+    assert_eq!(result[0]["ok"], true, "{result:?}");
+    assert!(h.posted.borrow().len() > n);
+}
+
+#[test]
+fn explicit_task_stop_nacks_even_in_idle_background_and_leaves_audio_alone() {
+    let (mut c, mut brain, _) = session(Mode::Background, true);
+    c.stop_live_task().unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["scope"], "user-input");
+    assert!(brain.idle());
+    assert!(!c.stopped());
+}
+
+#[test]
 fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let batch = json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 60"), cmd("c3", "press a")]});
     let (mut c, mut brain, h) = drive_session();

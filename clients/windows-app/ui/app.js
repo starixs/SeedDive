@@ -187,14 +187,16 @@ function readReply(text,p,finish){
 addEventListener("pagehide",stopSpeech);
 const svg = path => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+path+'"/></svg>';
 $("stop").onclick = () => panel("stop");
-let escapeAt = -1000;
+let escapeAt = -Infinity;
+function resetEscape(){escapeAt=-Infinity;}
 addEventListener("keydown", e=>{
   if(e.key!=="Escape" || e.repeat) return;
   stopSpeech();
   const now=performance.now();
-  if(now-escapeAt<600) panel("stop");
-  else panel("dismiss-ink");
-  escapeAt=now;
+  const stop=now-escapeAt<600;
+  // Consume the pair. The second press cannot start the next task's pair.
+  escapeAt=stop?-Infinity:now;
+  panel(stop?"stop":"dismiss-ink");
 });
 
 function micOptions({micDevice}=prefs()){
@@ -1602,8 +1604,10 @@ function settings(){
   listen("open-history",()=>page(7));
   listen("open-update",()=>{page(6);$("checkUpdate").click();});
   listen("progress",({payload:m})=>{$("service").textContent=m.event==="status"?m.text:"处理中";});
-  listen("cancel",()=>{$("service").textContent="已停止";});
-  addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
+  listen("cancel",()=>{resetEscape();$("service").textContent="已停止";});
+  addEventListener("storage",e=>{
+    if(e.key==="state"){resetEscape();$("service").textContent=e.newValue;}
+  });
   render();page(0);
   voiceCtrl.refresh(true);
   if(p.provider==="raixis")accountAction("whoami");
@@ -1650,7 +1654,7 @@ function island(){
   // WebView2 populates the installed voices asynchronously on first access.
   localVoices();
   if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
-  let busy=false, recording=null, generation=0;
+  let busy=false, recording=null, generation=0, cancelledGeneration=-1;
   const caption=$("caption"), input=$("prompt");
   const pill=caption.closest(".pill");
   let journalId="", paint=0, collapse, draftId="";
@@ -1897,7 +1901,7 @@ function island(){
         mic=null;
       }
       signal?.close();signal=null;
-      voiceSignal("idle");
+      if(live===call)voiceSignal("idle");
     }
     async function attachMicCapture(){
       if(!ctx||ctx.state==="closed"){
@@ -1915,6 +1919,7 @@ function island(){
           if(found?.label)deviceLabel=found.label;
         }catch{}
       }
+      if(!current()||muted)return false;
       const nativeInfo=await Promise.resolve(invoke("native_mic_start",{
         stream:id,
         deviceId:p.micDevice||null,
@@ -2258,7 +2263,11 @@ function island(){
       .catch(()=>{});
     if(open)input.focus();
   }
-  function state(value){busy=value;$("mic").disabled=busy&&!live?.connected;$("keyboard").disabled=busy;localStorage.setItem("state",value?"处理中":"待命");}
+  function state(value){
+    if(busy!==value)resetEscape();
+    busy=value;$("mic").disabled=busy&&!live?.connected;$("keyboard").disabled=busy;
+    localStorage.setItem("state",value?"处理中":"待命");
+  }
   function openInput(){
     if(busy||recording)return;
     edit(true);
@@ -2311,8 +2320,9 @@ function island(){
     }
     await submitTask(text,p,{clearInput:true});
   }
+  const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
-    if(!busy)return;
+    if(!busy||!currentEvent(m))return;
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
     if(live?.connected&&m.event==="step"){
       clearChoices();
@@ -2346,14 +2356,15 @@ function island(){
       :(cur.provider==="raixis"?{...cur,speech:cur.speech==="local"?"local-live":"raixis-live"}:cur);
     await liveCall(livePrefs);
   });
-  listen("confirm_request",({payload:m})=>showConfirm(m));
+  listen("confirm_request",({payload:m})=>{if(currentEvent(m))showConfirm(m);});
   listen("confirm_dismiss",({payload:m})=>clearConfirm(String(m?.confirmId||"")));
   listen("cancel",()=>{
-    generation++;clearChoices();clearConfirm();stopSpeech();
+    resetEscape();cancelledGeneration=++generation;clearChoices();clearConfirm();stopSpeech();
+    clearTimeout(collapse);delete pill.dataset.reply;
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);
-    say("已停止","已执行的操作不会自动撤销");
+    say("已停止","已执行的操作不会撤销，请核对结果");
   });
   addEventListener("storage",e=>{
     if(e.key!==prefKey())return;

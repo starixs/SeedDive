@@ -379,7 +379,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn stopped(&self) -> bool {
-        self.stopped
+        self.stopped || self.final_gate.stopped()
     }
 
     pub fn interrupted(&self) -> bool {
@@ -449,6 +449,7 @@ impl<T: Transport> Client<T> {
     pub fn reset_stopped_for_new_run(&mut self) {
         self.stopped = false;
         self.interrupted = false;
+        self.clear_observations();
         self.arbiter.reset();
         self.queue.clear();
         self.wake = None;
@@ -655,7 +656,16 @@ impl<T: Transport> Client<T> {
         // in the Mac app. A brain started with a token closes a session that
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
-            let text = match self.t.recv(deadline - Instant::now()) {
+            if self.final_gate.stopped() {
+                return Err("input: stopped".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = if self.final_gate.run().is_some() {
+                remaining.min(Duration::from_millis(25))
+            } else {
+                remaining
+            };
+            let text = match self.t.recv(wait) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
@@ -719,6 +729,9 @@ impl<T: Transport> Client<T> {
 
     /// Answer a pending `confirm.request` (used when `ConfirmPolicy::Defer` is active).
     pub fn send_confirm_reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        if approved && self.stopped() {
+            return Err("input: stopped".into());
+        }
         self.send(
             ev::CONFIRM_REPLY,
             &ConfirmReply {
@@ -766,11 +779,62 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &payload)
     }
 
+    /// Reserve a unique envelope for the desktop's independent stop path.
+    /// No command or release is claimed before its outcome is known.
+    pub fn emergency_notice(&mut self) -> impl FnOnce() -> String + Send + use<T> {
+        self.ids += 1;
+        let (id, session, start) = (self.ids, self.session.clone(), self.started);
+        move || {
+            encode(
+                ev::INPUT_NACK,
+                session.as_deref(),
+                start.elapsed().as_secs_f64(),
+                id,
+                &InputNack {
+                    scope: NackScope::Escape,
+                    cmd_ids: vec![],
+                    released: vec![],
+                },
+            )
+        }
+    }
+
     /// Trigger an immediate user-initiated hard stop (same wire path as Esc twice):
     /// releases held input, flushes downlink audio, clears queued commands, and
     /// sends `computer.input.nack(escape)` + cancelled command results.
     pub fn send_user_stop(&mut self) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
         self.stopped = true;
+        self.clear_observations();
+        self.pending.clear();
+        self.halt(NackScope::Escape)
+    }
+
+    /// A deliberate task-only interruption keeps the microphone state intact.
+    pub fn stop_live_task(&mut self) -> Result<(), String> {
+        if self.stopped() {
+            return Ok(());
+        }
+        self.interrupted = true;
+        self.clear_observations();
+        self.halt(NackScope::UserInput)
+    }
+
+    fn clear_observations(&mut self) {
+        self.frames.clear();
+        self.frame_times.clear();
+        self.tables.clear();
+        self.last_open_id = None;
+        self.last_capture_plan = None;
+        self.last_frame_captured_at = None;
+        self.last_action_posted_at = None;
+        self.last_frontmost_wire = None;
+        self.reset_private_state();
+    }
+
+    fn halt(&mut self, scope: NackScope) -> Result<(), String> {
         self.flush_voice();
         let released = self.release_input();
         self.wake = None;
@@ -788,7 +852,7 @@ impl<T: Transport> Client<T> {
             observed: None,
         }));
         let nack = InputNack {
-            scope: NackScope::Escape,
+            scope,
             cmd_ids,
             released,
         };
@@ -829,7 +893,7 @@ impl<T: Transport> Client<T> {
     // A stop can arrive while the socket, capture or accessibility backend is
     // busy. Process it through the usual release and NACK path before sharing.
     pub(crate) fn sharing_stopped(&mut self) -> Result<bool, String> {
-        Ok(self.stopped || self.poll_user()? == Decision::KillAll)
+        Ok(self.stopped() || self.poll_user()? == Decision::KillAll)
     }
 
     pub fn take_action_posted_at(&mut self) -> Option<Instant> {
@@ -1200,6 +1264,15 @@ impl<T: Transport> Client<T> {
         })
     }
 
+    /// Idle persistent sessions have no authority to execute commands.
+    pub fn discard_idle(&mut self) -> Result<(), String> {
+        match self.t.recv(Duration::ZERO)? {
+            None => Ok(()),
+            Some(Incoming::Closed) => Err(closed(self.t.close_reason())),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
@@ -1209,12 +1282,17 @@ impl<T: Transport> Client<T> {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
+        if self.final_gate.stopped() {
+            self.send_user_stop()?;
+            return Ok(None);
+        }
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(bytes)) => {
                 if let Ok((MediaKind::VoiceOut, ts, seq, payload)) = media::decode(&bytes)
                     && !payload.is_empty()
+                    && !self.stopped()
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -1251,6 +1329,9 @@ impl<T: Transport> Client<T> {
                 self.labels.push(l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
+                if self.stopped() {
+                    return Ok(());
+                }
                 if ink.shape == "clear" {
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
@@ -1456,6 +1537,9 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            if self.final_gate.stopped() {
+                return self.send_user_stop();
+            }
             if !self.queue.is_empty() {
                 self.finished.push(result);
                 self.queue.pop_front();
@@ -2323,6 +2407,10 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
+        if self.final_gate.stopped() {
+            self.send_user_stop()?;
+            return Ok(Decision::KillAll);
+        }
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
             None => return Ok(Decision::Ignore),
@@ -2490,40 +2578,19 @@ impl<T: Transport> Client<T> {
         let busy = interrupts
             && (!self.queue.is_empty() || !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty());
         let d = self.arbiter.observe(e, busy);
-        let scope = match d {
-            Decision::Ignore => return Ok(d),
+        match d {
+            Decision::Ignore => {}
             Decision::Interrupt => {
+                // Physical takeover cancels this batch without ending live
+                // capture. Legacy clients may still reference the same frame.
                 self.interrupted = true;
-                NackScope::UserInput
+                if self.final_gate.run().is_some() {
+                    self.clear_observations();
+                }
+                self.halt(NackScope::UserInput)?;
             }
-            Decision::KillAll => {
-                self.stopped = true;
-                NackScope::Escape
-            }
-        };
-        let released = self.release_input();
-        self.flush_voice();
-        self.wake = None;
-        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
-        let at = self.now();
-        self.final_gate.record_interrupt(at, true);
-        if let Some(overlay) = self.b.overlay.as_mut() {
-            overlay.clear();
+            Decision::KillAll => self.send_user_stop()?,
         }
-        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
-            cmd_id: id.clone(),
-            ok: false,
-            at,
-            error: Some("bad_command: interrupted by the user".into()),
-            observed: None,
-        }));
-        let nack = InputNack {
-            scope,
-            cmd_ids,
-            released,
-        };
-        self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
         Ok(d)
     }
 

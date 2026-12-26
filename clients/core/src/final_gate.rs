@@ -10,7 +10,47 @@
 //! 4. High-risk semantic review (`ax_guard` -> `local_ax_guard_cancelled` / `local_ax_guard_timeout`)
 //! 5. `wait` elapsed-credit deduction (`remaining_wait_ms = max(0, wait_ms - round(elapsed_credit_ms))`)
 
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+/// One local task lifetime. A stopped token is never reset, even on a reused
+/// connection. Wire epochs belong to the brain and are checked separately.
+#[derive(Clone, Debug)]
+pub struct RunInterrupt {
+    id: u64,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Default for RunInterrupt {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            stopped: Arc::default(),
+        }
+    }
+}
+
+impl RunInterrupt {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn stop(&self) -> bool {
+        !self.stopped.swap(true, Ordering::AcqRel)
+    }
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+    pub fn check(&self) -> Result<(), String> {
+        if self.stopped() {
+            Err("input: stopped".into())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// Identifies which of the sequential client-side veto gates rejected an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +161,7 @@ impl Default for ActionReviewContext {
 
 #[derive(Default)]
 struct State {
+    run: Option<RunInterrupt>,
     last_interrupt_ts: f64,
     min_accepted_epoch: u64,
     highest_observed_epoch: Option<u64>,
@@ -140,6 +181,23 @@ impl FinalReviewGate {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn bind_run(&self, run: RunInterrupt) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).run = Some(run);
+    }
+
+    pub fn run(&self) -> Option<RunInterrupt> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).run.clone()
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run
+            .as_ref()
+            .is_some_and(RunInterrupt::stopped)
     }
 
     /// Current monotonic interrupt watermark on the session clock.
@@ -323,6 +381,13 @@ fn evaluate_gate1_locked(
     epoch: Option<u64>,
     record_epoch: bool,
 ) -> FinalReviewVerdict {
+    if st.run.as_ref().is_some_and(RunInterrupt::stopped) {
+        return FinalReviewVerdict::Veto {
+            gate: FinalReviewVetoGate::Gate1TemporalEpoch,
+            error: "stale_context".into(),
+            detail: "local_stop",
+        };
+    }
     let mut effective_ts: Option<f64> = None;
     if let Some(ts) = frame_ts {
         if !ts.is_finite() || ts < 0.0 {

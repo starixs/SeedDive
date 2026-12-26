@@ -218,7 +218,21 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.locator("#caption small").isVisible(),false);
    assert.equal(await page.locator("#stop").isVisible(),false);
    assert.deepEqual(await signal(),["none","block"]);
-   await page.evaluate(()=>handlers.cancel());
+   // Stop with an outstanding approval. Neither a delayed confirmation
+   // nor a progress callback may replace the stopped state.
+   await page.evaluate(()=>{
+     window.oldJournal=req.journalId;
+     handlers.confirm_request({payload:{journalId:oldJournal,confirmId:"42:old",summary:"模拟确认",countdownS:10}});
+   });
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),false);
+   await page.evaluate(()=>{
+     handlers.cancel();
+     handlers.confirm_request({payload:{confirmId:"42:old",summary:"过期确认"}});
+     handlers.progress({payload:{event:"answer",text:"过期回调"}});
+     handlers.live({payload:{stream:req.stream,kind:"state",on:true}});
+   });
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden&&el.childElementCount===0),true);
+   assert.match(await page.innerText("#caption"),/已停止/);
    assert.equal(await page.evaluate(()=>track.readyState),"ended");
    assert.deepEqual(await signal(),["none","none"]);
    assert.equal(await page.isDisabled("#mic"),true,"A submitted call still owns the native session");
@@ -239,6 +253,8 @@ const path=require("node:path"),assert=require("node:assert/strict");
      handlers["voice-toggle"]();
    });
    await page.waitForFunction(()=>window.req,null,{timeout:4000});
+   await page.evaluate(()=>handlers.confirm_request({payload:{journalId:oldJournal,confirmId:"42:old",summary:"旧任务"}}));
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),true);
    await page.evaluate(()=>{
      const oldValue=localStorage.prefs;
      localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
@@ -250,6 +266,17 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.evaluate(()=>panels.includes("stop")),true,"second voice-toggle must stop active live call");
    await page.evaluate(()=>{handlers.cancel();finishLive();});
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
+  // A double Escape consumes both presses. A cancellation also clears
+  // a lone first press so a fresh call cannot be stopped by one Escape.
+  const sequence=await page.evaluate(()=>{
+    const start=panels.length;
+    const press=()=>dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+    press();press();press();
+    handlers.cancel();
+    press();press();
+    return panels.slice(start).filter(x=>x==="stop"||x==="dismiss-ink");
+  });
+  assert.deepEqual(sequence,["dismiss-ink","stop","dismiss-ink","dismiss-ink","stop"]);
    assert.deepEqual(errors,[]);
    console.log("PASS",provider,speech,"->",speech==="local-live"?speech:"raixis-live");
    await page.close();
