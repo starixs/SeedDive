@@ -2775,9 +2775,10 @@ public final class ClientSession {
                     let scaledRadius = max(1, (radius * grid.width + base.width - 1) / base.width,
                                            (radius * grid.height + base.height - 1) / base.height)
                     let scaled = grid.width != current.width || grid.height != current.height
+                    let hovered = afterMove && target == point
                     if FinalReviewGate.isROIMutated(
                         source: grid, latest: current, around: location, patchRadius: scaledRadius,
-                        lumaThreshold: scaled || afterMove ? 16 : FrameGate().threshold, allowCaretBlink: true,
+                        lumaThreshold: scaled || hovered ? 16 : FrameGate().threshold, allowCaretBlink: true,
                         allowScaledSameSurface: sameSurface && entries[ref].display == mapping.display
                     ) { return false }
                 }
@@ -3031,6 +3032,7 @@ public final class ClientSession {
         let reviewAct = acting && config.confirmations
         let checkPatch = acting && ["click", "double", "drag", "scroll", "move"].contains(command.verb)
         let clickTargetCommand = acting && (command.verb == "click" || command.verb == "double")
+        let movesBeforePress = clickTargetCommand || (acting && command.verb == "drag")
         let reviewClick = reviewAct && (command.verb == "click" || command.verb == "double")
         let keyChordRisk: String? = {
             guard reviewAct else { return nil }
@@ -3356,7 +3358,7 @@ public final class ClientSession {
                     if backend.postedCount == postedBefore || (validatePatch && !buttonPressedOnce && backend.held.button == nil) {
                         // Discovery itself can outlive the original receiver.
                         if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
-                        let afterMove = clickTargetCommand && backend.postedCount == postedBefore + 1
+                        let afterMove = movesBeforePress && backend.postedCount == postedBefore + 1
                         if !patchIsCurrent(afterMove: afterMove) {
                             self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                             return "stale_target"

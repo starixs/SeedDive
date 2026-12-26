@@ -650,11 +650,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let filter = move.filter { self.snapshotFilter = filter }
                 self.filterGeneration &+= 1
                 self.regionSince = applied
-                self.gate.reset()
-                self.lastSurfaceGrid = nil
-                self.awaitingCruise = false
-                self.tileDiffer.reset()
-                self.cancelPending(resetPacer: true)
+                self.resetSurfaceDiffState()
                 self.movingTo = nil
                 self.moveFailReported = nil
                 self.appliedSamplingFPS = move.appliedFPS
@@ -663,6 +659,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         return true
+    }
+
+    private func resetSurfaceDiffState() {
+        gate.reset()
+        lastSurfaceGrid = nil
+        awaitingCruise = false
+        tileDiffer.reset()
+        cancelPending(resetPacer: true)
     }
 
     /// Follow the target app's windows (moved to another display, moved,
@@ -702,11 +706,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 if error == nil {
                     self.display = next
                     self.regionSince = applied
-                    self.gate.reset()
-                    self.lastSurfaceGrid = nil
-                    self.awaitingCruise = false
-                    self.tileDiffer.reset()
-                    self.cancelPending(resetPacer: true)
+                    self.resetSurfaceDiffState()
                     self.appliedSamplingFPS = configuredFPS
                 }
                 self.regionPending = false

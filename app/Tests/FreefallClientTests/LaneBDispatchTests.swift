@@ -302,7 +302,8 @@ import Testing
         #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == (rows == 4 ? 1 : 0))
     }
 
-    @Test(arguments: [false, true]) func hoverMutationIsCheckedAgainBeforeButtonDown(weakHover: Bool) async throws {
+    @Test(.serialized, arguments: ["click 640 400", "drag 640 400 900 400", "drag 900 400 640 400"], [false, true])
+    func hoverMutationIsCheckedAgainBeforeButtonDown(line: String, weakHover: Bool) async throws {
         final class HoverPoster: EventPoster {
             var sent: [OSEvent.Kind] = []
             var onMove: () -> Void = {}
@@ -320,10 +321,13 @@ import Testing
             guard let s else { return }
             s.history.record(seq: 2, ts: s.clock.now(), changedRect: [640, 400, 15, 5], grid: next, display: area)
         }
-        let result = try await send("click 640 400", to: s)
-        if weakHover {
+        let result = try await send(line, to: s)
+        let hoveringSource = line != "drag 900 400 640 400"
+        if weakHover && hoveringSource {
             #expect(result.ok)
-            #expect(poster.sent == [.mouseMove, .mouseDown, .mouseUp])
+            let buttons = poster.sent.filter { $0 != .mouseDrag && $0 != .sleep }
+            #expect(buttons == [.mouseMove, .mouseDown, .mouseUp])
+            #expect(poster.sent.contains(.mouseDrag) == line.hasPrefix("drag"))
             return
         }
         #expect(result.error == "stale_target")
