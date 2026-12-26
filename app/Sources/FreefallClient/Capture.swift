@@ -1309,8 +1309,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private func emitCommitted(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int],
                                area: DisplayGeometry, captured: Double?, grid: [UInt8],
                                filtered: [UInt8]? = nil, inspect: Bool = false) {
-        // Small surfaces already travel at native resolution in both tiers.
+        // Even a small app region may be tiled for cruise but native for inspect.
+        // A mode switch can also deliver the ordinary stream size before the aligned one.
         let canScale = max(area.widthPt, area.heightPt) * area.scale > Double(options.maxEdge)
+            || frameSize(for: area, skydive: true, maxEdge: nil) != frameSize(for: area, skydive: false, maxEdge: nil)
         let filtered = filtered ?? (canScale ? filteredGrid(pb) : nil)
         guard !canScale || filtered != nil else { return }
         let quality = inspect ? max(options.jpegQuality, options.inspectJPEGQuality) : options.jpegQuality

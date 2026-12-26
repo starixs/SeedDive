@@ -99,6 +99,30 @@ import Testing
         return c
     }
 
+    @Test(arguments: [false, true])
+    func nativeSnapshotAndAlignedCruiseBothSurviveSmallRegion(inspectFirst: Bool) throws {
+        var now = 0.0
+        let box = TraceBox()
+        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        defer { c.stop() }
+        // 80x60 points at 2x. Cruise is lifted to 256x192, inspect stays at 160x120.
+        let cruise = try Self.buffer(fill: Self.grayBGRA(40))
+        let inspect = try Self.buffer(fill: Self.grayBGRA(220), skydive: false)
+        c.queue.sync {
+            if !inspectFirst {
+                c.process(cruise, status: .complete, displayTime: nil, captured: now)
+                now += 0.5
+            }
+            c.process(inspect, status: nil, displayTime: nil, captured: now, fromSnapshot: true, maxEdge: 2048)
+            now += 0.5
+            c.process(cruise, status: .complete, displayTime: nil, captured: now)
+        }
+        let frames = box.frames
+        #expect(frames.map(\.width) == (inspectFirst ? [160, 256] : [256, 160, 256]))
+        #expect(frames.map(\.height) == (inspectFirst ? [120, 192] : [192, 120, 192]))
+        #expect(frames.last?.changedRect?.isEmpty == false)
+    }
+
     @Test func onlySkydiveCruiseUsesAlignedJPEGsEvenAtSameFPS() throws {
         let box = TraceBox()
         let c = Self.makeCapturer(maxFPS: 30, skydive: false, clockNow: { 1 }, box: box)
