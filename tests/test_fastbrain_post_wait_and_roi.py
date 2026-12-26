@@ -22,7 +22,10 @@ from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _
         ("late_paint", "dispatched_check_new_frame", 0.24, 0.42),
         ("digit", "dispatched_check_new_frame", 0.25, 0.50),
         ("unproven", "effect_unknown", 0.95, 1.25),
-        ("flash", "effect_unknown", 0.25, 1.25),
+        ("no_meta_change", "dispatched_check_new_frame", 0.19, 0.42),
+        ("stale_meta_change", "effect_unknown", 0.95, 1.25),
+        ("flash", "effect_unknown", 0.95, 1.25),
+        ("flash_then_paint", "dispatched_check_new_frame", 0.44, 0.70),
     ],
 )
 def test_post_action_observation(monkeypatch, scenario, receipt, earliest, latest):
@@ -41,19 +44,32 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             def deliver():
                 if scenario == "unproven":
                     _push_frame(session, 2, 640, 400, base, ts=at)
-                    frame = _push_frame(session, 3, 640, 400, repaint, ts=at + 0.15)
+                    _push_frame(session, 3, 640, 400, base, ts=at + 0.15).meta.pop("captured")
+                    frame = _push_frame(session, 4, 640, 400, base, ts=at + 0.15)
                     frame.meta.pop("meta_received")
+                elif scenario in ("no_meta_change", "stale_meta_change"):
+                    frame = _push_frame(session, 2, 640, 400, repaint, ts=at + 0.15)
+                    frame.meta.pop("captured")
+                    frame.meta.pop("meta_received")
+                    if scenario == "stale_meta_change":
+                        loop.call_later(0.02, stale_meta, frame)
                 elif scenario == "digit":
                     _push_frame(session, 2, 640, 400, digit, ts=at + 0.15)
                 else:
                     _push_frame(session, 2, 640, 400, base, ts=at + 0.15)
-                    if scenario in ("late_paint", "flash"):
+                    if scenario in ("late_paint", "flash", "flash_then_paint"):
                         loop.call_later(0.10, paint)
+
+            def stale_meta(frame):
+                frame.meta.update(meta_received=True, captured=at)
+                session.ring.notify()
 
             def paint():
                 _push_frame(session, 3, 640, 400, repaint, ts=at + 0.25)
-                if scenario == "flash":
+                if scenario in ("flash", "flash_then_paint"):
                     _push_frame(session, 4, 640, 400, base, ts=at + 0.26)
+                if scenario == "flash_then_paint":
+                    loop.call_later(0.20, lambda: _push_frame(session, 5, 640, 400, repaint, ts=at + 0.45))
 
             loop.call_later(0.15, deliver)
 
@@ -70,6 +86,44 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             elapsed = time.monotonic() - start
             assert result == (receipt, "failed" if receipt == "effect_unknown" else "observe")
             assert earliest <= elapsed < latest
+            assert len(ws.commands) == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_open_waits_for_new_window_after_quiet_frame(monkeypatch):
+    brain_host.as_brain_host(monkeypatch, "macos")
+    notes = _jpeg(640, 400, (240, 240, 240))
+    safari = _jpeg(640, 400, (40, 100, 200))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            observed = {"via": "workspace", "open": "app", "opened_app": "Safari", "opened_bundle": "com.apple.Safari"}
+            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": observed})
+            loop.call_later(0.15, lambda: _push_frame(session, 2, 640, 400, notes, ts=at + 0.15))
+            loop.call_later(
+                0.45, lambda: session.state.update(frontmost_app="Safari", frontmost_bundle="com.apple.Safari")
+            )
+            loop.call_later(0.50, lambda: _push_frame(session, 3, 640, 400, safari, ts=at + 0.50))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws)
+        session.state.update(frontmost_app="Notes", frontmost_bundle="com.apple.Notes")
+        holder.append(session)
+        agent = session.live = QwenDirectLiveAgent(session, adapter=_ScriptedAdapter([]), heartbeat_s=1.0)
+        evidence = []
+        monkeypatch.setattr(agent, "_trace", lambda kind, **data: evidence.append(data.get("evidence_seq")))
+        try:
+            raw = _push_frame(session, 1, 640, 400, notes)
+            result = await agent._dispatch_dsl(parse_dsl_line("open Safari"), raw, time.monotonic())
+            assert result == ("dispatched_check_new_frame", "observe")
+            assert evidence[-1] == 3
             assert len(ws.commands) == 1
         finally:
             await agent.close()

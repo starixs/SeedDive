@@ -26,7 +26,7 @@ from ..act.keys import parse_combo
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
-from ..capture.ring import shows_after
+from ..capture.ring import META_GRACE_S, shows_after
 from ..commands import Command, MUTATING, parse_line, quote
 from ..platforms import resolve_platform
 from ..config import (
@@ -5003,7 +5003,8 @@ class QwenDirectLiveAgent:
                     if loop.time() >= deadline:
                         break
             else:
-                obs_deadline = acknowledged_at + self.heartbeat_s
+                full_obs_deadline = acknowledged_at + self.heartbeat_s
+                obs_deadline = full_obs_deadline
 
                 def click_change(candidate: Frame) -> tuple[bool, bool]:
                     if parsed.verb not in ("click", "double"):
@@ -5034,16 +5035,33 @@ class QwenDirectLiveAgent:
 
                 async def next_observation(seq: int) -> Frame | None:
                     remaining = max(0.0, obs_deadline - self.s.clock.now())
-                    if step.client_at is not None:
-                        return await self.s.ring.wait_for(
-                            lambda f: f.seq > seq and is_proven_post_action_frame(f), remaining
-                        )
-                    # Legacy clients can only establish a change by arrival time.
-                    if seq == raw_frame.seq:
+                    # Without a client clock, only a change can advance observation.
+                    if step.client_at is None and seq == raw_frame.seq:
                         return await self.s.ring.wait_change_after(acknowledged_at, remaining)
-                    return await self.s.ring.wait_for(
-                        lambda f: f.seq > seq and f.changed and f.t > acknowledged_at, remaining
-                    )
+
+                    loop = asyncio.get_running_loop()
+                    grace: dict[int, asyncio.TimerHandle] = {}
+
+                    def ready(f: Frame) -> bool:
+                        if f.seq <= seq:
+                            return False
+                        if not f.changed:
+                            return is_proven_post_action_frame(f)
+                        if not shows_after(f, acknowledged_at, step.client_at):
+                            return False
+                        # Match FrameRing.wait_change_after while also watching for
+                        # quiet frames. A late capture timestamp overrides arrival.
+                        if step.client_at is None or "captured" in f.meta or f.meta.get("meta_received"):
+                            return True
+                        if f.seq not in grace:
+                            grace[f.seq] = loop.call_later(META_GRACE_S, self.s.ring.notify)
+                        return loop.time() >= grace[f.seq].when()
+
+                    try:
+                        return await self.s.ring.wait_for(ready, remaining)
+                    finally:
+                        for timer in grace.values():
+                            timer.cancel()
 
                 # A quiet capture proves liveness, not success. Give it and
                 # small off-target paints one shared window for a late redraw.
@@ -5056,6 +5074,7 @@ class QwenDirectLiveAgent:
                         latest = self.s.ring.newest()
                         if latest is not None and latest.jpeg == raw_frame.jpeg:
                             saw_reverted_flash = True
+                            obs_deadline = full_obs_deadline
                             fallback_changed = None
                             seq = latest.seq
                             continue
@@ -5067,7 +5086,7 @@ class QwenDirectLiveAgent:
                             fallback_changed = None
                             continue
                         fallback_changed = candidate
-                    elif step.after_click is not None or saw_reverted_flash:
+                    elif parsed.verb == "open" or step.after_click is not None or saw_reverted_flash:
                         continue
                     obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_LATE_PAINT_S)
                 if changed is None and fallback_changed is not None:
