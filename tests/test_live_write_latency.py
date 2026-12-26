@@ -1,0 +1,361 @@
+"""Control the slow path directly. The 25-frame wall-clock contract remains a separate test."""
+
+import asyncio
+import os
+import threading
+import urllib.request
+from types import SimpleNamespace
+
+import pytest
+
+import freefall.redact as redaction
+from freefall.config import Config
+from freefall.server.session import Session
+from test_lane_c_readonly_and_memory import _frame, _new_hosted_agent, _RecordingWS, _table_counts
+
+
+def _agent(tmp_path):
+    ws = _RecordingWS()
+    session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+    session.owner = True
+    session.memory = "offline"
+    session.platform = "macos"
+    session.live = _new_hosted_agent(session)
+    return session.live
+
+
+def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    loop_thread = threading.get_ident()
+    lookups = []
+    active = False
+    password = "synthetic-proxy-pass"
+
+    def settings():
+        lookups.append((threading.get_ident() == loop_thread, active))
+        return {"https": "http://demo:" + password + "@localhost:8000"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", settings)
+
+    async def run():
+        nonlocal active
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+            for i in range(25):
+                active = True
+                turn = ctx.start_turn(user_text=f"step {i} {password}", frame=None)
+                ctx.queue_turn(turn, f"click {i} 10", "ok")
+                ctx.queue_note(f"step {i} {password}")
+                active = False
+                assert password not in turn.user_text
+                assert password not in ctx._live_notes
+                await asyncio.sleep(0)
+            await ctx.writes.join()
+            assert agent.stats["write_failures"] == 0
+            assert ctx.compactions >= 2
+            assert lookups.count((True, True)) == 0
+            assert any(not on_loop for on_loop, _ in lookups)
+        finally:
+            await agent.close()
+        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["history_items"] == 25
+
+    asyncio.run(run())
+
+
+def test_live_redaction_refreshes_credentials_and_keeps_producer_and_writer_independent(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    os_password = "system-pass-alpha"
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://demo:" + os_password + "@localhost"})
+
+    async def run():
+        nonlocal os_password
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+            # Rotation in the same task, without yielding or changing the number of env names.
+            for index, suffix in enumerate(["alpha", "beta"], 1):
+                api_value = "fixture-rotating-" + suffix
+                raw = "fixture/" + suffix
+                encoded = raw.replace("/", "%2F")
+                monkeypatch.setenv("TEST_WRITE_API_KEY", " '" + api_value + "' ")
+                monkeypatch.setenv("https_proxy", "http://demo:" + encoded + "@localhost")
+                text = f"fixture {os_password} {api_value} {raw} {encoded}"
+                ctx.queue_goal(text, "active")
+                rec = ctx.start_turn(user_text=text, frame=None)
+                ctx.queue_turn(rec, text, text)
+                ctx.queue_note(text)
+                ctx.remember_action(text, text)
+                ctx.queue_failure("click", text, text)
+                state = [rec.user_text, rec.assistant_text, rec.receipt, ctx._live_notes, ctx.checkpoint_payload()]
+                for secret in (api_value, raw, encoded, os_password):
+                    assert all(secret not in field for field in state)
+                assert all("[redacted]" in field for field in state)
+                assert rec.step_id == index
+
+            monkeypatch.delenv("TEST_WRITE_API_KEY")
+            monkeypatch.delenv("https_proxy")
+            safe = "fixture-rotating-beta"
+            assert ctx._memory_scrubber()(safe) == safe
+            os_password = "system-pass-next"
+            await agent._prepare_memory_redaction()
+            ctx.queue_note(os_password)
+            assert os_password not in ctx._live_notes
+
+            # A write already queued must also honor a secret registered before
+            # persistence, independently of the producer's earlier snapshot.
+            fresh = "newly-configured-secret"
+            rec = ctx.start_turn(user_text=fresh, frame=None)
+            ctx.queue_turn(rec, "click 5 6", "ok")
+            monkeypatch.setenv("TEST_WRITE_API_KEY", fresh)
+            await ctx.writes.join()
+            assert agent.stats["write_failures"] == 0
+            history = ctx.store.list_history(prefix=ctx._prefix)
+            assert len(history) == 3
+            assert fresh not in str(history)
+        finally:
+            await agent.close()
+        assert ctx._proxy_snapshot is None
+
+    asyncio.run(run())
+
+
+def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop_thread = threading.get_ident()
+
+        def blocked_settings():
+            if threading.get_ident() == loop_thread:
+                raise AssertionError("OS proxy lookup must run off the event loop")
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(5)
+            return {"https": "http://demo:discard-this-fixture@localhost"}
+
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(urllib.request, "getproxies", blocked_settings)
+                task = asyncio.create_task(agent._prepare_memory_redaction())
+                try:
+                    async with asyncio.timeout(5):
+                        await entered.wait()
+                    agent.context.revoke_all(writer_active=True)
+                finally:
+                    release.set()
+                    await task
+                assert agent.context._proxy_snapshot is None
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoke_on_ack", [False, True])
+def test_first_typed_local_action_does_not_query_proxies_before_dispatch_or_on_loop(
+    tmp_path, monkeypatch, revoke_on_ack
+):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        session = agent.s
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.state["frontmost_app"] = "Safari"
+        session.ring.push(_frame())
+        loop_thread = threading.get_ident()
+        events = []
+
+        async def dispatch(lines, *, step):
+            events.append("dispatch")
+            step.sent = True
+            step.acknowledged_at = 1.0
+            if revoke_on_ack:
+                agent.context.revoke_all(writer_active=True)
+            return ["ok"]
+
+        def lookup():
+            events.append("loop" if threading.get_ident() == loop_thread else "worker")
+            return {}
+
+        monkeypatch.setattr(session, "live_act", dispatch)
+        monkeypatch.setattr(urllib.request, "getproxies", lookup)
+        try:
+            await agent.run_text_once("往下滑")
+            assert agent.stats["local_fast_lane_hits"] == 1
+            if revoke_on_ack:
+                assert not agent.context._live_actions
+                assert agent.context._proxy_snapshot is None
+                assert events == ["dispatch"]
+            else:
+                assert len(agent.context._live_actions) == 1
+                assert events == ["dispatch", "worker"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_late_transcript_uses_live_scrubber(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    password = "synthetic-transcript-secret"
+    on_loop = []
+    owner = threading.get_ident()
+
+    def lookup():
+        if threading.get_ident() == owner:
+            on_loop.append(True)
+        return {"https": "http://demo:" + password + "@localhost"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", lookup)
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        try:
+            ctx = agent.context
+            turn = ctx.start_turn(user_text="original", frame=None)
+            on_loop.clear()
+            ctx.append_turn_user_text(f"transcript {password}")
+            assert password not in turn.user_text
+            assert "transcript [redacted]" in turn.user_text
+            assert not on_loop
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_reuse_name_classification_but_reread_values_and_notice_same_size_changes(monkeypatch):
+    """Repeated writes can share name matching, never a credential value."""
+    scans = []
+
+    class Name(str):
+        def upper(self):
+            scans.append(str(self))
+            return super().upper()
+
+    name = Name("LIVE_WRITE_FIXTURE_KEY")
+    other = Name("LIVE_WRITE_CUSTOM_NAME")
+    env = {name: "original-value", other: "custom-value"}
+    monkeypatch.setattr(redaction, "os", SimpleNamespace(environ=env, name=os.name))
+    monkeypatch.setattr(redaction, "_extra_envs", set())
+
+    def scrub(text):
+        return redaction.batch_redactor(proxy_snapshot=())(text)
+
+    assert scrub("original-value custom-value") == "[redacted] custom-value"
+    first = len(scans)
+    env[name] = "rotated-value"
+    assert scrub("original-value rotated-value") == "original-value [redacted]"
+    assert len(scans) == first
+    del env[name]
+    env[Name("live_write_fixture_token")] = "another-value"
+    assert scrub("rotated-value another-value") == "rotated-value [redacted]"
+    redaction.remember_env(other)
+    assert scrub("custom-value") == "[redacted]"
+
+
+def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, monkeypatch):
+    """A queued store operation must not jump ahead of an already-ready callback."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        loop = asyncio.get_running_loop()
+        events = []
+        persist = ctx.persist
+
+        async def track(*args):
+            events.append("start")
+            await persist(*args)
+            loop.call_soon(events.append, "ready")
+
+        try:
+            monkeypatch.setattr(ctx, "persist", track)
+            ctx.queue_note("first")
+            ctx.queue_note("second")
+            await ctx.writes.join()
+            assert agent.stats["write_failures"] == 0
+            assert events == ["start", "ready", "start", "ready"]
+            notes = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert notes.index("first") < notes.index("second")
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_close_consumes_completed_writes_before_discard_callback(monkeypatch):
+    """Bound the reproducer even when awaiting an already-done task never yields."""
+
+    async def run():
+        session = Session(Config(stt="none"), _RecordingWS())
+        writer = asyncio.create_task(asyncio.sleep(0))
+        await writer
+        real_gather = asyncio.gather
+        seen = 0
+
+        def track(*tasks, **kwargs):
+            nonlocal seen
+            if writer in tasks:
+                seen += 1
+                assert seen == 1, "close is spinning on a completed write"
+            return real_gather(*tasks, **kwargs)
+
+        async def on_retire():
+            session._live_writes.add(writer)
+            writer.add_done_callback(session._live_writes.discard)
+
+        monkeypatch.setattr(session, "_close_qwen_text_agent", on_retire)
+        monkeypatch.setattr(asyncio, "gather", track)
+        await session.close()
+        assert not session._live_writes
+
+    asyncio.run(run())
+
+
+def test_close_drains_new_write_registered_during_previous_write():
+    async def run():
+        session = Session(Config(stt="none"), _RecordingWS())
+        started = asyncio.Event()
+        release = asyncio.Event()
+        results = []
+
+        async def second():
+            started.set()
+            await release.wait()
+            results.append("second")
+
+        async def first():
+            await asyncio.sleep(0)
+            results.append("first")
+            task = asyncio.create_task(second())
+            session._live_writes.add(task)
+            task.add_done_callback(session._live_writes.discard)
+
+        task = asyncio.create_task(first())
+        session._live_writes.add(task)
+        task.add_done_callback(session._live_writes.discard)
+        closing = asyncio.create_task(session.close())
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+            assert not closing.done()
+        finally:
+            release.set()
+            await closing
+        assert results == ["first", "second"]
+        assert not session._live_writes
+
+    asyncio.run(run())

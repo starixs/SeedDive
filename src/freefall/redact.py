@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from functools import lru_cache
 
 MARK = "[redacted]"
 
@@ -135,21 +136,40 @@ def remember_env(name: str) -> None:
         _extra_envs.add(name)
 
 
-def _secret_env_names() -> set[str]:
+@lru_cache(maxsize=1)
+def _credential_names(names: tuple[str, ...], registered: frozenset[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Only classify names. A rename or a new custom registration invalidates the match."""
+    if os.name == "nt":
+        registered = frozenset(n.upper() for n in registered)
+    keys, proxies = [], []
+    for name in names:
+        upper = name.upper()
+        if name in registered or upper.endswith(_SECRET_SUFFIXES):
+            keys.append(name)
+        if upper.endswith("_PROXY"):
+            proxies.append(name)
+    return tuple(keys), tuple(proxies)
+
+
+def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     from .config import DEFAULT_KEY_ENVS
 
-    names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
-    names |= {k for k in os.environ if k.upper().endswith(_SECRET_SUFFIXES)}
-    return names
+    registered = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
+    keys, proxies = _credential_names(tuple(os.environ), frozenset(registered))
+    # A key or URL can rotate without any change to its name. The cache
+    # must never retain its value, even between writes in the same frame.
+    values = {os.environ.get(name, "") for name in keys}
+    if proxy_urls is not None:
+        proxy_urls.extend(os.environ.get(name, "") for name in proxies)
+    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
+    values |= {value.strip() for value in values}
+    values |= {value.strip(_PASTE_EDGES) for value in values}
+    return {v for v in values if len(v) >= _MIN_SECRET_LEN}
 
 
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
-    values = {os.environ.get(n, "") for n in _secret_env_names()}
-    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
-    values |= {value.strip() for value in values}
-    values |= {value.strip(_PASTE_EDGES) for value in values}
-    return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
+    return sorted(_environment_values(), key=len, reverse=True)
 
 
 def proxy_passwords() -> list[str]:
@@ -157,21 +177,26 @@ def proxy_passwords() -> list[str]:
     else the macOS system setting), raw and percent-decoded, so an error that
     quotes one outside a URL is still scrubbed."""
     import urllib.request
-    from urllib.parse import unquote, urlsplit
 
     try:
         proxies = urllib.request.getproxies()
     except Exception:
         return []
+    return sorted(_proxy_passwords_from(proxies.values()))
+
+
+def _proxy_passwords_from(urls: Iterable[str]) -> set[str]:
+    from urllib.parse import unquote, urlsplit
+
     out: set[str] = set()
-    for url in proxies.values():
+    for url in urls:
         try:
             password = urlsplit(url if "://" in url else f"//{url}").password
         except ValueError:
             continue
         if password:
             out |= {password, unquote(password)}
-    return sorted(out)
+    return out
 
 
 def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
@@ -182,7 +207,9 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     return batch_redactor(extra)(text)
 
 
-def batch_redactor(extra: tuple[str, ...] | list[str] = ()) -> Callable[[str], str]:
+def batch_redactor(
+    extra: tuple[str, ...] | list[str] = (), *, proxy_snapshot: tuple[str, ...] | None = None
+) -> Callable[[str], str]:
     """Take one environment/proxy snapshot for a synchronous group of related fields.
 
     Keep the returned function local to one operation. New turns and concurrent
@@ -190,10 +217,18 @@ def batch_redactor(extra: tuple[str, ...] | list[str] = ()) -> Callable[[str], s
     """
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
-    candidates = (*proxy_passwords(), *extra)
-    values = sorted(
-        {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
-    )
+    if proxy_snapshot is None:
+        secrets = _environment_values()
+        proxies = proxy_passwords()
+    else:
+        # Live producers already sampled OS proxy settings off the event
+        # loop. Read the mutable environment once on every call, including
+        # credentials added or rotated since that sample.
+        urls: list[str] = []
+        secrets = _environment_values(urls)
+        proxies = [*proxy_snapshot, *_proxy_passwords_from(urls)]
+    secrets.update(v for v in (*proxies, *extra) if v and len(v) >= _MIN_SECRET_LEN)
+    values = sorted(secrets, key=len, reverse=True)
 
     def scrub(text: str) -> str:
         text = text[:MAX_SCAN]

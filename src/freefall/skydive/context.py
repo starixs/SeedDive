@@ -1860,7 +1860,7 @@ class ContextManager:
         persist: bool = True,
     ) -> Literal["new_goal", "steering", "correction"]:
         """Classify and record user intent without letting mid-task steering erase PrimaryGoal."""
-        cleaned = redact_memory_text((text or "").strip(), limit=600)
+        cleaned = redact_memory_text((text or "").strip(), limit=600, scrub=self._memory_scrubber())
         if not cleaned:
             return "steering" if self.active_primary_goal_text else "new_goal"
         sid = self._step_counter if step_id is None else step_id
@@ -1923,9 +1923,10 @@ class ContextManager:
         self._durable_rev += 1
 
     def remember_action(self, line: str, receipt: str) -> None:
-        safe_line = sanitize_memory_text(line, redact_type_lines=self._current_turn_sensitive())
-        safe_line = sanitize_action_for_memory(safe_line)
-        safe_receipt = redact_memory_text(receipt, limit=64)
+        scrub = self._memory_scrubber()
+        safe_line = sanitize_memory_text(line, redact_type_lines=self._current_turn_sensitive(), scrub=scrub)
+        safe_line = sanitize_action_for_memory(safe_line, scrub=scrub)
+        safe_receipt = redact_memory_text(receipt, limit=64, scrub=scrub)
         if not safe_line:
             return
         self._live_actions.append(f"[step {self.step_count}] {safe_line[:120]} -> {safe_receipt[:64]}")
@@ -1948,11 +1949,12 @@ class ContextManager:
         avoid_radius_px: int = 16,
         persist: bool = True,
     ) -> FailureRecord:
+        scrub = self._memory_scrubber()
         rec = FailureRecord(
             step_id=self.step_count,
             verb=verb,
-            raw=sanitize_action_for_memory(raw) or verb,
-            reason=redact_memory_text(reason, limit=80),
+            raw=sanitize_action_for_memory(raw, scrub=scrub) or verb,
+            reason=redact_memory_text(reason, limit=80, scrub=scrub),
             x_norm=x_norm,
             y_norm=y_norm,
             x_px=x_px,
@@ -2069,6 +2071,9 @@ class ContextManager:
             return "actions:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
         return "frames"
 
+    def _memory_scrubber(self) -> Callable[[str], str]:
+        return _redact_secrets
+
     def _record_goal(
         self,
         step_id: int,
@@ -2077,7 +2082,7 @@ class ContextManager:
         audio_wav: bytes | None = None,
         append_text: bool = False,
     ) -> None:
-        cleaned = sanitize_memory_text(user_text.strip())
+        cleaned = sanitize_memory_text(user_text.strip(), scrub=self._memory_scrubber()) if user_text else ""
         if not cleaned and not audio_wav:
             return
         if self._goal is not None and self._goal[0] == step_id:
@@ -2168,7 +2173,7 @@ class ContextManager:
     def append_turn_user_text(self, text: str) -> None:
         """Append late-arriving text (e.g. ASR transcript) onto the current open turn."""
         if self._window_turns and text:
-            safe = sanitize_memory_text(text)
+            safe = sanitize_memory_text(text, scrub=self._memory_scrubber())
             cur = self._window_turns[-1]
             cur.user_text = f"{cur.user_text}\n{safe}" if cur.user_text else safe
             self._record_goal(cur.step_id, user_text=safe, append_text=True)

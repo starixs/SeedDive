@@ -40,7 +40,7 @@ from ..config import (
     split_spec,
 )
 from ..providers.base import ProviderError
-from freefall.redact import batch_redactor, error_text, redact_provider_text
+from freefall.redact import batch_redactor, error_text, proxy_passwords, redact_provider_text
 from ..skydive.adapters.base import ModelSessionAdapter
 from ..skydive.adapters.qwen_realtime import (
     QwenRealtimeAdapter,
@@ -386,6 +386,7 @@ class _LiveContext(ContextManager):
         self._voice_goal = ""
         self._rev = 0
         self._revoke_rev = 0
+        self._proxy_snapshot: tuple[str, ...] | None = None
         self._purge_on_exit_prefix: str | None = None
 
     previewing = False
@@ -410,6 +411,11 @@ class _LiveContext(ContextManager):
 
     def enable_persistence(self) -> None:
         self._persistence_enabled = True
+
+    def _memory_scrubber(self) -> Callable[[str], str]:
+        # Only OS discovery is prepared ahead of time. No turn text or API
+        # keys are cached. The disk writer still performs its own fresh pass.
+        return batch_redactor(proxy_snapshot=self._proxy_snapshot)
 
     def _can_write_store(self, generation: int | None) -> bool:
         if generation is not None and generation != self._rev:
@@ -436,7 +442,7 @@ class _LiveContext(ContextManager):
         if generation is not None and generation != self._rev:
             return
         sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
-        scrub = batch_redactor()
+        scrub = self._memory_scrubber()
         turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
         turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
         turn.receipt = sanitize_memory_text(receipt, scrub=scrub)
@@ -454,7 +460,7 @@ class _LiveContext(ContextManager):
     def queue_note(self, text: str, *, generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
-        safe = redact_memory_text(text, limit=400)
+        safe = redact_memory_text(text, limit=400, scrub=self._memory_scrubber())
         if not safe:
             return
         note = f"[step {self.step_count}] {safe}"
@@ -469,7 +475,7 @@ class _LiveContext(ContextManager):
     def queue_goal(self, title: str, status: str, *, source: str = "voice", generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
-        safe_title = redact_memory_text(title, limit=600)
+        safe_title = redact_memory_text(title, limit=600, scrub=self._memory_scrubber())
         if not safe_title:
             return
         self._live_tasks.pop("voice_goal", None)
@@ -570,6 +576,7 @@ class _LiveContext(ContextManager):
         """Invalidate queued writes, clear RAM state, and purge all 4 SQLite tables for this scope."""
         self._rev += 1
         self._revoke_rev += 1
+        self._proxy_snapshot = None
         self._voice_goal = ""
         self._pending.clear()
         shutdown_pending = False
@@ -605,7 +612,7 @@ class _LiveContext(ContextManager):
         # Mirror compaction summaries directly into `_compacted_summary` while sharing
         # ContextManager._format_snapshot so Active goal is preserved across rollovers.
         if summary:
-            safe_summary = sanitize_memory_text(summary)
+            safe_summary = sanitize_memory_text(summary, scrub=self._memory_scrubber())
             self._compacted_summary = compact_lines_budget(
                 f"{self._compacted_summary}\n{safe_summary}".strip(), max_chars=1200
             )
@@ -1209,8 +1216,19 @@ class QwenDirectLiveAgent:
         except RuntimeError:
             self._idle_timer = None
 
+    async def _prepare_memory_redaction(self) -> None:
+        # urllib may consult macOS SystemConfiguration. That synchronous
+        # call can block the loop between a frame and its queued writes.
+        revision = self.context.revoke_generation
+        passwords = await asyncio.to_thread(proxy_passwords)
+        if not self._closed and revision == self.context.revoke_generation:
+            self.context._proxy_snapshot = tuple(passwords)
+
     async def start(self) -> None:
         try:
+            await self._prepare_memory_redaction()
+            if self._closed:
+                return
             self.context.system_prompt = self._build_system_prompt(mark_synced=True)
             if self._record_replay:
                 self.replay = await asyncio.to_thread(
@@ -1282,6 +1300,7 @@ class QwenDirectLiveAgent:
             pending_writes.add(writer)
             writer.add_done_callback(pending_writes.discard)
         self._closed = True
+        self.context._proxy_snapshot = None
         stopping = self.cancel_tools()
         if self._revoke_close_task is not None and not self._revoke_close_task.done():
             stopping.append(self._revoke_close_task)
@@ -1377,6 +1396,11 @@ class QwenDirectLiveAgent:
                                 )
                 finally:
                     self._write_queue.task_done()
+                if not self._write_queue.empty():
+                    # Queue.get() does not suspend with a backlog. Service
+                    # ready input and cancellation callbacks before handing
+                    # the next write to the worker, including after stale writes.
+                    await asyncio.sleep(0)
             while self.context._purge_on_exit_prefix is not None:
                 pending_prefix = self.context._purge_on_exit_prefix
                 self.context._purge_on_exit_prefix = None
@@ -1786,6 +1810,7 @@ class QwenDirectLiveAgent:
     def revoke_memory(self) -> None:
         """Clear hot window, queued turns, session memory state, SQLite 4 tables, and active WS goal."""
         self._memory_revoked = True
+        self.context._proxy_snapshot = None
         if self.duplex:
             self.duplex.reset(preserve_goal=False)
         self._cancel_idle_timer()
@@ -2147,6 +2172,7 @@ class QwenDirectLiveAgent:
                     self.stats["roi_blocks"] += 1
                     return False
 
+        memory_revision = self.context.revoke_generation
         # Retire pre-streamed audio via LazyTransport ONLY after fast-lane has confirmed takeover.
         if prestreamed_audio:
             await self._retire_prestreamed_audio("local_fast_lane")
@@ -2253,6 +2279,14 @@ class QwenDirectLiveAgent:
             self.stats["local_fast_lane_hits"] += 1
             self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
             self._unconfirmed = ""
+            # The first typed command may bypass start(). Prepare its
+            # memory only after dispatch, without reattaching a revoked turn.
+            if self._closed or self.context.revoke_generation != memory_revision:
+                return True
+            if self.context._proxy_snapshot is None:
+                await self._prepare_memory_redaction()
+                if self._closed or self.context.revoke_generation != memory_revision:
+                    return True
             # Record action in ContextManager so subsequent cloud turns remain coherent.
             for line in planned.lines:
                 self.context.remember_action(line, "ok")
@@ -3027,6 +3061,12 @@ class QwenDirectLiveAgent:
                 self._busy = False
                 self._arm_idle_disconnect()
                 return
+        # Include typed turns that never call start(). Sampling belongs
+        # before recording the goal, but not on the local fast path.
+        await self._prepare_memory_redaction()
+        if self._closed or self._cancel_event.is_set() or self.context.revoke_generation != turn_revoke_gen:
+            self._busy = False
+            return
         if display_readonly:
             pending_text = f"{_READONLY_DISPLAY_HINT}\n{pending_text}".rstrip()
         elif readonly_intent:
