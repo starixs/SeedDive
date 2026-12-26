@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -98,6 +99,126 @@ def test_failed_corrupt_purge_is_not_reported_as_complete(tmp_path, monkeypatch)
 
     session._purge_managed_fastbrain_db()
     assert not session._pending_fastbrain_purge and not path.exists()
+
+
+@pytest.mark.parametrize("case", ["missing", "empty", "one-byte", "damaged", "root-pages", "unrelated"])
+def test_open_keeps_committed_wal_for_the_matching_checkpoint(tmp_path, case):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    seed = tmp_path / "seed.sqlite"
+    with closing(ColdMemoryStore(seed)) as store:
+        store.db.execute("PRAGMA wal_autocheckpoint=0")
+        store.db.execute("INSERT INTO files(path, content, updated_at) VALUES ('note', 'retained', 1)")
+        store.db.commit()
+        assert store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        page = store.db.execute("PRAGMA page_size").fetchone()[0]
+        original = seed.read_bytes()
+        store.db.execute("INSERT INTO tasks(task_id, title, status, updated_at) VALUES ('t', 'test', 'active', 2)")
+        store.db.commit()
+        assert seed.read_bytes() == original
+        journal = (tmp_path / "seed.sqlite-wal").read_bytes()
+        assert journal
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    wal = tmp_path / (MANAGED_DB_FILENAME + "-wal")
+    if case == "unrelated":
+        with closing(sqlite3.connect(path)) as other:
+            other.execute("PRAGMA journal_mode=WAL")
+    elif case != "missing":
+        size = {"empty": 0, "one-byte": 1, "damaged": 64, "root-pages": page}[case]
+        path.write_bytes(original[:size])
+    before = path.read_bytes() if path.exists() else None
+    wal.write_bytes(journal)
+    with pytest.raises((OSError, sqlite3.DatabaseError)):
+        with closing(open_managed_cold_store(path, encrypt=False)):
+            pass
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert wal.read_bytes() == journal
+
+    path.write_bytes(original)
+    with closing(open_managed_cold_store(path, encrypt=False)) as recovered:
+        assert recovered.db.execute("SELECT content FROM files").fetchall() == [("retained",)]
+        assert recovered.db.execute("SELECT task_id FROM tasks").fetchall() == [("t",)]
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_sidecar_replaced_during_failed_open_is_not_removed(tmp_path, monkeypatch, suffix):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    sidecar = tmp_path / (MANAGED_DB_FILENAME + suffix)
+    path.write_bytes(b"previous database")
+    sidecar.touch()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new sidecar")
+
+    def fail(*args, **kwargs):
+        if replacement.exists():
+            replacement.replace(sidecar)
+        error = sqlite3.DatabaseError("synthetic bad database")
+        error.sqlite_errorcode = sqlite3.SQLITE_NOTADB
+        raise error
+
+    monkeypatch.setattr(ColdMemoryStore, "__init__", fail)
+    with pytest.raises(sqlite3.DatabaseError):
+        open_managed_cold_store(path, encrypt=False)
+    assert path.exists() and sidecar.exists()
+    assert path.read_bytes() == b"previous database" and sidecar.read_bytes() == b"new sidecar"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_clear_retries_orphaned_sidecars_without_ordinary_open(tmp_path, monkeypatch, suffix):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    sidecar = tmp_path / (MANAGED_DB_FILENAME + suffix)
+    sidecar.write_bytes(b"interrupted clear")
+    s = Session(Config(stt="none", data_dir=str(tmp_path)), _FakeWS())
+    s.owner = True
+    unlink = type(path).unlink
+
+    def busy(candidate, *args, **kwargs):
+        if candidate == sidecar:
+            raise PermissionError("file in use")
+        return unlink(candidate, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(type(path), "unlink", busy)
+            s._purge_managed_fastbrain_db()
+            assert s._pending_fastbrain_purge and sidecar.exists()
+        with pytest.raises(OSError):
+            with closing(open_managed_cold_store(path, encrypt=False)):
+                pass
+        assert not path.exists() and sidecar.read_bytes() == b"interrupted clear"
+        s._purge_managed_fastbrain_db()
+        assert not s._pending_fastbrain_purge and not path.exists()
+        assert not sidecar.exists()
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_CORRUPT_INDEX, sqlite3.SQLITE_CORRUPT_VTAB])
+def test_limited_corruption_does_not_discard_the_store(tmp_path, monkeypatch, code):
+    from freefall.skydive.memory_policy import open_managed_cold_store
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    with closing(ColdMemoryStore(path)) as store:
+        store.write_file("note", "keep")
+    before = path.read_bytes()
+
+    def unavailable(*args, **kwargs):
+        error = sqlite3.DatabaseError("synthetic error")
+        error.sqlite_errorcode = code
+        raise error
+
+    with monkeypatch.context() as m:
+        m.setattr(ColdMemoryStore, "_init_schema", unavailable)
+        with pytest.raises(sqlite3.DatabaseError):
+            open_managed_cold_store(path, encrypt=False)
+    assert path.read_bytes() == before
+    with closing(ColdMemoryStore(path)) as store:
+        assert store.read_file("note") == "keep"
 
 
 def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):

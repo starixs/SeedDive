@@ -204,7 +204,8 @@ def _scroll_displaced(before: bytes | None, after: bytes | None, delta: tuple[in
     if (dy if vertical else dx) < 0:
         a, b = b, a
     length = TILE_GRID_ROWS if vertical else TILE_GRID_COLS
-    error = sum(abs(x - y) for x, y in zip(a, b))
+    errors = [abs(x - y) for x, y in zip(a, b)]
+    error = sum(errors)
     if not error:
         return False
     # Require at least half the viewport to overlap and a twofold reduction
@@ -213,7 +214,13 @@ def _scroll_displaced(before: bytes | None, after: bytes | None, delta: tuple[in
     for shift in range(1, length // 2 + 1):
         shifted = sum(abs(x - y) for x, y in zip(a[shift:], b))
         if 2 * shifted * length <= error * (length - shift):
-            return True
+            # Cropping away a bar can leave identical blank strips. A fixed
+            # sidebar can also line up, so require improvement at both ends
+            # of at least one translated pair.
+            if len(set(a[shift:])) == 1 or len(set(b[:-shift])) == 1:
+                continue
+            if any(abs(a[i + shift] - b[i]) < min(errors[i], errors[i + shift]) for i in range(length - shift)):
+                return True
     return False
 
 

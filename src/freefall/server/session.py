@@ -1802,12 +1802,9 @@ class Session:
         from pathlib import Path
 
         db_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
-        if not db_path.exists() or db_path.is_symlink():
-            self._pending_fastbrain_purge = False
-            return
         import sqlite3
         from ..skydive.context import ColdMemoryStore
-        from ..skydive.memory_policy import _unlink_corrupt_sqlite_files
+        from ..skydive.memory_policy import _prepare_store, _unlink_corrupt_sqlite_files
 
         def _vacuum_disk() -> None:
             st = ColdMemoryStore(db_path, encrypt=False)
@@ -1817,13 +1814,23 @@ class Session:
                 st.close()
 
         try:
+            expected = _prepare_store(db_path, clearing=True)
+            if not expected:
+                self._pending_fastbrain_purge = False
+                return
+        except OSError as exc:
+            self._pending_fastbrain_purge = True
+            log(f"memory.clear failed to check managed store: {type(exc).__name__}")
+            return
+
+        try:
             store = ColdMemoryStore(db_path, encrypt=False)
             try:
                 store.purge_scope("", vacuum=False)
             finally:
                 store.close()
         except sqlite3.DatabaseError as exc:
-            removed = _unlink_corrupt_sqlite_files(db_path, exc)
+            removed = _unlink_corrupt_sqlite_files(db_path, exc, expected)
             self._pending_fastbrain_purge = not removed
             status = "removed corrupt store" if removed else "purge pending"
             log(f"memory.clear {status}: {type(exc).__name__}")
