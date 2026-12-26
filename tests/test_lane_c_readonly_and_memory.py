@@ -545,6 +545,8 @@ def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_
             assert calls[0] != loop_thread
             assert writer in s._live_writes and not writer.done()
             assert agent._writer_closing_store
+            await agent.stop_stream(s._live_writes)
+            assert agent.context.writes.empty()
             if cancel:
                 for _ in range(2):
                     writer.cancel()

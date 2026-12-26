@@ -284,7 +284,7 @@ def test_qwen_omni_14_step_http_watermarks_prefix_cache_voice_goal_and_cold_reca
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         store = ColdMemoryStore(tmp_path / "qwen_http.sqlite")
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3400),
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3650),
             store=store,
         )
         ctx.set_task("t-budget", "verify quarterly budget")
@@ -379,7 +379,7 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
         adapter = DeepSeekVLMAdapter("offline", asr=_FakeASR(["open invoice sheet", "switch to archive folder"]))
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3600)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3850)
         )
         ctx.set_task("t-ds", "collect archive receipt")
         ctx.add_note("folder=Q4")
@@ -562,7 +562,7 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
         adapter = adapter_cls("offline", **kwargs)
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=2600)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=2850)
         )
         pcm = b"\x05\x00" * 16000
 

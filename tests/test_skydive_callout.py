@@ -371,6 +371,39 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("visible", [False, True])
+def test_windows_ink_skips_segments_that_round_to_one_pixel(monkeypatch, streaming, visible):
+    def show(*_, shape, args, **geometry):
+        # RawDrawEvent rejects a line that has no extent on the capture.
+        return shape != "line" or (args["x1"], args["y1"]) != (args["x2"], args["y2"])
+
+    async def run():
+        s, ask = _windows_session(monkeypatch)
+        ask.side_effect = show
+        chunks = ["draw_ink 100 101 100 102 "]
+        if visible:
+            chunks += ["200 201 200 202 ", "300 301 300 302 "]
+        chunks.append("\ndone ok\n")
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE, stream_dsl_deltas=streaming)
+        agent.adapter = _ChunkedAdapter(chunks)
+        await agent.start()
+        try:
+            s.ring.push(Frame(_jpeg(1280, 720), 1280, 720, s.clock.now(), meta={"region": [-1280, 0, 1280, 720]}))
+            await agent._run_utterance(bytes(640))
+            expected = [dict(x1=128, y1=73, x2=256, y2=145), dict(x1=256, y1=145, x2=384, y2=217)] if visible else []
+            assert [(c.kwargs["shape"], c.kwargs["args"]) for c in ask.await_args_list] == [
+                ("line", segment) for segment in expected
+            ]
+            assert agent.stats["draws_emitted"] == len(expected)
+            assert agent.stats["last_error"] == ("" if visible else "draw_failed")
+            assert not agent._streaming_ink_active
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_failed_windows_ink_segment_never_replays_the_line(monkeypatch):
     async def run():
         s, ask = _windows_session(monkeypatch)

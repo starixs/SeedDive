@@ -59,15 +59,23 @@ public struct FrameGate {
         grid.withUnsafeBufferPointer { curBuf in
             prev.withUnsafeBufferPointer { prevBuf in
                 guard let cur = curBuf.baseAddress, let old = prevBuf.baseAddress else { return }
-                for i in 0..<grid.count {
-                    let delta = Int(cur[i]) - Int(old[i])
-                    if delta > limit || delta < -limit {
-                        let r = (i / cols) % rows, c = i % cols
-                        if c < minC { minC = c }
-                        if c > maxC { maxC = c }
-                        if r < minR { minR = r }
-                        if r > maxR { maxR = r }
-                    }
+                // The bounding box only needs each row's outermost changes.
+                // Color planes repeat the same row coordinates.
+                for start in stride(from: 0, to: grid.count, by: cols) {
+                    let count = min(cols, grid.count - start)
+                    let a = cur + start, b = old + start
+                    if limit >= 0 && memcmp(a, b, count) == 0 { continue }
+                    var first = 0
+                    while first < count && abs(Int(a[first]) - Int(b[first])) <= limit { first += 1 }
+                    if first == count { continue }
+                    var last = count - 1
+                    while last > first && abs(Int(a[last]) - Int(b[last])) <= limit { last -= 1 }
+                    let r = (start / cols) % rows
+                    minC = min(minC, first)
+                    maxC = max(maxC, last)
+                    minR = min(minR, r)
+                    maxR = max(maxR, r)
+                    if minR == 0 && maxR == rows - 1 && minC == 0 && maxC == cols - 1 { break }
                 }
             }
         }

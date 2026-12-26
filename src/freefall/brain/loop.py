@@ -148,6 +148,27 @@ BACKGROUND_OPENED = (
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
+# client.state.frames_held is free text. Do not echo a field name or other
+# arbitrary client text into the planner's task feedback or logs.
+_FRAME_HOLD_REASONS = frozenset(
+    {
+        "frame held: the focused element may be a password field and could not be checked",
+        "frame held: focused password field has no bounds",
+        "frame held: Accessibility is off, so password fields cannot be hidden",
+        "frame held: the focused field in a web page could not be checked",
+        "frame held: the web page is too large to check for password fields",
+        "frame held: the web page shows no content to Accessibility",
+        "screen capture failed",
+    }
+)
+
+
+def _frame_wait_reason(held: tuple[str, float] | None) -> str:
+    if held is None:
+        return "waiting for a fresh frame after capture resumed"
+    return held[0] if held[0] in _FRAME_HOLD_REASONS else "screen sharing is paused"
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
@@ -1926,14 +1947,15 @@ class Brain:
             frame = self.ring.newest()
             if self.frame_ready is None or frame is None or self.frame_ready(frame):
                 return None
-        reason, since = held or ("waiting for a fresh frame after capture resumed", self.clock.now())
+        reason = _frame_wait_reason(held)
+        since = held[1] if held else self.clock.now()
         self.print(f"waiting: the app is holding screen frames ({reason})")
         self._log("frames_held", reason=reason)
         deadline = self.clock.now() + self.cfg.frames_held_max_s
         while self.frames_held and (held := self.frames_held()) is not None:
-            reason, since = held
+            since = held[1]
             if self.clock.now() >= deadline or self.killswitch.stopped:
-                return reason
+                return _frame_wait_reason(held)
             await asyncio.sleep(0.1)
         # A clear just before the deadline still gets a fair wait. A session
         # knows which generation a frame belongs to, even across clock ties
@@ -1949,7 +1971,13 @@ class Brain:
             max(2.0, deadline - self.clock.now()),
             poll=0.1,
         )
-        return None if fresh is not None and not self.killswitch.stopped else reason
+        if self.killswitch.stopped:
+            return "stopped"
+        if fresh is not None:
+            return None
+        # The original hold cleared. Another could have started while waiting
+        # for the first eligible frame from the new generation.
+        return _frame_wait_reason(self.frames_held() if self.frames_held else None)
 
     def _frames_held_now(self) -> bool:
         frame = self.ring.newest()
@@ -3656,6 +3684,9 @@ class Brain:
                 self.interrupted.clear()
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
                 break
