@@ -132,6 +132,70 @@ def test_stream_turn_extracts_error_code_without_leaking_vendor_message():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "status, details, expected",
+    [
+        ("failed", {"error": {"code": "data_inspection_failed", "message": "private"}}, "data_inspection_failed"),
+        ("incomplete", {"reason": "content_filter"}, "data_inspection_failed"),
+        ("failed", {"error": {"code": "server_error", "message": "old content_filter"}}, "response_failed"),
+        ("incomplete", {"reason": "max_output_tokens"}, "response_incomplete"),
+    ],
+)
+def test_response_done_keeps_only_an_explicit_inspection_refusal(status, details, expected):
+    from test_skydive_hosted import Socket
+
+    async def run():
+        class Reply(Socket):
+            async def recv(self):
+                response = {"status": status, "status_details": details}
+                return json.dumps({"type": "response.done", "response": response})
+
+        adapter = wire.QwenRealtimeAdapter("offline")
+        adapter._ws = Reply()
+        context = SimpleNamespace(format_prompt_state=lambda: "", latest_recalled_frame=lambda: None)
+        chunks = [part async for part in adapter.stream_turn(context=context, frame=None, user_text="hi")]
+        assert chunks == []
+        assert adapter.last_telemetry.error == expected
+        assert adapter._ws is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("hosted", [True, False])
+@pytest.mark.parametrize("error", ["data_inspection_failed", 4422])
+def test_prompt_refresh_stops_on_explicit_refusal(monkeypatch, hosted, error):
+    from test_skydive_hosted import Socket
+
+    async def run():
+        class Declined(Socket):
+            async def recv(self):
+                if error == 4422:
+                    raise ConnectionClosedError(Close(4422, "private"), None, None)
+                return json.dumps({"type": "error", "error": {"code": error, "message": "private"}})
+
+        client = Client("success")
+        client.frame(1)
+        adapter = wire.QwenRealtimeAdapter("offline", hosted_session="fixture" if hosted else None)
+        socket = adapter._ws = Declined()
+
+        async def no_dial():
+            pytest.fail("refused update must not reconnect")
+
+        monkeypatch.setattr(adapter, "_dial", no_dial)
+        agent = QwenDirectLiveAgent(client.session, adapter=adapter, db_path=":memory:")
+        agent.context.system_prompt = "previous"
+        try:
+            await agent._run_utterance(bytes(640))
+            assert not agent._busy and not client.commands and adapter._ws is None
+            assert [e["type"] for e in socket.sent] == ["session.update"]
+            assert len(client.answers) == 1 and "安全审核" in client.answers[0]
+            assert "private" not in client.answers[0]
+        finally:
+            await agent.stop_stream()
+
+    asyncio.run(run())
+
+
 def test_qwen_direct_emits_specific_error_message_for_telemetry_error():
     class StubAdapter:
         arch = "realtime_ws"

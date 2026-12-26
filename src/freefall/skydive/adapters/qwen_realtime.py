@@ -96,8 +96,18 @@ def _snapshot_memory_key(snapshot: str) -> str:
     return "actions:" + hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:24]
 
 
+INSPECTION_NOTICE = "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
+
+
 class HostedError(ProviderError):
     """Only fixed, user-facing reasons may cross the gateway boundary."""
+
+
+class InspectionRefusal(HostedError):
+    """An explicit content refusal must not turn into a reconnect or a replay."""
+
+    def __init__(self) -> None:
+        super().__init__(INSPECTION_NOTICE)
 
 
 def hosted_error(exc: Exception) -> str:
@@ -126,7 +136,7 @@ def hosted_error(exc: Exception) -> str:
         4401: "锐识登录已过期，请重新登录。",
         4402: "锐识积分不足，请充值后恢复监听。",
         4403: "请确认锐识账号已开通千问实时语音。",
-        4422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
+        4422: INSPECTION_NOTICE,
         4429: "锐识实时连接过多，请关闭其他监听后重试。",
         4500: "锐识实时服务暂不可用，请稍后重试。",
         4502: "锐识实时服务暂不可用，请稍后重试。",
@@ -162,7 +172,7 @@ def direct_error(exc: Exception) -> str:
         4401: "千问 API 密钥无效或已过期，请检查密钥设置。",
         4402: "千问账户欠费或额度不足，请充值后再试。",
         4403: "当前千问 API 密钥无权访问所选实时模型，请检查模型权限。",
-        4422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
+        4422: INSPECTION_NOTICE,
         4429: "千问实时请求过于频繁或并发超限，请稍后重试。",
         4500: "千问实时服务暂不可用，请稍后重试。",
         4502: "千问实时服务暂不可用，请稍后重试。",
@@ -181,7 +191,7 @@ def _extract_error_code(error: object) -> str:
     if isinstance(error, dict):
         for key in ("code", "type"):
             val = error.get(key)
-            if isinstance(val, int) and val in (402, 429, 4402, 4429):
+            if isinstance(val, int) and val in (402, 429, 4402, 4422, 4429):
                 return str(val)
             if isinstance(val, str) and val.strip():
                 return val.strip()[:64]
@@ -189,6 +199,19 @@ def _extract_error_code(error: object) -> str:
     if isinstance(error, str) and error.strip():
         return error.strip()[:64]
     return "realtime_error"
+
+
+def is_inspection_refusal(error: object) -> bool:
+    """Use a protocol category, never an arbitrary provider message."""
+    code = _extract_error_code(error).lower()
+    return code == "4422" or any(
+        k in code for k in ("data_inspection", "datainspection", "content_filter", "safety", "inappropriate")
+    )
+
+
+def _check_inspection(error: object) -> None:
+    if is_inspection_refusal(error):
+        raise InspectionRefusal()
 
 
 def _refusal_status(code: str) -> int | None:
@@ -217,8 +240,8 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
         return "锐识实时请求过于频繁，请稍后重试。" if hosted else "千问实时请求过于频繁，请稍后重试。"
     if status == 402:
         return "锐识积分不足，请充值后恢复监听。" if hosted else "千问账户欠费或额度不足，请充值后再试。"
-    if any(k in code for k in ("data_inspection", "datainspection", "content_filter", "safety", "inappropriate")):
-        return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
+    if is_inspection_refusal(code):
+        return INSPECTION_NOTICE
     if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found", "404")):
         return "所选千问实时模型不可用，请检查模型配置。"
     if any(k in code for k in ("invalidparameter", "invalid_request", "bad_request", "400")):
@@ -453,7 +476,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if status not in (402, 429, 500, 502, 503, 504):
                 self._clear_voice_goal()
                 self._recovery_allowed = False
-            if isinstance(exc, asyncio.CancelledError):
+            if isinstance(exc, (asyncio.CancelledError, InspectionRefusal)):
                 raise
             if self.hosted_session is None:
                 if isinstance(exc, (InvalidStatus, ConnectionClosed, TimeoutError)):
@@ -479,12 +502,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 return
             try:
                 await self._ws_send(ws, _session_update(system_prompt))
-                await wait_for_qwen_session(ws, "session.updated", 5)
+                await wait_for_qwen_session(ws, "session.updated", 5, on_error=_check_inspection)
             except (Exception, asyncio.CancelledError) as exc:
                 if self._ws is ws:
                     await self.close(abort=True)
-                if isinstance(exc, asyncio.CancelledError):
+                if isinstance(exc, (asyncio.CancelledError, InspectionRefusal)):
                     raise
+                if isinstance(exc, ConnectionClosed) and exc.rcvd is not None and exc.rcvd.code == 4422:
+                    raise InspectionRefusal() from None
 
     async def _ensure_authorized(self, base: str, model: str, token: str) -> None:
         key = _AuthorizationKey(
@@ -562,6 +587,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         raw = await self._dial()
 
         def check(error):
+            _check_inspection(error)
             if self.hosted_session is not None:
                 _check_error(error, "handshake")
 
@@ -1255,6 +1281,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     tel.error = "response_cancelled"
                 elif status in ("failed", "incomplete"):
                     tel.error = f"response_{status}"
+                    details = resp.get("status_details")
+                    if isinstance(details, dict) and (
+                        is_inspection_refusal(details.get("error"))
+                        or details.get("reason") in ("content_filter", "data_inspection_failed")
+                    ):
+                        tel.error = "data_inspection_failed"
                 usage = resp.get("usage") or {}
                 tel.input_tokens = int(usage.get("input_tokens") or 0)
                 tel.output_tokens = int(usage.get("output_tokens") or 0)

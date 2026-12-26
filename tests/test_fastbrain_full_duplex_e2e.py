@@ -159,6 +159,77 @@ def test_speaker_reject_and_unlock(monkeypatch, policy):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("change", ["same", "frame", "resume"])
+def test_refused_preview_is_not_recommitted(monkeypatch, closed, change):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    async def run():
+        rejection = (
+            _Turn(drop=ConnectionClosedError(Close(4422, ""), None, None))
+            if closed
+            else _Turn(extra=[{"type": "error", "error": {"code": "data_inspection_failed"}}])
+        )
+        peer, unused = _Peer([rejection]), _Peer([_Turn("done unexpected")])
+        async with live(monkeypatch, [peer, unused]) as (agent, client, mic, dial):
+            mic.text = "查看当前窗口"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            speech = agent.duplex.current
+            await until(lambda: speech.preview and speech.preview.done())
+            if change == "frame":
+                client.frame(2)
+            elif change == "resume":
+                await mic.feed(10)
+                await mic.feed(15, SILENCE)
+            await mic.feed(15, SILENCE)
+            await until(lambda: agent.turn and agent.turn.done())
+            assert dial.call_count == 1 and not unused.sent
+            assert sum(e["type"] == "response.create" for e in peer.sent) == 1
+            assert not client.commands
+            assert any("安全审核" in answer for answer in client.answers)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("received", [False, True])
+def test_cancelled_preview_checks_only_its_own_result(monkeypatch, received):
+    async def run():
+        peer, retry = _Peer([]), _Peer([_Turn("done checked")])
+        async with live(monkeypatch, [peer, retry]) as (agent, client, mic, dial):
+            transport = agent.duplex.transport
+            commit = transport.commit
+            agent.adapter.last_telemetry = SimpleNamespace(error="data_inspection_failed")
+            first = True
+
+            async def cancel_after_result(*args, **kwargs):
+                nonlocal first
+                if not first:
+                    return await commit(*args, **kwargs)
+                first = False
+                if received:
+                    agent.adapter.last_telemetry = SimpleNamespace(error="data_inspection_failed")
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(transport, "commit", cancel_after_result)
+            mic.text = "查看当前窗口"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            speech = agent.duplex.current
+            await until(lambda: speech.preview and speech.preview.done())
+            assert speech.preview.cancelled()
+            client.frame(2)
+            await mic.feed(15, SILENCE)
+            await until(lambda: agent.turn and agent.turn.done())
+            assert not client.commands
+            assert dial.call_count == (1 if received else 2)
+            assert bool(uploaded(retry)) is not received
+            assert any("安全审核" in answer for answer in client.answers) is received
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("resume", [False, True])
 def test_speculation_holds_until_commit_or_merges(monkeypatch, resume):
     async def run():
