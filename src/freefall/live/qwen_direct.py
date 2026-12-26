@@ -3610,7 +3610,11 @@ class QwenDirectLiveAgent:
                     self.stats["last_error"] = type(exc).__name__
                     rcvd = getattr(exc, "rcvd", None)
                     resp = getattr(exc, "response", None)
-                    ws_code = getattr(rcvd, "code", None) or getattr(resp, "status_code", None)
+                    ws_code = (
+                        getattr(rcvd, "code", None)
+                        or getattr(resp, "status_code", None)
+                        or getattr(exc, "status_code", None)
+                    )
                     self._emit_diag_trace(
                         turn=self.stats["turns"],
                         step=turn_rec.step_id,

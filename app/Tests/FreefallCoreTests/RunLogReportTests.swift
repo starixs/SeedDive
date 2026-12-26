@@ -53,6 +53,8 @@ import Testing
     @Test func sanitizedAgentTraceLinesAreKeptAndTamperedLinesAreDropped() {
         let validStep = "agent.trace ts=2026-12-25T06:35:12Z agent=skydive sid=a1b2c3d4 turn=1 step=2 idx=1 ev=step in=voice mode=drive tier=inspect inspect_src=model hires=ok src=2048x1280 sent=1024x640 tiles=640 roi=1 wire_b=196210 verbs=click ctrl=observe rcpt=dispatched ttft_ms=19 dur_ms=420 in_tok=1216 out_tok=8 jpeg_q=89 jpeg_sub=0"
         let validDowngraded = "agent.trace ts=2026-12-25T06:35:13Z agent=skydive sid=a1b2c3d4 turn=1 step=3 idx=2 ev=step in=voice mode=drive tier=inspect inspect_src=click_loop hires=ok src=2048x1280 sent=1280x768 tiles=960 downgraded=1 wire_b=240100 verbs=click ctrl=observe rcpt=dispatched ttft_ms=25 dur_ms=460 jpeg_q=64 jpeg_sub=2"
+        let validCode = "agent.trace ts=2026-12-26T05:00:00Z agent=skydive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive ctrl=failed rcpt=error err=ConnectionClosedError code=4400"
+        let validSpeaker = "agent.trace ts=2026-12-26T05:00:01Z agent=skydive sid=a1b2c3d4 ev=speaker_rejected in=voice mode=drive voiced_ms=600 speaker_reason=mismatch speaker_similarity=0.250"
         let validEnd = "agent.trace ts=2026-12-25T06:35:14Z agent=skydive sid=a1b2c3d4 turn=1 ev=turn_end in=voice mode=drive steps=2 outcome=done cruise=1 inspect=1 model_inspect=1 auto_inspect=0 hires_ok=1 hires_miss=0 verbs=inspect,click dur_ms=1200"
         let tampered = [
             "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step note=\"Dana secret\"",
@@ -62,11 +64,14 @@ import Testing
             "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step model=sk-proj-1234567890",
             "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step verbs=click,pay_dana",
             "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step turn=abc",
+            "agent.trace ts=2026-12-26T05:00:00Z agent=skydive ev=step code=abc",
+            "agent.trace ts=2026-12-26T05:00:01Z agent=skydive ev=speaker_rejected speaker_reason=secret",
+            "agent.trace ts=2026-12-26T05:00:01Z agent=skydive ev=speaker_rejected speaker_similarity=1.500",
             "agent.trace ts=2026-12-25T06:35:12Z agent=skydive",
         ]
-        let log = ([validStep, validDowngraded] + tampered + [validEnd]).joined(separator: "\n")
+        let log = ([validStep, validDowngraded, validCode, validSpeaker] + tampered + [validEnd]).joined(separator: "\n")
         let result = DiagnosticReport.safeLines(log, secrets: ["sk-proj-1234567890"])
-        #expect(result.lines == [validStep, validDowngraded, validEnd])
+        #expect(result.lines == [validStep, validDowngraded, validCode, validSpeaker, validEnd])
         #expect(result.left == tampered.count)
     }
 }

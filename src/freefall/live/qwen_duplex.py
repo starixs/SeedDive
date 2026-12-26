@@ -256,8 +256,18 @@ class QwenDuplex:
                 self.reset_candidate(event.kind)
                 continue
             if event.kind == "open":
-                # A finished segment may still be awaiting local recognition.
-                if self.current and self.current.eou.state == EOUState.COMMITTED:
+                # A finished segment may still be awaiting local recognition. When personal
+                # speaker lock is active and still verifying the completed utterance, do not
+                # let an unverified short noise cancel it before final verification finishes.
+                if (
+                    self.current
+                    and self.current.eou.state == EOUState.COMMITTED
+                    and not (
+                        self.speaker.state.status in ("collecting", "verifying")
+                        and self.speaker.state.epoch == self.current.key[0]
+                        and self.speaker.state.utterance_id == self.current.key[1]
+                    )
+                ):
                     self.reset_candidate("superseded")
                 busy = a._busy or not a._queue.empty() or not self.events.empty() or self.current is not None
                 speech = Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy)
@@ -302,7 +312,7 @@ class QwenDuplex:
             c.metrics = self.gate.last_utterance_metrics()
         extra = {}
         spk = self.speaker.state
-        if spk.status != "disabled":
+        if spk.status != "disabled" and spk.epoch == c.key[0] and spk.utterance_id == c.key[1]:
             if spk.reason:
                 extra["speaker_reason"] = spk.reason
             if spk.similarity is not None:
@@ -440,6 +450,25 @@ class QwenDuplex:
                     redact_provider_text(error_text(exc, limit=256))[:200],
                 )
                 self.agent.stats["last_error"] = type(exc).__name__
+                rcvd = getattr(exc, "rcvd", None)
+                resp = getattr(exc, "response", None)
+                ws_code = (
+                    getattr(rcvd, "code", None)
+                    or getattr(resp, "status_code", None)
+                    or getattr(exc, "status_code", None)
+                )
+                self.agent._emit_diag_trace(
+                    turn=self.agent.stats["turns"],
+                    step=0,
+                    idx=0,
+                    ev="step",
+                    **{"in": "voice"},
+                    mode=self.agent.s.mode,
+                    ctrl="failed",
+                    rcpt=["error"],
+                    err=type(exc).__name__,
+                    **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
+                )
                 if self.current:
                     await self.discard(self.current, "audio_error")
                 message = hosted_error(exc) if self.agent._hosted else direct_error(exc)
@@ -457,11 +486,22 @@ class QwenDuplex:
         self._evaluate(c, "discarded", reason)
         if reason == "speaker_rejected":
             spk = self.speaker.state
+            matched = spk.epoch == c.key[0] and spk.utterance_id == c.key[1]
+            spk_reason = spk.reason if matched and spk.reason else "other"
+            spk_sim = round(float(spk.similarity), 3) if matched and spk.similarity is not None else None
             self.agent._trace(
                 "speaker_rejected",
-                reason=spk.reason or "rejected",
+                reason=spk_reason,
                 voiced_ms=c.eou.voiced_ms,
-                **({"similarity": round(float(spk.similarity), 3)} if spk.similarity is not None else {}),
+                **({"similarity": spk_sim} if spk_sim is not None else {}),
+            )
+            self.agent._emit_diag_trace(
+                ev="speaker_rejected",
+                **{"in": "voice"},
+                mode=self.agent.s.mode,
+                voiced_ms=c.eou.voiced_ms,
+                speaker_reason=spk_reason,
+                **({"speaker_similarity": spk_sim} if spk_sim is not None else {}),
             )
         if self.current is not c:
             return
