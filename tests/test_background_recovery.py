@@ -106,6 +106,12 @@ def test_drive_open_not_found_gives_the_planner_another_try(monkeypatch):
             await send(
                 ws, "computer.command.results", results=[dict(cmd_id=second["cmd_id"], ok=True, observed=observed)]
             )
+            # This fixture has no client capture clock. Only a frame received after
+            # the successful acknowledgement can prove that the client is still live.
+            async with asyncio.timeout(3):
+                while not s.acted or s.clock.now() <= s.acted[-1][0]:
+                    await asyncio.sleep(0)
+            assert [(verb, line) for _, verb, line in s.acted] == [("open", second["line"])]
             await ws.send(frame(seq=18, color="blue"))
             query = await until(ws, "ax.query", open_cmd_id=second["cmd_id"])
             await send(ws, "ax.result", query_id=query["query_id"], open_state="foreground")

@@ -157,6 +157,9 @@ _CHECK_TYPING = (
     "输入事件已派发。核对目标输入框里新增的文字，原有标题或图标变化不能证明写入。"
     "无法确认时不要重复输入、按回车或提交，请说明卡点。"
 )
+_WINDOWS_BROWSER_HINT = (
+    "访问网页或搜索时，请使用已在前台的浏览器，或用 open 加已安装浏览器的准确显示名称。无法确认名称时先询问用户。"
+)
 _ROI_CROP_HINT = (
     "[局部高清放大视图：上一轮整屏画面仍在会话上下文中。"
     "本步请按当前放大图本身的 0-1000 坐标输出动作（左上 0,0，右下 1000,1000），系统会自动换算回整屏坐标；"
@@ -1095,12 +1098,17 @@ class QwenDirectLiveAgent:
         )
         next_rule = 9
         if self._can_open():
+            web_hint = (
+                _WINDOWS_BROWSER_HINT
+                if windows_desktop_open(self.s)
+                else "访问网页或网页搜索时，先 open 浏览器 再在浏览器内操作，"
+            )
             prompt = prompt.replace(
                 "- click X Y",
                 "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
             ) + (
                 f"{next_rule}. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
-                "不要猜图标坐标或用快捷键。访问网页或网页搜索时，先 open 浏览器 再在浏览器内操作，"
+                f"不要猜图标坐标或用快捷键。{web_hint}"
                 "不要对网址或路径用 open。等待新画面并核实目标后再继续，结果未知不要重试。\n"
             )
             next_rule += 1
@@ -2330,6 +2338,7 @@ class QwenDirectLiveAgent:
 
         results: list[str] = []
         busy_rejected = False
+        windows_open = intent.kind == "open" and getattr(self.s, "platform", None) == "windows"
         began_ai_cmds: list[Command] = []
         for cmd in planned.commands:
             if self._begin_ai_pointer_move(cmd.verb, cmd.args, raw_frame):
@@ -2340,6 +2349,10 @@ class QwenDirectLiveAgent:
         finally:
             self.stats["commands_dispatched"] += int(step.sent)
             actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
+            if windows_open and actually_moved and step.confirm_pending is None:
+                # Cancellation may arrive while awaiting the receipt or the foreground check.
+                self._unknown_lines.add(planned.lines[0].casefold())
+                self._unconfirmed = "open->effect_unknown"
             for cmd in began_ai_cmds:
                 self._finish_ai_pointer_move(cmd.verb, cmd.args, raw_frame, sent=actually_moved)
             if not busy_rejected and not self._closed and not self.s.stopping:
@@ -2349,6 +2362,14 @@ class QwenDirectLiveAgent:
             return True
 
         acknowledged = step.acknowledged_at is not None
+        windows_fg = None
+        if windows_open and acknowledged and step.sent and not step.not_executed:
+            windows_fg = await self._fast_lane_open_window(step)
+            if not step.target_valid():
+                return True
+            if windows_fg is None:
+                acknowledged = False
+                step.error = "effect_unknown"
         if not acknowledged and step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
             tok, summary = step.confirm_pending
             cmd0 = planned.commands[0]
@@ -2411,7 +2432,9 @@ class QwenDirectLiveAgent:
             # Record action in ContextManager so subsequent cloud turns remain coherent.
             for line in planned.lines:
                 self.context.remember_action(line, "ok")
-            if intent.kind == "open" and step.opened and planned.commands:
+            if windows_fg is not None:
+                self._opened, self._opened_windows_fg = step.opened, windows_fg
+            elif intent.kind == "open" and step.opened and planned.commands:
                 name, bundle = step.opened
                 self._opened = (name or str(planned.commands[0].args.get("text", "")), bundle)
                 self._opened_windows_fg = None
@@ -3824,8 +3847,7 @@ class QwenDirectLiveAgent:
                                 self._invalid_open_retries += 1
                                 executed.append(f"open->{ev.reason}")
                                 input_hint = (
-                                    "open 仅支持已安装应用的纯名称，不能包含网址、路径或参数。"
-                                    "访问网页或网页搜索时，请先 open 浏览器，再在浏览器内操作。"
+                                    "open 仅支持已安装应用的纯名称，不能包含网址、路径或参数。" + _WINDOWS_BROWSER_HINT
                                 )
                                 control = "observe"
                                 return
@@ -3957,7 +3979,9 @@ class QwenDirectLiveAgent:
                                 )
                             elif rcpt == "open_not_found":
                                 input_hint = (
-                                    "在已安装应用目录中未找到该名称。访问网页请改用 open 浏览器，"
+                                    "未找到该应用。请勿重复相同指令，改用准确显示名称或画面中能确认的图标。"
+                                    if windows_desktop_open(self.s)
+                                    else "在已安装应用目录中未找到该名称。访问网页请改用 open 浏览器，"
                                     "或换用准确的已安装应用名称/直接点击画面图标。"
                                 )
                             elif rcpt in ("dispatched_check_new_frame", "already_open_foreground"):
@@ -4745,6 +4769,30 @@ class QwenDirectLiveAgent:
         front = self.s.state.get("frontmost_app")
         return isinstance(front, str) and front.casefold() == name.casefold()
 
+    async def _fast_lane_open_window(self, step: Any) -> Any:
+        """Recheck an acknowledged Windows activation on a fresh frame, without posting input."""
+        if not step.open_cmd_id or not step.opened or "ax.query" not in self.s.capabilities or not step.target_valid():
+            return None
+        deadline = step.acknowledged_at + self.heartbeat_s
+        fresh = await self.s.ring.wait_for(
+            lambda f: (
+                f.seq > step.source.seq
+                and (step.client_at is None or f.meta.get("meta_received"))
+                and (f.changed or (step.client_at is not None and "captured" in f.meta))
+                and shows_after(f, step.acknowledged_at, step.client_at)
+                and self.s.frame_hold(f) is None
+            ),
+            max(0.0, deadline - self.s.clock.now()),
+        )
+        if fresh is None or not step.target_valid() or "ax.query" not in self.s.capabilities:
+            return None
+        ok, key, _ = await self._verify_windows_open(
+            step.open_cmd_id, step.source, step.acknowledged_at, step.client_at, fresh
+        )
+        if not ok or self.s.clock.now() >= deadline or self.s.frame_hold(fresh) is not None:
+            return None
+        return key
+
     async def _verify_windows_open(
         self,
         open_cmd_id: str,
@@ -5168,6 +5216,7 @@ class QwenDirectLiveAgent:
                     )
 
                 saw_reverted_flash = False
+                quiet_open = False
                 if step.text_target or step.text_verified:
                     # A bound field may look identical even after AX readback. Still
                     # require a fresh frame before the model can issue another action.
@@ -5297,6 +5346,20 @@ class QwenDirectLiveAgent:
                     changed = None
                     while (candidate := await next_observation(seq)) is not None:
                         seq = candidate.seq
+                        if (
+                            parsed.verb == "open"
+                            and not candidate.changed
+                            and not saw_reverted_flash
+                            and step.open_cmd_id is not None
+                            and windows_desktop_open(self.s)
+                            and "ax.query" in self.s.capabilities
+                            and candidate is self.s.ring.newest()
+                            and is_proven_post_action_frame(candidate)
+                        ):
+                            # The app may already be visible. Use the remaining
+                            # budget to verify this exact launch with the client.
+                            quiet_open = True
+                            break
                         if candidate.changed:
                             latest = self.s.ring.newest()
                             if (
@@ -5380,6 +5443,11 @@ class QwenDirectLiveAgent:
                             if settled is None:
                                 break
                             changed = settled
+                    if quiet_open:
+                        latest = self.s.ring.newest()
+                        if latest is None or not is_proven_post_action_frame(latest):
+                            return "effect_unknown", "failed"
+                        changed = latest
                 # The Mac reports frontmost identity independently of the JPEG.
                 elif parsed.verb == "open" and not windows_desktop_open(self.s):
                     if changed is not None and not self._target_valid():
