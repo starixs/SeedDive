@@ -16,6 +16,18 @@ mod native_audio;
 #[path = "../../../windows/src/win/overlay.rs"]
 mod native_overlay;
 
+/// `win/overlay.rs` is compiled here at the crate root, so its `super::monitor`
+/// resolves to this module instead of the client's `win::monitor`. The
+/// hook-thread fence only exists in the client process; the shell keeps the
+/// gate on `WinOverlay` and the client attaches the fenced copy.
+mod monitor {
+    pub fn attach_final_gate(
+        _gate: std::sync::Arc<freefall_client_core::final_gate::FinalReviewGate>,
+        _started: std::time::Instant,
+    ) {
+    }
+}
+
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,

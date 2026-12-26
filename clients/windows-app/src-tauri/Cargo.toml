@@ -14,6 +14,9 @@ path = "src/main.rs"
 tauri-build = "=2.8.1"
 
 [dependencies]
+# The shared Windows sources below (draw.rs, win/overlay.rs) name the client
+# core by its crate path, so the shell links it too.
+freefall-client-core = { path = "../../core" }
 # Keep the Windows desktop features without the Linux D-Bus integration.
 tauri = { version = "=2.13.1", default-features = false, features = [
     "wry", "compression", "common-controls-v6", "dynamic-acl", "x11",
