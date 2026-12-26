@@ -163,6 +163,7 @@ public final class MicrophonePermission: ObservableObject {
 public protocol MicrophoneStreaming: AnyObject {
     var onChunk: ((Data) -> Void)? { get set }
     var onLevel: ((Double) -> Void)? { get set }
+    var onFailure: ((Error) -> Void)? { get set }
     var deviceID: UInt32? { get set }
     var hasInputDevice: Bool { get }
     func start() throws
@@ -172,6 +173,10 @@ public protocol MicrophoneStreaming: AnyObject {
 }
 
 public extension MicrophoneStreaming {
+    var onFailure: ((Error) -> Void)? {
+        get { nil }
+        set {}
+    }
     var hasInputDevice: Bool { true }
     func discardPendingAudio() {}
 }
@@ -420,6 +425,7 @@ public final class MicStreamer: MicrophoneStreaming {
     public var running: Bool { state.withLock { recording != nil } }
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
+    public var onFailure: ((Error) -> Void)?
     public var deviceID: UInt32?
     public var hasInputDevice: Bool { backend.hasInputDevice(deviceID) }
 

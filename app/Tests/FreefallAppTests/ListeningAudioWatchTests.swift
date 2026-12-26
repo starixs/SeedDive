@@ -16,6 +16,7 @@ private struct MicFailure: Error {}
 private final class FakeMic: MicrophoneStreaming {
     var onChunk: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
+    var onFailure: ((Error) -> Void)?
     var deviceID: UInt32?
     var hasInputDevice = true
     var startError: Error?
@@ -30,6 +31,7 @@ private final class FakeMic: MicrophoneStreaming {
     func stop() { stops += 1 }
 
     func emit(_ data: Data = Data([0, 0])) { onChunk?(data) }
+    func fail(_ error: Error) { onFailure?(error) }
 }
 
 @MainActor
@@ -1609,6 +1611,27 @@ func explicitSpeechActionsOfferTypingWhenTheMicrophoneCannotStart(useLive: Bool,
     #expect(state.overlay.model.labelText == expected)
     island.send(.edit)
     #expect(island.phase == .typing)
+}
+
+@MainActor @Test func midSessionMicrophoneFailureEndsLiveImmediatelyAndIgnoresStaleFailures() async {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.setLive(true)
+    #expect(state.live && mic.starts == 1)
+    let firstFailure = mic.onFailure
+
+    mic.fail(MicStreamer.StartError.noInputDevice)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(!state.live && mic.stops == 1)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == state.microphoneFailureMessage(MicStreamer.StartError.noInputDevice))
+
+    state.setLive(true)
+    #expect(state.live && mic.starts == 2)
+    firstFailure?(MicStreamer.StartError.unavailable)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(state.live && mic.stops == 1)
+    state.endLive(notify: false)
 }
 
 @MainActor @Test

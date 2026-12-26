@@ -7,6 +7,7 @@ import Testing
 private final class EnrollmentMic: MicrophoneStreaming {
     var onChunk: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
+    var onFailure: ((Error) -> Void)?
     var deviceID: UInt32?
     var stops = 0
     func start() throws {}
@@ -89,5 +90,17 @@ private final class EnrollmentMic: MicrophoneStreaming {
         try await waitUntil { controller.flow.phase == .idle }
         #expect(controller.flow.error == nil)
         #expect(controller.flow.status?.modelsReady == false)
+    }
+
+    @Test func enrollmentFailsImmediatelyWhenMicrophoneRouteFails() async throws {
+        let controller = SpeakerProfileController()
+        let mic = EnrollmentMic()
+        controller.makeMic = { mic }
+        controller.record(device: 7)
+        #expect(controller.flow.phase == .recording)
+        mic.onFailure?(MicStreamer.StartError.unavailable)
+        try await waitUntil { controller.flow.phase == .idle }
+        #expect(controller.flow.error != nil)
+        #expect(mic.stops == 1)
     }
 }

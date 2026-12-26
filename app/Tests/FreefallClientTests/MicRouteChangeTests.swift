@@ -10,6 +10,7 @@ private final class FakeAudioBackend: AudioInputBackend {
     var startCount = 0
     var stopCount = 0
     var removeTapCount = 0
+    var startError: Error?
     var tapHandler: ((AVAudioPCMBuffer) -> Void)?
     var onConfigurationChange: (() -> Void)?
 
@@ -24,7 +25,10 @@ private final class FakeAudioBackend: AudioInputBackend {
     func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
         tapHandler = handler
     }
-    func start() throws { startCount += 1 }
+    func start() throws {
+        startCount += 1
+        if let startError { throw startError }
+    }
     func stop() { stopCount += 1 }
     func removeTap() { removeTapCount += 1; tapHandler = nil }
 }
@@ -83,6 +87,13 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
     @Test func routeChangeWithNoRemainingInputDeviceStopsCleanlyWithoutCrashing() throws {
         let backend = FakeAudioBackend(rate: 48_000)
         let mic = MicStreamer(backend: backend)
+        var failures: [MicStreamer.StartError] = []
+        mic.onFailure = { error in
+            if let startError = error as? MicStreamer.StartError {
+                failures.append(startError)
+            }
+            mic.stop()
+        }
         try mic.start()
         #expect(mic.running)
 
@@ -90,5 +101,25 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         mic.handleConfigurationChange()
         #expect(!mic.running)
         #expect(backend.stopCount == 1 && backend.removeTapCount == 1 && backend.startCount == 1)
+        #expect(failures == [.noInputDevice])
+    }
+
+    @Test func routeChangeRestartFailureNotifiesOwnerAndStopsCleanly() throws {
+        let backend = FakeAudioBackend(rate: 48_000)
+        let mic = MicStreamer(backend: backend)
+        var failures: [MicStreamer.StartError] = []
+        mic.onFailure = { error in
+            if let startError = error as? MicStreamer.StartError {
+                failures.append(startError)
+            }
+            mic.stop()
+        }
+        try mic.start()
+        #expect(mic.running)
+
+        backend.startError = MicStreamer.StartError.unavailable
+        mic.handleConfigurationChange()
+        #expect(!mic.running)
+        #expect(failures == [.unavailable])
     }
 }
