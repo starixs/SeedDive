@@ -89,6 +89,209 @@ def test_replay_covers_every_fixture_a_fan_and_a_cough(bench, tmp_path):
     assert table[0].startswith("| audio |") and len(table) == 2 + len(results)
 
 
+@pytest.mark.parametrize(
+    "endpoint,segments,expected_ms,state",
+    [
+        ("release:0", (1000,), 0, "done"),
+        ("release:0", (980, 100), 0, "done"),
+        ("release:14", (957,), 14, "done"),
+        ("vad", (1000,), 520, "done"),
+        ("release:-80", (1000,), None, "cut_off"),
+        ("vad", (400, 640, 200), None, "cut_off"),
+        ("vad", (40,), None, "no_endpoint"),
+    ],
+)
+def test_speed_uses_pcm_deadlines_and_never_scores_incomplete_speech(
+    bench, monkeypatch, endpoint, segments, expected_ms, state
+):
+    import json
+
+    from websockets.asyncio import client
+
+    clock = SimpleNamespace(now=0.0, early=True)
+    packets, endings = [], []
+    finished = asyncio.Event()
+    sc = bench.SCENARIOS["answer"]
+    pcm = b"".join((b"\x00\x10" if i % 2 == 0 else b"\0\0") * (24 * n) for i, n in enumerate(segments))
+
+    async def sleep(delay):
+        if delay == 1.0:  # the fixture heartbeat
+            await asyncio.Future()
+        if clock.early and 0 < delay <= bench.CHUNK_S + 1e-6:
+            clock.early = False
+            delay *= 0.5
+        clock.now += delay
+
+    class Wire:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def close(self):
+            finished.set()
+
+        async def send(self, raw):
+            if isinstance(raw, bytes):
+                kind, stamp, seq = bench.HEADER.unpack_from(raw)
+                if kind == 2:
+                    packets.append((stamp, seq, raw[bench.HEADER.size :]))
+            elif (msg := json.loads(raw))["type"] == "input.audio.end":
+                endings.append(msg["data"])
+                finished.set()
+
+        async def __aiter__(self):
+            yield json.dumps({"type": "session.created", "data": {}})
+            await finished.wait()
+            if endings == [{}]:
+                yield json.dumps({"type": "say", "data": {"text": "No search yet"}})
+                yield json.dumps({"type": "task.updated", "data": {"title": sc.transcript, "state": "done"}})
+
+    monkeypatch.setattr(client, "connect", lambda *a, **k: Wire())
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(
+        bench,
+        "asyncio",
+        SimpleNamespace(Event=asyncio.Event, timeout=asyncio.timeout, create_task=asyncio.create_task, sleep=sleep),
+    )
+    fx = bench.BenchFixture()
+    monkeypatch.setattr(fx, "render", lambda: b"")
+    options = SimpleNamespace(timeout=2, busy_screen=False, ax_ms=0, endpoint=endpoint)
+    end = bench.last_voiced_s(pcm)
+    result = asyncio.run(bench.one_run(0, sc, pcm, end, options, bench.random.Random(1), fx))
+    assert result["ok"] is (state == "done") and result["state"] == state
+    assert result["endpoint_ms"] == expected_ms
+    assert endings == ([{}] if state == "done" else [{"discard": True}])
+    sent = bytearray()
+    for index, (stamp, seq, chunk) in enumerate(packets, 1):
+        sent.extend(chunk)
+        assert seq == index and stamp == pytest.approx(0.3 + len(sent) / 2 / bench.RATE)
+    assert sent[: len(pcm)] == pcm[: len(sent)]
+    if expected_ms is not None:
+        assert len(sent) == round((end + expected_ms / 1000) * bench.RATE) * 2
+
+
+@pytest.mark.parametrize("value", ["", "slow", "nan", "inf", "-inf"])
+def test_invalid_release_is_rejected_before_starting_the_bench(bench, monkeypatch, tmp_path, value):
+    monkeypatch.setattr(sys, "argv", ["bench_speed", "--endpoint", f"release:{value}", "--scratch", str(tmp_path)])
+
+    async def unexpected(args):
+        pytest.fail("An invalid endpoint started a timed run")
+
+    monkeypatch.setattr(bench, "main_async", unexpected)
+    with pytest.raises(SystemExit) as ex:
+        bench.main()
+    assert ex.value.code == 2
+
+
+@pytest.mark.parametrize("key", ["cmd+f", "ctrl+f"])
+def test_find_paints_a_new_field_without_renumbering_the_search_controls(bench, key):
+    fx = bench.BenchFixture()
+    before = fx.elements()
+    assert fx.apply("press " + key)
+    fields = fx.elements()
+    assert fields[:-1] == before
+    bar = fields[-1]
+    assert (bar["n"], bar["role"], bar["placeholder"]) == (4, "AXTextField", "Find")
+    with bench.Image.open(bench.BytesIO(fx.render())) as picture:
+        assert min(picture.getpixel((bar["x"] + bar["w"] // 2, bar["y"] + bar["h"] // 2))) > 248
+    assert not fx.apply("press " + key)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("finish", ["before", "after", "sending"])
+def test_find_requires_a_painted_frame_sent_before_completion(bench, monkeypatch, busy, finish):
+    import json
+
+    from websockets.asyncio import client
+
+    sc = bench.SCENARIOS["find"]
+    clock = SimpleNamespace(now=0.0)
+    ended, repaint, paint, ready, tables, delivered = (asyncio.Event() for _ in range(6))
+    pictures, counts = [], {}
+
+    async def sleep(delay):
+        if delay in (1.0, 0.25):
+            if busy and delay == 1.0:
+                await asyncio.Future()
+            await repaint.wait()
+            repaint.clear()
+        elif delay == 0.1:
+            await tables.wait()
+        elif 0.14 < delay < 0.16:
+            ready.set()
+            await paint.wait()
+        else:
+            clock.now += delay
+
+    class Wire:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            tables.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        async def send(self, raw):
+            if isinstance(raw, bytes):
+                kind, stamp, seq = bench.HEADER.unpack_from(raw)
+                if kind == 1:
+                    with bench.Image.open(bench.BytesIO(raw[bench.HEADER.size :])) as image:
+                        pictures.append(min(image.getpixel((720, 64))) > 248)
+                    delivered.set()
+                    if seq == 3 and finish == "sending":
+                        try:
+                            await asyncio.Future()
+                        except asyncio.CancelledError:
+                            return  # send completed during teardown, too late to count
+            else:
+                e = json.loads(raw)
+                if e["type"] == "input.audio.end":
+                    ended.set()
+                if e["type"] == "ax.elements":
+                    row = e["data"]
+                    counts[row["frame_seq"]] = len(row.get("elements", []))
+
+        async def __aiter__(self):
+            yield json.dumps({"type": "session.created", "data": {}})
+            await ended.wait()
+            yield json.dumps({"type": "computer.commands", "data": {"cmds": [{"line": "press cmd+f", "cmd_id": "a"}]}})
+            await ready.wait()
+            delivered.clear()
+            clock.now += 0.05
+            repaint.set()  # a heartbeat or banner before the app can repaint
+            await delivered.wait()
+            await asyncio.sleep(0)  # the delayed accessibility read has started
+            if finish != "before":
+                delivered.clear()
+                clock.now += 0.11
+                paint.set()
+                await delivered.wait()
+                tables.set()
+                await asyncio.sleep(0)
+            yield json.dumps({"type": "task.updated", "data": {"title": sc.transcript, "state": "done"}})
+
+    monkeypatch.setattr(client, "connect", lambda *a, **k: Wire())
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(
+        bench,
+        "asyncio",
+        SimpleNamespace(Event=asyncio.Event, timeout=asyncio.timeout, create_task=asyncio.create_task, sleep=sleep),
+    )
+    args = SimpleNamespace(
+        timeout=2, busy_screen=busy, busy_ms=250, ax_ms=100, exec_ms=0, render_ms=150, endpoint="release:0"
+    )
+    pcm = b"\0\x10" * 960
+    result = asyncio.run(bench.one_run(0, sc, pcm, 0.04, args, bench.random.Random(1), bench.BenchFixture()))
+    assert result["state"] == "done" and result["acted"] == ["press cmd+f"]
+    assert result["ok"] is (finish == "after")
+    assert pictures == ([False, False] if finish == "before" else [False, False, True])
+    if finish == "after":
+        assert counts == {1: 3, 2: 0, 3: 4}
+
+
 def test_table_reports_p50_p95_and_success(bench):
     runs = [
         dict(
