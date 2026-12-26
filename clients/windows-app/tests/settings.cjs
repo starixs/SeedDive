@@ -85,16 +85,26 @@ const assets=path.resolve(__dirname,"../ui");
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
         if(req.action==="toggle")m.enabled=req.enabled;
         if(req.action==="add")m.preferences.unshift(req.text);
+        if(req.action==="edit"){
+          const idx=m.preferences.indexOf(req.old_text);
+          if(idx>=0)m.preferences[idx]=req.text;
+        }
         if(req.action==="remove")m[req.kind]=m[req.kind].filter(t=>t!==req.text);
         if(req.action==="clear"){m.tasks=[];m.preferences=[];}
         return structuredClone(m);
       }
       if(req.op==="notes"){
         const notes=window.notes??={};
-        if(req.action==="add")notes[req.app]=[req.text];
+        if(req.action==="add")(notes[req.app]??=[]).push(req.text);
+        if(req.action==="update"&&notes[req.app])notes[req.app][req.index]=req.text;
+        if(req.action==="remove_line"&&notes[req.app]){
+          notes[req.app].splice(req.index,1);
+          if(!notes[req.app].length)delete notes[req.app];
+        }
         if(req.action==="remove")delete notes[req.app];
         return {choices:["Sample"],notes};
       }
+      if(req.op==="funnel")return {ok:true,stage:req.stage};
       if(req.op==="whoami"){
         if(window.offline)throw new Error("服务暂不可用");
         return window.account||{signed:true,name:"示例账号",credits:123,debt:0};
@@ -522,8 +532,12 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#noteAdd");
   await page.locator("#memoryOn").scrollIntoViewIfNeeded();
   await snap("memory");
-  await page.click("#memoryList button");
-  assert.doesNotMatch(await page.innerText("#memoryList"),/默认用中文回复/);
+  await page.click('#memoryList button[aria-label="编辑这条偏好"]');
+  await page.fill("#memoryList .inlineEdit","默认用简明中文回复");
+  await page.press("#memoryList .inlineEdit","Enter");
+  assert.match(await page.innerText("#memoryList"),/默认用简明中文回复/);
+  await page.click('#memoryList button[aria-label="删除这条偏好"]');
+  assert.doesNotMatch(await page.innerText("#memoryList"),/默认用简明中文回复/);
   await page.click("#memoryClear");
   await page.click("#memoryCancel");
   assert.match(await page.innerText("#memoryList"),/测试任务/);
@@ -531,8 +545,12 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#memoryClear");
   assert.match(await page.innerText("#memoryList"),/还没有/);
   assert.match(await page.innerText("#noteList"),/只在这个应用/);
-  await page.click("#noteList button");
-  await page.click("#noteList button");
+  await page.click('#noteList button[aria-label="编辑这条备注"]');
+  await page.fill("#noteList .inlineEdit","只在这个应用里改过一次");
+  await page.press("#noteList .inlineEdit","Enter");
+  assert.match(await page.innerText("#noteList"),/只在这个应用里改过一次/);
+  await page.click('#noteList button[aria-label="删除这条备注"]');
+  await page.click('#noteList button[aria-label="删除这条备注"]');
   assert.equal(await page.innerText("#noteList"),"");
   await page.uncheck("#memoryOn");
   await page.fill("#memoryText","尚未添加");

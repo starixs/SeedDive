@@ -1099,13 +1099,15 @@ function settings(){
     $("noteApp").disabled=$("noteText").disabled=true;
     noteButton();
   }
-  async function notesAction(action,app,text){
+  async function notesAction(action,app,text,index){
     const n=++noteVersion,chosen=$("noteApp").value;
     $("noteApp").disabled=$("noteText").disabled=true;
     noteButton();
     for(const b of $("noteList").querySelectorAll("button"))b.disabled=true;
     try{
-      const {choices,notes}=await request("notes",{action,app,text});
+      const payload={action,app,text};
+      if(typeof index==="number")payload.index=index;
+      const {choices,notes}=await request("notes",payload);
       if(n!==noteVersion)return;
       $("noteStatus").textContent="";
       $("noteApp").replaceChildren(new Option("选择正在运行的应用",""));
@@ -1114,18 +1116,44 @@ function settings(){
       if(action==="add")$("noteText").value="";
       $("noteList").replaceChildren();
       for(const [name,lines] of Object.entries(notes)){
-        const row=document.createElement("div"),label=document.createElement("strong"),
-          body=document.createElement("span"),remove=document.createElement("button");
-        label.textContent=name;
-        body.textContent=lines.join("\n");
-        remove.textContent="移除";
-        remove.onclick=()=>{
-          if(remove.textContent==="确认移除全部")notesAction("remove",name);
-          else remove.textContent="确认移除全部";
-        };
-        remove.onblur=()=>{remove.textContent="移除";};
-        row.append(label,body,remove);
-        $("noteList").append(row);
+        lines.forEach((line,idx)=>{
+          const row=document.createElement("div"),label=document.createElement("strong"),
+            body=document.createElement("span"),edit=document.createElement("button"),
+            remove=document.createElement("button");
+          label.textContent=idx===0?name:"";
+          body.textContent=line;
+          edit.type="button";
+          edit.className="editBtn";
+          edit.textContent="编辑";
+          edit.setAttribute("aria-label","编辑这条备注");
+          edit.onclick=()=>{
+            const input=document.createElement("input");
+            input.type="text";input.maxLength=200;input.value=line;input.className="inlineEdit";
+            const save=document.createElement("button"),cancel=document.createElement("button");
+            save.type="button";save.textContent="保存";
+            cancel.type="button";cancel.textContent="取消";
+            const commit=()=>{const next=input.value.trim();if(next)notesAction("update",name,next,idx);};
+            save.onclick=commit;
+            cancel.onclick=()=>notesAction("read");
+            input.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();commit();}else if(ev.key==="Escape")notesAction("read");};
+            row.replaceChildren(label,input,save,cancel);
+            input.focus();
+          };
+          remove.type="button";
+          remove.textContent="删除";
+          remove.setAttribute("aria-label","删除这条备注");
+          remove.onclick=()=>{
+            if(lines.length===1){
+              if(remove.textContent==="确认移除全部")notesAction("remove",name);
+              else remove.textContent="确认移除全部";
+            }else{
+              notesAction("remove_line",name,undefined,idx);
+            }
+          };
+          remove.onblur=()=>{remove.textContent="删除";};
+          row.append(label,body,edit,remove);
+          $("noteList").append(row);
+        });
       }
     }catch(e){
       if(n===noteVersion)$("noteStatus").textContent=String(e);
@@ -1168,10 +1196,33 @@ function settings(){
           content=document.createElement("span"),remove=document.createElement("button");
         tag.textContent=label;
         content.textContent=text;
+        remove.type="button";
         remove.textContent="删除";
         remove.setAttribute("aria-label","删除这条"+label);
         remove.onclick=()=>memoryAction("remove",{kind,text});
-        row.append(tag,content,remove);
+        if(kind==="preferences"){
+          const edit=document.createElement("button");
+          edit.type="button";
+          edit.className="editBtn";
+          edit.textContent="编辑";
+          edit.setAttribute("aria-label","编辑这条偏好");
+          edit.onclick=()=>{
+            const input=document.createElement("input");
+            input.type="text";input.maxLength=200;input.value=text;input.className="inlineEdit";
+            const save=document.createElement("button"),cancel=document.createElement("button");
+            save.type="button";save.textContent="保存";
+            cancel.type="button";cancel.textContent="取消";
+            const commit=()=>{const next=input.value.trim();if(next)memoryAction("edit",{old_text:text,text:next});};
+            save.onclick=commit;
+            cancel.onclick=()=>{if(stored)showMemory(stored);};
+            input.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();commit();}else if(ev.key==="Escape"&&stored)showMemory(stored);};
+            row.replaceChildren(tag,input,save,cancel);
+            input.focus();
+          };
+          row.append(tag,content,edit,remove);
+        }else{
+          row.append(tag,content,remove);
+        }
         list.append(row);
       }
     }
@@ -1240,7 +1291,17 @@ function settings(){
         a.expired?"登录已过期，请重新登录":"未登录";
       $("login").hidden=a.signed;
       $("logout").hidden=!a.signed;
-      $("accountNote").textContent=a.debt>0?"当前欠费 "+a.debt+" 积分，请充值后继续使用。":a.signed&&a.credits<=0?"积分不足，请充值后继续使用。":"";
+      const unlock=a.onboardingUnlock;
+      let onboardingNote="";
+      if(a.signed&&a.debt<=0&&a.credits>0){
+        const parts=[];
+        if(a.timedCredits>0)parts.push("含 "+a.timedCredits+" 限时体验分");
+        if(unlock&&unlock.status==="active"&&unlock.remaining_credits>0){
+          parts.push("待解锁 "+unlock.remaining_credits+" 永久分（已解锁 "+unlock.unlocked_credits+"/"+unlock.total_unlockable+"）");
+        }
+        onboardingNote=parts.join(" · ");
+      }
+      $("accountNote").textContent=a.debt>0?"当前欠费 "+a.debt+" 积分，请充值后继续使用。":a.signed&&a.credits<=0?"积分不足，请充值后继续使用。":onboardingNote;
       if(official&&!a.signed){
         $("accountBanner").hidden=false;
         $("accountBannerText").textContent=a.expired?"锐识账号登录已过期，请重新登录":"未登录锐识账号";
@@ -1742,6 +1803,7 @@ function settings(){
     if(!$("obTarget").value||$("obTarget").value!==draftScope.target)return;
     Object.assign(p,draftScope,{label:$("obTarget").selectedOptions[0].text});
     save(p);closeSetup();render();
+    if(p.provider==="raixis")request("funnel",{stage:"share_selected",mode:p.mode}).catch(()=>{});
   };
   $("obBack").onclick=()=>setupStep(false);
   $("obClose").onclick=closeSetup;
