@@ -408,6 +408,8 @@ class _LiveContext(ContextManager):
         self._rev = 0
         self._revoke_rev = 0
         self._proxy_snapshot: tuple[str, ...] | None = None
+        self._proxy_request = 0
+        self._proxy_published = 0
         self._purge_on_exit_prefix: str | None = None
 
     previewing = False
@@ -443,6 +445,14 @@ class _LiveContext(ContextManager):
             return False
         return self._persistence_enabled
 
+    def _store_write(self, method: Callable[..., int | None], *args: Any) -> Callable[[], int | None]:
+        if self.store.path != ":memory:":
+            # Disk writes get their own current settings on the worker.
+            return partial(method, *args)
+        # RAM writes run synchronously on the owner loop. Take a fresh read
+        # of environment credentials at execution, without OS proxy IPC.
+        return lambda: method(*args, scrub=self._memory_scrubber())
+
     def _enqueue_write(self, step: int | None, write: Callable[[], Any], *, generation: int | None = None) -> None:
         if not self._can_write_store(generation):
             return
@@ -452,10 +462,10 @@ class _LiveContext(ContextManager):
     def _queue_checkpoint(self, *, generation: int | None = None) -> None:
         if not self._stable_scope or self.store.path == ":memory:" or not self._can_write_store(generation):
             return
-        payload = self.checkpoint_payload()
+        snapshot = self._checkpoint_snapshot()
         self._enqueue_write(
             None,
-            partial(self.store.write_file, self._prefix + CHECKPOINT_VFS_PATH, payload, redact=False),
+            partial(self.store.write_checkpoint, self._prefix + CHECKPOINT_VFS_PATH, snapshot),
             generation=generation,
         )
 
@@ -474,7 +484,7 @@ class _LiveContext(ContextManager):
             self._pending[turn.step_id] = turn.frame
         record = replace(turn, recalled_frame=None)
         self._enqueue_write(
-            turn.step_id, partial(self.store._archive_turn, record, self._prefix), generation=generation
+            turn.step_id, self._store_write(self.store._archive_turn, record, self._prefix), generation=generation
         )
         self._queue_checkpoint(generation=generation)
 
@@ -489,7 +499,7 @@ class _LiveContext(ContextManager):
         self._durable_rev += 1
         self._enqueue_write(
             None,
-            partial(self.store.append_note, self._prefix + "vfs/notes.md", note),
+            self._store_write(self.store.append_note, self._prefix + "vfs/notes.md", note),
             generation=generation,
         )
 
@@ -518,7 +528,7 @@ class _LiveContext(ContextManager):
         self._voice_goal = f"voice_goal:{status}:{active_text}"
         self._enqueue_write(
             None,
-            partial(self.store.upsert_task, self._prefix + "voice_goal", active_text, status),
+            self._store_write(self.store.upsert_task, self._prefix + "voice_goal", active_text, status),
             generation=generation,
         )
         self._queue_checkpoint(generation=generation)
@@ -637,7 +647,9 @@ class _LiveContext(ContextManager):
             self._compacted_summary = compact_lines_budget(
                 f"{self._compacted_summary}\n{safe_summary}".strip(), max_chars=1200
             )
-            self._enqueue_write(None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary))
+            self._enqueue_write(
+                None, self._store_write(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary)
+            )
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
             tasks.append(self._voice_goal)
@@ -1266,9 +1278,12 @@ class QwenDirectLiveAgent:
         # urllib may consult macOS SystemConfiguration. That synchronous
         # call can block the loop between a frame and its queued writes.
         revision = self.context.revoke_generation
+        self.context._proxy_request += 1
+        request = self.context._proxy_request
         passwords = await asyncio.to_thread(proxy_passwords)
-        if not self._closed and revision == self.context.revoke_generation:
+        if not self._closed and revision == self.context.revoke_generation and request > self.context._proxy_published:
             self.context._proxy_snapshot = tuple(passwords)
+            self.context._proxy_published = request
 
     async def start(self) -> None:
         try:
