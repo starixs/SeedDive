@@ -12,6 +12,7 @@ import time
 
 from PIL import Image, ImageDraw
 
+from brain_host import as_brain_host
 from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.live.qwen_direct import (
@@ -121,7 +122,17 @@ def test_copy_view_changed_allows_static_inspect_to_cruise_and_rejects_scroll():
     assert _copy_view_changed(hires, moved_cruise) is True
 
 
-def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked():
+def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    _check_copy("macos", "cmd+c")
+
+
+def test_windows_copy_uses_windows_shortcuts_and_same_clipboard_guards(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    _check_copy("windows", "ctrl+c")
+
+
+def _check_copy(platform, shortcut):
     async def _run():
         events: list[dict] = []
         holder: list[Session | None] = [None]
@@ -162,6 +173,7 @@ def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked():
                     )
 
         s = Session(Config(stt="none"), _WS())
+        s.platform = platform
         s.owner = True
         s.modes = {"drive", "background"}
         s.mode = "drive"
@@ -178,9 +190,9 @@ def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked():
         )
         await agent.start()
         try:
-            # Verify macOS platform & browsing/copy guidance in system prompt
+            # Verify host-specific shortcuts and browsing/copy guidance in system prompt
             sp = agent.context.system_prompt
-            assert "cmd+c" in sp and "copy X Y W H" in sp and "非精细化快速定位" in sp
+            assert shortcut in sp and "copy X Y W H" in sp and "非精细化快速定位" in sp
 
             # Push hires inspect frame + static cruise heartbeat to prove continuity
             f_hires = _render_frame(2048, 1280, card=(200, 320, 1400, 620), seq=1, ts=100.0)
@@ -198,7 +210,15 @@ def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked():
 
             # Normal turn succeeds immediately via clipboard_verified without legacy English `say`
             rcpt, ctrl = await agent._dispatch_dsl(cmd, f_hires, time.monotonic(), readonly=False)
+            if platform == "windows":
+                # Windows cannot negotiate seed.direct. Changing image geometry
+                # invalidates the old command even when the visible region is stable.
+                assert not s.direct_live_client
+                assert rcpt == "stale_target"
+                assert not any(e["type"] == "computer.commands" for e in events)
+                rcpt, ctrl = await agent._dispatch_dsl(cmd, f_cruise, time.monotonic(), readonly=False)
             assert rcpt == "clipboard_copied" and ctrl == "observe"
+            assert sum(e["type"] == "computer.commands" for e in events) == 1
             assert not any(e["type"] == "say" and "clipboard" in e["data"].get("text", "").lower() for e in events)
         finally:
             await agent.close()
