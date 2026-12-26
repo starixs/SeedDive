@@ -554,15 +554,20 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         ensuring buffered bursts (e.g. post-speaker-lock drains or queued
         utterances) never exceed the Raixis/DashScope single-frame limit (4400).
         """
-        if self._ws is None or not pcm_chunk:
+        ws = self._ws
+        if ws is None or not pcm_chunk:
             return False
         step = CHUNK_BYTES * 10  # 6,400 bytes = 200 ms (~8.5 KiB base64 JSON per frame)
         try:
             for off in range(0, len(pcm_chunk), step):
+                if self._ws is not ws:
+                    return False
                 part = pcm_chunk[off : off + step]
-                await self._ws.send(
+                await ws.send(
                     json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(part).decode("ascii")})
                 )
+                if self._ws is not ws:
+                    return False
                 self._sent_any_audio = True
                 self._prestreamed.extend(part)
         except ConnectionClosed as exc:

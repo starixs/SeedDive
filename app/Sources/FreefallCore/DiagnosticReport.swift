@@ -180,7 +180,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
         "agent": ["skydive", "planner", "seed"],
-        "ev": ["session_start", "step", "tool", "turn_end", "session_end"],
+        "ev": ["session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
@@ -192,6 +192,11 @@ public enum DiagnosticReport {
         "outcome": ["done", "asked", "failed", "cancelled", "blocked", "max_steps", "max_turns",
                     "error", "incomplete", "stopped", "stuck", "timeout", "unverified", "ok", "other"],
         "tool": ["cua_run_code", "act", "draw", "task", "inspect", "find", "say", "check", "submit_task", "other"],
+        "speaker_reason": [
+            "too_short", "mismatch", "insufficient_speech", "model_error", "profile_revoked",
+            "invalid_embedding", "borderline_deferred", "local_stop", "cancelled",
+            "buffer_limit", "invalid_pcm", "other",
+        ],
     ]
 
     private static let agentTraceIntKeys: Set<String> = [
@@ -199,6 +204,7 @@ public enum DiagnosticReport {
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
         "cmds", "roi_blk", "barge", "ws_roll", "compactions",
         "ttft_ms", "dur_ms", "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
+        "code", "voiced_ms",
     ]
 
     private static let agentTraceVerbs: Set<String> = [
@@ -209,10 +215,11 @@ public enum DiagnosticReport {
     ]
 
     private static let agentTraceReceipts: Set<String> = [
-        "ok", "dispatched", "verified", "waited", "scheduled_inspect", "recalled",
+        "ok", "dispatched", "dispatched_no_visual_change", "verified", "waited", "scheduled_inspect", "recalled",
         "history_unavailable", "note_saved", "done", "asked", "answer", "no_command",
         "no_command_retry", "loop_blocked_same_zone", "skipped_roi_mutated",
-        "skipped_stale_context", "stale_target", "stale_view", "no_ack", "effect_unknown",
+        "skipped_stale_context", "stale_target", "stale_view", "not_dispatched", "no_ack", "effect_unknown",
+        "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
         "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
         "no_frame", "cancelled", "authority_blocked", "denied", "error", "none", "other",
@@ -225,7 +232,8 @@ public enum DiagnosticReport {
     private static let agentTraceErrors: Set<String> = [
         "realtime_timeout", "response_cancelled", "response_incomplete", "response_failed",
         "provider_error", "frame_held", "no_frame", "cancelled", "stale_target", "stale_view",
-        "no_ack", "effect_unknown", "loop_blocked_same_zone", "skipped_roi_mutated",
+        "not_dispatched", "no_ack", "effect_unknown", "local_ax_guard_confirm",
+        "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed", "loop_blocked_same_zone", "skipped_roi_mutated",
         "open_not_found", "open_unavailable", "open_needs_location", "draw_failed",
         "authority_blocked", "start_failed", "scope_changed", "sharing_disabled",
         "window_lost", "app_not_in_front", "off_target_app", "off_target_window",
@@ -234,7 +242,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceAllKeys: Set<String> = Set(agentTraceEnumValues.keys)
         .union(agentTraceIntKeys)
-        .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "rcpt", "caps", "err"])
+        .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "rcpt", "caps", "err", "speaker_similarity"])
 
     /// Strictly validates a content-free `agent.trace key=value ...` line so tampered
     /// or malformed log lines can never smuggle user text, paths, URLs, or secrets.
@@ -281,6 +289,8 @@ public enum DiagnosticReport {
                 guard agentTraceErrors.contains(val)
                     || val.firstMatch(of: #/^[A-Z][A-Za-z0-9]{1,39}(?:Error|Exception|Warning|Timeout|Cancelled)$/#) != nil
                 else { return nil }
+            } else if key == "speaker_similarity" {
+                guard val.firstMatch(of: #/^-?(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$/#) != nil else { return nil }
             }
             seen.insert(key)
         }

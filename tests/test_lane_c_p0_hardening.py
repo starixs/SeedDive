@@ -7,7 +7,6 @@ import json
 import sqlite3
 import time
 from io import BytesIO
-from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,14 +15,14 @@ from PIL import Image, ImageDraw
 import brain_host
 from freefall.config import RAIXIS_SKYDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server.session import HEADER, Session
+from freefall.server.session import Session
 from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
 from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
 from freefall.skydive.context import ColdMemoryStore
 from freefall.skydive.dsl import ActionCommand
 from freefall.skydive.fast_lane import match_fast_lane
 from freefall.skydive.pointer_trail import HumanPointerTrail
-from freefall.skydive.roi_guard import check_frame_roi_mutation, check_tile_grid_roi_mutation
+from freefall.skydive.roi_guard import check_frame_roi_mutation
 from freefall.skydive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, rgb_grid_to_luma, scale_frame
 from freefall.types import Frame
 
@@ -132,7 +131,9 @@ def test_roi_small_app_window_caret_zero_false_positive_and_icon_swap_caught(siz
     icon_after = before.copy()
     ImageDraw.Draw(icon_before).rectangle((cx - 10, cy - 10, cx + 9, cy + 9), fill=(30, 120, 240))
     ImageDraw.Draw(icon_after).rectangle((cx - 10, cy - 10, cx + 9, cy + 9), fill=(230, 50, 50))
-    res_swap = check_frame_roi_mutation(_frame_with_grid(icon_before, seq=1), _frame_with_grid(icon_after, seq=2), xn, yn)
+    res_swap = check_frame_roi_mutation(
+        _frame_with_grid(icon_before, seq=1), _frame_with_grid(icon_after, seq=2), xn, yn
+    )
     assert res_swap.mutated is True
 
 
@@ -200,7 +201,10 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
             cmd = ActionCommand(verb="click", args={"x": 500, "y": 500}, raw="click 500 500")
             receipt, control = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
             assert receipt.startswith("skipped_roi_mutated(")
-            assert control == "failed"
+            assert control == "observe"
+            _, ctrl2 = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
+            _, ctrl3 = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
+            assert ctrl2 == "observe" and ctrl3 == "failed"
         finally:
             await agent.close()
 

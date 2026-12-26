@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from ..act.keys import MODIFIERS, normalize_key, parse_combo
 from ..commands import _SMART, _unquote
 from ..draw import Bad, _quoted
 from ..draw import tokens as _draw_tokens
@@ -31,6 +32,7 @@ VERBS = frozenset(
         "scroll",
         "type",
         "key",
+        "copy",
         "wait",
         "inspect",
         "ask",
@@ -45,6 +47,8 @@ VERBS = frozenset(
         "draw_ink",
         "clear",
         "done",
+        "confirm_allow",
+        "confirm_deny",
     }
 )
 
@@ -71,6 +75,8 @@ _VERB_ALIASES = {
     "right-click": "right_click",
     "press": "key",
     "hotkey": "key",
+    "screenshot": "copy",
+    "crop": "copy",
     "sleep": "wait",
     "box": "draw_box",
     "circle": "draw_circle",
@@ -89,6 +95,9 @@ _VERB_ALIASES = {
     "拖动": "drag",
     "输入": "type",
     "按键": "key",
+    "截图": "copy",
+    "截屏": "copy",
+    "复制区域": "copy",
     "等待": "wait",
     "询问": "ask",
     "完成": "done",
@@ -113,7 +122,7 @@ _SEED_POINT_RE = re.compile(
 _XML_POINT_RE = re.compile(r'<(click|double_click|right_click|move)\s+x="(\d+)"\s+y="(\d+)"\s*/>', re.I)
 _SEPARATOR = re.compile(r"\s*,\s*|\s+")
 _NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
-_KEY_COMBO_RE = re.compile(r"[^\s+]+(?:\s*\+\s*[^\s+]+)*")
+_KEY_COMBO_RE = re.compile(r"(?:\+|[^\s+]+(?:\s*\+\s*(?:\+|[^\s+]+))*)")
 _OPTION_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 _TRAILING_GRID_NOTE_RE = re.compile(r"\s+(?:on\s+0[-–]1000\s+grid\.?|in\s+normalized\s+coords\.?)$", re.I)
 _UNSUPPORTED_OVERLAY_FLAGS = frozenset({"keep", "straight"})
@@ -419,20 +428,43 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             return None
         return ActionCommand(verb, {"text": name}, raw=raw)
 
+    if verb == "copy":
+        nums = _coordinates(_SEPARATOR.split(rest), 4)
+        if nums is None:
+            return None
+        x, y, w, h = nums
+        if (x + w > 1000 or y + h > 1000) and w > x and h > y:
+            w, h = w - x, h - y
+        if w <= 0 or h <= 0:
+            return None
+        return ActionCommand("copy", {"x": x, "y": y, "w": w, "h": h}, raw=raw)
+
     if verb == "type":
-        text = (
-            _parse_single_quoted(rest)
-            if rest[:1].translate(_SMART) in "\"'"
-            else ("" if verb_word[:1].isupper() else rest)
-        )
+        if rest[:1].translate(_SMART) in "\"'":
+            parsed_q = _parse_single_quoted(rest)
+            if parsed_q is not None:
+                text = parsed_q
+            elif verb_word[:1].isupper():
+                text = ""
+            else:
+                text = rest
+        else:
+            text = "" if verb_word[:1].isupper() else rest
         return ActionCommand("type", {"text": text}, raw=raw) if text else None
 
     if verb == "key":
-        combo = (
-            _parse_single_quoted(rest)
-            if rest[:1].translate(_SMART) in "\"'"
-            else ("" if verb_word[:1].isupper() else rest.rstrip("."))
-        )
+        if rest[:1].translate(_SMART) in "\"'":
+            combo = _parse_single_quoted(rest)
+        else:
+            raw_combo = rest.rstrip(".")
+            if " " in raw_combo and "+" not in raw_combo:
+                toks = raw_combo.split()
+                if 2 <= len(toks) <= 4 and all(normalize_key(t) in MODIFIERS for t in toks[:-1]):
+                    raw_combo = "+".join(toks)
+            if verb_word[:1].isupper():
+                combo = raw_combo if parse_combo(raw_combo) is not None else ""
+            else:
+                combo = raw_combo
         return ActionCommand("key", {"combo": combo}, raw=raw) if combo and _KEY_COMBO_RE.fullmatch(combo) else None
 
     if verb == "wait":
@@ -440,7 +472,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         ms = max(0, min(10_000, round(float(nums[0])))) if nums is not None else 300
         return ActionCommand("wait", {"ms": ms}, raw=raw)
 
-    if verb == "clear":
+    if verb in ("clear", "confirm_allow", "confirm_deny"):
         return ActionCommand(verb, {}, raw=raw) if not rest else None
 
     if verb == "inspect":

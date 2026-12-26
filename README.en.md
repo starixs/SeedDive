@@ -273,10 +273,16 @@ StarDive additions and modifications by Starixs are licensed under the [PolyForm
 
 <blockquote>
 
-- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.23; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
+- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.24; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
 - **[base](https://github.com/starixs/StarDive/tree/base)** preserves the pre-redesign `0.6.0` baseline; see the [integration ledger](docs/base/upstream.md) and [original benchmarks](BENCHMARKS.md) for historical records.
 - Initiated by [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) and independently maintained by Starixs and the community. Brand names indicate compatibility only.
 
 </blockquote>
 
 </details>
+
+## [Our position on Anthropic](NOTICE.md#anthropic-en)
+
+We firmly support the “No Claude” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
+
+We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technological barriers, stifle fair competition, and restrict others’ freedom to innovate. We refuse to support its technological monopoly in any way and call on developers worldwide to join us in resisting these practices.

@@ -141,7 +141,47 @@ public final class LocalAXGuard {
         "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站", "🗑",
         "delete", "permanently delete", "remove", "erase", "trash", "uninstall",
         "wipe", "empty trash", "discard changes", "format disk", "format drive", "format volume",
+        // Outbound send actions (buttons/menu items; editable inputs only prompt on Return submit)
+        "发送", "發送", "立即发送", "立即發送", "确认发送", "確認發送",
+        "发送消息", "發送消息", "发送邮件", "發送郵件", "发出", "發出",
+        "传送", "傳送", "传送消息", "傳送訊息",
+        "send", "resend", "send now", "send message", "send email", "send mail", "send reply", "post reply",
     ] + exactNames
+
+    private static let sendRiskKeywords: Set<String> = [
+        "发送", "發送", "立即发送", "立即發送", "确认发送", "確認發送",
+        "发送消息", "發送消息", "发送邮件", "發送郵件", "发出", "發出",
+        "传送", "傳送", "传送消息", "傳送訊息",
+        "send", "resend", "send now", "send message", "send email", "send mail", "send reply", "post reply",
+    ]
+
+    private static let searchOrAddressHints: [String] = [
+        "搜索", "查找", "筛选", "过滤", "地址", "百度搜索", "百度一下",
+        "search", "find", "filter", "address", "url", "location",
+    ]
+
+    private static let chatOrMailComposerHints: [String] = [
+        "消息", "聊天", "回复", "回覆", "评论", "評論", "私信", "发给", "發給",
+        "发送", "發送", "传送", "傳送", "邮件", "郵件", "写信", "寫信", "群聊",
+        "chat", "message", "reply", "comment", "composer", "send", "mail", "imessage", "dm",
+    ]
+
+    private static let documentFileExtensions: [String] = [
+        ".md", ".txt", ".doc", ".docx", ".rtf", ".pages", ".tex", ".csv",
+        ".py", ".swift", ".rs", ".js", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml", ".html", ".css",
+    ]
+
+    private static let safeExactSendLabels: Set<String> = [
+        "已发送", "已發送", "已发出", "已發出", "已传送", "已傳送",
+        "发件箱", "發件箱", "发送箱", "發送箱", "发送人", "發送人", "发送者", "發送者", "发送方", "發送方",
+        "send history", "send settings", "send status", "send log", "send logs", "auto send settings",
+    ]
+
+    private static let safeSendNavigationSuffixes: [String] = [
+        "记录", "記錄", "历史", "歷史", "设置", "設置", "状态", "狀態",
+        "时间", "時間", "方式", "失败", "失敗", "成功", "明细", "明細", "列表", "偏好",
+        "history", "settings", "preferences", "status",
+    ]
 
     public static let defaultSafePhrases: [String] = [
         "保存草稿", "存草稿", "save draft", "取消", "cancel", "关闭", "close",
@@ -196,6 +236,12 @@ public final class LocalAXGuard {
         "withdraw": ["withdraw history", "withdraw record", "withdraw limit", "withdraw fee", "withdraw status", "withdraw rule"],
         "withdrawal": ["withdrawal history", "withdrawal record", "withdrawal limit", "withdrawal fee", "withdrawal status", "withdrawal rule"],
         "redeem": ["redeem code", "redeem history", "redeem record", "redeem rules"],
+        "发送": ["已发送", "发送箱", "发件箱", "定时发送设置", "自动发送设置"],
+        "發送": ["已發送", "發送箱", "發件箱", "定時發送設置", "自動發送設置"],
+        "发出": ["已发出"],
+        "發出": ["已發出"],
+        "传送": ["已传送"],
+        "傳送": ["已傳送"],
     ]
 
     public let riskKeywords: [String]
@@ -299,6 +345,54 @@ public final class LocalAXGuard {
         return safePhrases.contains { candidate == $0.lowercased() }
     }
 
+    public static func isSearchOrAddressField(_ snap: AXTargetSnapshot) -> Bool {
+        if snap.role == "AXSearchField" { return true }
+        let isInput = AXNode.textRoles.contains(snap.role) || snap.role == "AXComboBox"
+        guard isInput else { return false }
+        let lower = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return searchOrAddressHints.contains { hint in
+            if hint.allSatisfy(\.isASCII) {
+                let pattern = "\\b" + NSRegularExpression.escapedPattern(for: hint) + "\\b"
+                return lower.range(of: pattern, options: .regularExpression) != nil
+            }
+            return lower.contains(hint)
+        }
+    }
+
+    private static func isSafeSendNavigationLabel(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+        guard !lower.isEmpty else { return false }
+        if safeExactSendLabels.contains(lower) { return true }
+        return safeSendNavigationSuffixes.contains { suffix in
+            if suffix.allSatisfy(\.isASCII) {
+                return lower == suffix || lower.hasSuffix(" " + suffix)
+            }
+            return lower.hasSuffix(suffix)
+        }
+    }
+
+    /// True when Return/Enter in an editable text control likely sends a chat message,
+    /// reply, comment, or email (excluding search/address fields and ordinary document editors).
+    public static func isChatOrMailComposer(_ snap: AXTargetSnapshot) -> Bool {
+        let isInput = AXNode.textRoles.contains(snap.role) || snap.role == "AXComboBox"
+        guard isInput, !isSearchOrAddressField(snap) else { return false }
+        let lower = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        // Exclude ordinary document/code filenames (e.g. "邮件模板.md", "chat_notes.txt").
+        if documentFileExtensions.contains(where: { lower.hasSuffix($0) }) { return false }
+        return chatOrMailComposerHints.contains { hint in
+            if hint.allSatisfy(\.isASCII) {
+                let pattern = "\\b" + NSRegularExpression.escapedPattern(for: hint) + "\\b"
+                return lower.range(of: pattern, options: .regularExpression) != nil
+            }
+            return lower.contains(hint)
+        }
+    }
+
     static func matchRiskKeyword(in snap: AXTargetSnapshot, riskKeywords: [String] = defaultRiskKeywords,
                                  safePhrases: [String] = defaultSafePhrases,
                                  forReturnSubmit: Bool = false) -> String? {
@@ -320,9 +414,38 @@ public final class LocalAXGuard {
             }
         }
         if isBacksOut(snap, safePhrases: safePhrases) { return nil }
-        // Never treat user-typed text inside a text field as a high-risk button caption.
-        let ownText = AXNode.textRoles.contains(snap.role) ? snap.nameText : snap.combinedText
-        if let matched = matchKeyword(in: ownText, title: snap.title, label: snap.label, riskKeywords: riskKeywords) {
+        let isTextInput = AXNode.textRoles.contains(snap.role) || snap.role == "AXSearchField" || snap.role == "AXComboBox"
+        let nonSendKeywords = riskKeywords.filter { !sendRiskKeywords.contains($0.lowercased()) }
+        if isTextInput {
+            if forReturnSubmit {
+                if isChatOrMailComposer(snap) && riskKeywords.contains(where: { sendRiskKeywords.contains($0.lowercased()) }) {
+                    return "发送"
+                }
+            }
+            // Clicking an editable field only focuses it, and Return in a search/document field does not send:
+            // exclude send keywords from both ownText and enclosing dialog title.
+            let isDocumentFile = documentFileExtensions.contains {
+                snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix($0)
+            }
+            let effectiveKeywords = (forReturnSubmit && !isSearchOrAddressField(snap) && !isDocumentFile)
+                ? riskKeywords
+                : nonSendKeywords
+            if let matched = matchKeyword(in: snap.nameText, title: snap.title, label: snap.label,
+                                          riskKeywords: effectiveKeywords) {
+                return matched
+            }
+            if !snap.dialog.isEmpty,
+               let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "",
+                                              riskKeywords: effectiveKeywords) {
+                return dialogMatch
+            }
+            return nil
+        }
+        // Non-text controls (buttons, menu items, links) match all risk keywords including explicit Send,
+        // while excluding passive send navigation/history/settings entries.
+        let controlKeywords = isSafeSendNavigationLabel(snap.combinedText) ? nonSendKeywords : riskKeywords
+        if let matched = matchKeyword(in: snap.combinedText, title: snap.title, label: snap.label,
+                                      riskKeywords: controlKeywords) {
             return matched
         }
         if !snap.dialog.isEmpty,
@@ -397,6 +520,16 @@ public final class LocalAXGuard {
         if normalized.contains("shift") && normalized.contains("forwarddelete") {
             return "⇧ForwardDelete"
         }
+        return nil
+    }
+
+    /// Returns a human-readable label when `keys` combined with `held` forms an outbound send shortcut
+    /// (`⌘Return` or `⌃Return` in chat/mail/web forms), excluding `⌥Return`.
+    public static func matchSendKeyChord(keys: [String], held: Set<String> = []) -> String? {
+        let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
+        guard normalized.contains("return"), !normalized.contains("option") else { return nil }
+        if normalized.contains("cmd") { return "⌘Return" }
+        if normalized.contains("control") { return "⌃Return" }
         return nil
     }
 

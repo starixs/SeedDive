@@ -23,6 +23,8 @@
 pub mod audio;
 pub mod background;
 pub mod brain;
+#[cfg(any(windows, test))]
+mod capture_tiles;
 pub mod catalog;
 pub mod draw;
 pub mod frame;
