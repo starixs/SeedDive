@@ -221,9 +221,9 @@ def _copy_view_changed(frame, latest):
         return True
     if (frame.width, frame.height) == (latest.width, latest.height):
         return False
-    # Same shared surface across inspect (2048px) and cruise (1280px) heartbeats:
-    # permit cropping the source inspect frame when scene luma stayed static.
-    if not _same_scaled_surface(frame, latest):
+    # Same shared surface across inspect (2048px) and cruise (1280px or 32px-aligned)
+    # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
+    if not (_same_scaled_surface(frame, latest) or _same_tiled_surface(frame, latest)):
         return True
     from ..skydive.progress import _frame_stalled
     from ..skydive.vision import frame_tile_grid_luma

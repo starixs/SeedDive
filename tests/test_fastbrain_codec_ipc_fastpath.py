@@ -1,6 +1,7 @@
 """Offline checks at the Mac cruise, media ingress and live dispatch boundaries."""
 
 import asyncio
+import base64
 import json
 import threading
 from io import BytesIO
@@ -16,7 +17,7 @@ from freefall.config import Config
 from freefall.elements import ElementTable
 from freefall.live import qwen_direct
 from freefall.server import session
-from freefall.server.dispatch import LiveStep, _approval_mismatch
+from freefall.server.dispatch import LiveStep, _approval_mismatch, _copy_view_changed
 from freefall.server.session import HEADER, Session
 from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, compute_tile_dimensions, scale_frame
 from freefall.types import Frame
@@ -350,3 +351,43 @@ def test_live_scaling_offloads_only_misses(mac, monkeypatch, case):
         assert workers == []
     else:
         assert len(workers) == 1 and workers[0] != loop_thread
+
+
+@pytest.mark.parametrize(
+    ("meta", "hi_size", "cruise_size"),
+    [
+        ({"display": 1, "scale": 2}, (2048, 1330), (1088, 704)),
+        ({"display": 1, "scale": 1}, (1920, 1080), (1152, 640)),
+        ({"display": 1, "scale": 2}, (2048, 1280), (1088, 672)),
+        ({"display": 1, "scale": 2, "region": [0, 0, 1040, 570], "windows": 1}, (2048, 1122), (1152, 640)),
+    ],
+)
+def test_copy_view_accepts_static_aligned_cruise_after_inspect(meta, hi_size, cruise_size):
+    static_grid = base64.b64encode(bytes([100, 120, 140]) * 1024).decode("ascii")
+    changed_grid = base64.b64encode(bytes([220, 40, 40]) * 1024).decode("ascii")
+    hi = Frame(
+        encode_jpeg(Image.new("RGB", hi_size, (100, 120, 140))),
+        hi_size[0],
+        hi_size[1],
+        10.0,
+        seq=10,
+        meta=dict(meta, tile_grid=static_grid, meta_received=True),
+    )
+    cruise_static = Frame(
+        encode_jpeg(Image.new("RGB", cruise_size, (100, 120, 140))),
+        cruise_size[0],
+        cruise_size[1],
+        11.0,
+        seq=11,
+        meta=dict(meta, tile_grid=static_grid, meta_received=True),
+    )
+    cruise_changed = Frame(
+        encode_jpeg(Image.new("RGB", cruise_size, (220, 40, 40))),
+        cruise_size[0],
+        cruise_size[1],
+        12.0,
+        seq=12,
+        meta=dict(meta, tile_grid=changed_grid, meta_received=True),
+    )
+    assert _copy_view_changed(hi, cruise_static) is False
+    assert _copy_view_changed(hi, cruise_changed) is True
