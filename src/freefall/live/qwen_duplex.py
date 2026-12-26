@@ -125,8 +125,13 @@ class QwenDuplex:
         gate: AudioGate | None,
         recognizer,
         audio_eval=None,
+        *,
+        eou_default_silence_ms: int = 600,
+        eou_speculate_without_probe: bool = False,
     ):
         self.audio_eval = audio_eval
+        self.eou_default_silence_ms = eou_default_silence_ms
+        self.eou_speculate_without_probe = eou_speculate_without_probe
         self._packets = 0
         self.agent = agent
         # A custom stream_turn owns the complete request, including its audio.
@@ -271,7 +276,16 @@ class QwenDuplex:
                 ):
                     self.reset_candidate("superseded")
                 busy = a._busy or not a._queue.empty() or not self.events.empty() or self.current is not None
-                speech = Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy)
+                speech = Speech(
+                    a._capture_authority(),
+                    (self.epoch, str(event.utterance_id)),
+                    event.speech_ts,
+                    busy,
+                    eou=EOUController(
+                        default_silence_ms=self.eou_default_silence_ms,
+                        speculate_without_probe=self.eou_speculate_without_probe,
+                    ),
+                )
                 if busy:
                     self.holds.add(event.utterance_id)
                     a._speech_ready.clear()
@@ -446,7 +460,10 @@ class QwenDuplex:
                         candidate, token, text = value
                         if candidate is c and token == c.eou.utterance_id:
                             c.transcript = text
-                            if result := c.eou.on_semantic_probe(token, evaluate_semantic_closure(text or "")):
+                            if result := c.eou.on_semantic_probe(
+                                token,
+                                evaluate_semantic_closure(text or "", default_ms=c.eou.default_silence_ms),
+                            ):
                                 c.released = result[0].released_actions
                                 await self.finish(c)
                     elif kind in ("flush", "close"):

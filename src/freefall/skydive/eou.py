@@ -104,6 +104,8 @@ class EOUController:
         *,
         probe_ms: int = 200,
         speculate_ms: int = 300,
+        default_silence_ms: int = 600,
+        speculate_without_probe: bool = False,
         max_utterance_ms: int | None = None,
         long_speech_threshold_ms: int = 3500,
         long_default_ms: int = 1100,
@@ -115,13 +117,15 @@ class EOUController:
         self.voiced_ms = 0
         self.probe_ms = probe_ms
         self.speculate_ms = speculate_ms
+        self.default_silence_ms = default_silence_ms
+        self.speculate_without_probe = speculate_without_probe
         self.max_utterance_ms = max_utterance_ms
         self.state = EOUState.IDLE
         self.epoch = self.utterance_id = self.spec_id = 0
         self.pcm_buf = bytearray()
         self._held: list[Any] = []
         self.run: SpeculativeRun | None = None
-        self.closure = evaluate_semantic_closure("")
+        self.closure = evaluate_semantic_closure("", default_ms=self.default_silence_ms)
         self._elapsed = self._silence = 0
 
     @property
@@ -182,7 +186,7 @@ class EOUController:
                 self.utterance_id += 1
                 self.run = None
             if self.state != EOUState.SPEAKING or was_long != self.long_speech:
-                self.closure = self._adapt(evaluate_semantic_closure(""))
+                self.closure = self._adapt(evaluate_semantic_closure("", default_ms=self.default_silence_ms))
             self.state = EOUState.SPEAKING
             self._silence = 0
         else:
@@ -194,8 +198,11 @@ class EOUController:
         if self.state == EOUState.SPEAKING and self._silence >= self.probe_ms:
             self.state = EOUState.PAUSE_PROBING
             events.append(self._event("probe_asr"))
+        can_speculate = self.state == EOUState.PAUSE_EVALUATED or (
+            self.speculate_without_probe and self.state == EOUState.PAUSE_PROBING
+        )
         if (
-            self.state == EOUState.PAUSE_EVALUATED
+            can_speculate
             and not self.long_speech
             and self._silence >= self.speculate_ms
             and self.closure.tier != "extend"

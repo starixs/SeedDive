@@ -299,8 +299,8 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
                 .is_none_or(|p| !p.signed)
-            && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}))
         {
+            let val = execute(app.clone(), json!({"op": "whoami"}))?;
             app.state::<session_host::SessionHost>()
                 .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
         }

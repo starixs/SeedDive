@@ -203,28 +203,29 @@ const VOICE_SCRIPT_LINES=[
 function voiceProfile(hooks={}){
   const toggle=$("ownerOnly"),record=$("voiceRecord"),
     remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage"),badge=$("voiceBadge");
-  let status={loaded:false,enrolled:false,enabled:false,broken:false,speakerSaved:false};
+  let status={loaded:false,enrolled:false,enabled:false,broken:false,migrated:false};
   let deleting=false,active=null,pending=false,wizardCtx=null;
-  const isEnrolled=()=>Boolean(status.enrolled||status.speakerSaved);
+  const isEnrolled=()=>Boolean(status.enrolled);
   const isEnabled=()=>Boolean(status.enabled&&isEnrolled());
   function render(message){
     const busy=pending||!!active;
-    const enrolled=isEnrolled(), enabled=isEnabled();
+    const enrolled=isEnrolled(), enabled=isEnabled(), migrated=Boolean(status.migrated&&!enrolled&&!status.broken);
     toggle.disabled=busy||!!status.broken;
     toggle.checked=enabled;
     record.hidden=deleting;
     record.disabled=busy;
-    record.textContent=enrolled?"重新录制声纹（"+VOICE_ENROLL_SECONDS+" 秒）":"录制声纹（"+VOICE_ENROLL_SECONDS+" 秒）";
+    record.textContent=enrolled||migrated?"重新录制声纹（"+VOICE_ENROLL_SECONDS+" 秒）":"录制声纹（"+VOICE_ENROLL_SECONDS+" 秒）";
     cancel.hidden=!deleting;
     remove.hidden=!enrolled||busy;
     remove.textContent=deleting?"确认删除":"删除声纹";
     if(badge){
-      badge.textContent=status.broken?"声纹异常":enabled?"已开启 · 双模式共用":enrolled?"已录制 · 已关闭":"未录制 · 已关闭";
+      badge.textContent=status.broken?"声纹异常":enabled?"已开启 · 双模式共用":enrolled?"已录制 · 已关闭":migrated?"需重新录制":"未录制 · 已关闭";
       badge.className="badge"+(enabled?" ok":status.broken?"":" muted");
     }
     note.textContent=message!==undefined?message:(status.broken?"声纹无法读取，请删除并重新录制。":
+      migrated?"声纹模型已升级至高精度版，请重新录制 "+VOICE_ENROLL_SECONDS+" 秒声纹。":
       enabled?"已开启，单次录音与连续语音共用此本机声纹。":enrolled?"已在本机保存声纹，当前过滤未开启。":"未录制，当前已关闭声纹校验。");
-    hooks.onStatus?.({enrolled,enabled,broken:!!status.broken,loaded:!!status.loaded});
+    hooks.onStatus?.({enrolled,enabled,broken:!!status.broken,migrated,loaded:!!status.loaded});
   }
   async function change(action,fields={}){
     if(pending||active)return null;
@@ -512,7 +513,7 @@ function voiceProfile(hooks={}){
     mountInline:(body,foot,opts)=>buildWizardUI(body,foot,opts),
     disableAll,
     isEnrolled,
-    hasSpeaker:()=>Boolean(status.speakerSaved),
+    hasSpeaker:()=>isEnrolled(),
     isEnabled,
     stop:reset,
   };
@@ -527,7 +528,7 @@ function settings(){
     onDisabled:()=>{p.speaker="off";save(p);render();},
     onStatus:st=>{
       const savedPref=JSON.parse(localStorage.getItem(prefKey())||"{}");
-      if(st.enrolled&&st.enabled&&st.speakerSaved&&!savedPref.speaker&&p.speaker!=="saved"){
+      if(st.enrolled&&st.enabled&&!savedPref.speaker&&p.speaker!=="saved"){
         p.speaker="saved";save(p);render();
       }
     },

@@ -392,16 +392,31 @@ def _mac_speaker_encoder(store):
     return profile, speaker.SpeakerEncoder(root)
 
 
-def _windows_speaker_encoder(store):
+def _default_windows_speaker_store(data_dir=None):
+    from ..audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore, default_windows_profile_path
+
+    if sys.platform != "win32":
+        return None
+    return SpeakerProfileStore(DpapiProfileBackend(default_windows_profile_path(data_dir)))
+
+
+def _windows_speaker_encoder(store, *, data_dir=None):
     """Load an optional ERes2NetV2 owner profile for Windows WS SpeakerExecutionLock."""
     from ..audio import speaker_embedding as speaker
 
+    local = store is None
+    if local:
+        store = _default_windows_speaker_store(data_dir)
     if store is None:
         return None
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
     if profile is None or not profile.enabled:
         return None
     root = speaker.default_speaker_models_root()
+    if local:
+        speaker._sherpa()
+        if not speaker.models_ready(root):
+            raise speaker.SpeakerModelUnavailableError("Missing speaker models")
     return profile, speaker.SpeakerEncoder(root)
 
 
@@ -3229,12 +3244,17 @@ class Session:
         return AudioGate(detector=detector, profile=settings, allow_fallback=False)
 
     def _make_windows_audio_gate(self, settings):
-        """Construct shared #476 20 ms AudioGate for Windows WS fast-brain live sessions."""
+        """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from ..audio.silero import SileroDetector
         from ..skydive.audio_gate import AudioGate
 
-        detector = SileroDetector(require_firered=False)
-        return AudioGate(detector=detector, profile=settings, allow_fallback=True)
+        detector = SileroDetector(require_firered=True)
+        if not detector.available or detector.backend != "firered":
+            raise LiveStartError(
+                f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
+                "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
+            )
+        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
 
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
@@ -3447,7 +3467,9 @@ class Session:
                         from ..live.speaker_lock import SpeakerExecutionLock
 
                         try:
-                            loaded = await asyncio.to_thread(_windows_speaker_encoder, self.windows_speaker_store)
+                            loaded = await asyncio.to_thread(
+                                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                            )
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._skydive_start != opening:
@@ -3472,7 +3494,10 @@ class Session:
                             speaker_lock_enabled=bool(loaded),
                         )
                         audio_options = dict(
-                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                            audio_gate=gate,
+                            audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            eou_default_silence_ms=450,
+                            eou_speculate_without_probe=True,
                         )
                     agent = QwenDirectLiveAgent(
                         self,
@@ -3520,6 +3545,23 @@ class Session:
                         )
                     else:
                         agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
+                        if (
+                            self.owner
+                            and resolve_platform(self.platform) == "windows"
+                            and self.desktop is None
+                            and microphone is None
+                        ):
+                            try:
+                                loaded = await asyncio.to_thread(
+                                    _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                                )
+                            except Exception:
+                                raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
+                            if loaded:
+                                from ..audio.speaker_profile import WindowsVoiceFilter
+
+                                profile, encoder = loaded
+                                agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
                     if microphone is not None and speaker_mode == "off":
                         agent.microphone = microphone
                         agent.vad.pre_blocks = 13

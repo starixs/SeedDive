@@ -773,6 +773,8 @@ class QwenDirectLiveAgent:
         audio_eval: AudioEvalLog | None = None,
         audio_gate: AudioGate | None = None,
         local_transcriber: local_speech.LocalTranscription | None = None,
+        eou_default_silence_ms: int = 600,
+        eou_speculate_without_probe: bool = False,
     ) -> None:
         self.s = session
         self.spec = spec
@@ -892,7 +894,15 @@ class QwenDirectLiveAgent:
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
         self.duplex = (
-            QwenDuplex(self, self.speaker_lock, audio_gate, local_transcriber, audio_eval)
+            QwenDuplex(
+                self,
+                self.speaker_lock,
+                audio_gate,
+                local_transcriber,
+                audio_eval,
+                eou_default_silence_ms=eou_default_silence_ms,
+                eou_speculate_without_probe=eou_speculate_without_probe,
+            )
             if isinstance(self.adapter, QwenRealtimeAdapter)
             else None
         )
