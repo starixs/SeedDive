@@ -1634,6 +1634,33 @@ func explicitSpeechActionsOfferTypingWhenTheMicrophoneCannotStart(useLive: Bool,
     state.endLive(notify: false)
 }
 
+@MainActor @Test func pushToTalkMicrophoneFailureDiscardsAudioInsteadOfSubmitting() async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+        "session": "s1",
+        "discard_audio": true,
+    ]))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+
+    state.startListening()
+    #expect(state.listening && mic.starts == 1)
+    mic.emit(Data(repeating: 1, count: 960))
+
+    mic.fail(MicStreamer.StartError.unavailable)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+
+    #expect(!state.listening && mic.stops == 1)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == state.microphoneFailureMessage(MicStreamer.StartError.unavailable))
+    let ends = sent.filter { $0.type == EventType.inputAudioEnd }
+    try #require(ends.count == 1)
+    #expect(ends[0].data["discard"] == .bool(true))
+    #expect(ends[0].data["pointer"] == nil)
+}
+
 @MainActor @Test
 func seedRealtimeNameInPlannerFieldExplainsTheMismatchBeforeRecording() {
     let mic = FakeMic()

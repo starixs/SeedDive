@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import Testing
 @testable import FreefallClient
@@ -6,13 +7,18 @@ private final class FakeAudioBackend: AudioInputBackend {
     var permission: AVAuthorizationStatus = .authorized
     var hasDevice = true
     var currentFormat: AVAudioFormat
+    var lastSelectionError: Error?
     var selectedDevices: [UInt32?] = []
     var startCount = 0
     var stopCount = 0
     var removeTapCount = 0
     var startError: Error?
+    var onStop: (() -> Void)?
+    var onDiscardPendingCapture: (() -> Void)?
     var tapHandler: ((AVAudioPCMBuffer) -> Void)?
     var onConfigurationChange: (() -> Void)?
+    var onGuardedConfigurationChange: ((@escaping () -> Bool) -> Void)?
+    var onRuntimeFailure: ((Error, @escaping () -> Bool) -> Void)?
 
     init(rate: Double = 48_000) {
         self.currentFormat = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
@@ -29,8 +35,12 @@ private final class FakeAudioBackend: AudioInputBackend {
         startCount += 1
         if let startError { throw startError }
     }
-    func stop() { stopCount += 1 }
+    func stop() {
+        stopCount += 1
+        onStop?()
+    }
     func removeTap() { removeTapCount += 1; tapHandler = nil }
+    func discardPendingCapture() { onDiscardPendingCapture?() }
 }
 
 private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> AVAudioPCMBuffer {
@@ -121,5 +131,175 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         mic.handleConfigurationChange()
         #expect(!mic.running)
         #expect(failures == [.unavailable])
+    }
+
+    @Test func staleRouteChangeAndFailureCallbackNeverHitNextRecording() throws {
+        let backend = FakeAudioBackend(rate: 48_000)
+        let mic = MicStreamer(backend: backend)
+        var failureA: [MicStreamer.StartError] = []
+        var failureB: [MicStreamer.StartError] = []
+
+        mic.onFailure = { err in
+            if let e = err as? MicStreamer.StartError { failureA.append(e) }
+        }
+        try mic.start()
+        // Swap onFailure to B's callback during stop() to simulate a race where
+        // Run B registers its callback before Run A delivers its failure.
+        backend.onStop = {
+            mic.onFailure = { err in
+                if let e = err as? MicStreamer.StartError { failureB.append(e) }
+            }
+        }
+        backend.hasDevice = false
+        mic.handleConfigurationChange()
+        #expect(failureA == [.noInputDevice])
+        #expect(failureB.isEmpty)
+
+        // Start Run B and fire a stale guarded route change and runtime failure
+        // from Run A (whose validity token is now false).
+        backend.onStop = nil
+        backend.hasDevice = true
+        try mic.start()
+        #expect(mic.running)
+        let startsBefore = backend.startCount
+        backend.onGuardedConfigurationChange?({ false })
+        backend.onRuntimeFailure?(MicStreamer.StartError.unavailable, { false })
+        #expect(mic.running)
+        #expect(backend.startCount == startsBefore)
+        #expect(failureB.isEmpty)
+        mic.stop()
+    }
+
+    @Test func selectionFailureWithDevicePresentReportsUnavailable() {
+        let backend = FakeAudioBackend(rate: 48_000)
+        backend.hasDevice = true
+        backend.currentFormat = AVAudioFormat()
+        backend.lastSelectionError = MicStreamer.StartError.unavailable
+        let mic = MicStreamer(backend: backend)
+        #expect(throws: MicStreamer.StartError.unavailable) {
+            try mic.start()
+        }
+        #expect(!mic.running)
+    }
+
+    @Test func discardPendingAudioDropsQueuedUpstreamCaptureFrames() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        let captureQueue = DispatchQueue(label: "test.capture.discard")
+        let backend = FakeAudioBackend(rate: 24_000)
+        let mic = MicStreamer(backend: backend)
+        let lock = NSLock()
+        var received: [Data] = []
+        mic.onChunk = { chunk in lock.withLock { received.append(chunk) } }
+
+        try mic.start()
+        let tap = try #require(backend.tapHandler)
+        let context = CoreAudioRenderContext(
+            unit: nil,
+            format: format,
+            maxFrames: 4096,
+            captureQueue: captureQueue,
+            handler: tap
+        )
+        backend.onDiscardPendingCapture = { context.discardPending() }
+
+        let oldFrames = [Float](repeating: 0.5, count: 480)
+        let newFrames = [Float](repeating: -0.25, count: 480)
+        let gate = DispatchSemaphore(value: 0)
+        let inQueue = DispatchSemaphore(value: 0)
+        captureQueue.async {
+            inQueue.signal()
+            gate.wait()
+        }
+        #expect(inQueue.wait(timeout: .now() + 2) == .success)
+
+        // Enqueue stale +0.5 audio while captureQueue is blocked behind gate.
+        let enqueuedOld = oldFrames.withUnsafeBufferPointer { buf in
+            context.enqueue(channels: [UnsafeMutablePointer(mutating: buf.baseAddress!)], frames: 480)
+        }
+        #expect(enqueuedOld)
+
+        // Start discardPendingAudio() on another thread and release captureQueue so
+        // discardPending() bumps the epoch and drains stale queued slots before returning.
+        let discarded = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            mic.discardPendingAudio()
+            discarded.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.02)
+        gate.signal()
+        #expect(discarded.wait(timeout: .now() + 2) == .success)
+
+        // Now enqueue -0.25 audio for the new session and stop to flush.
+        let enqueuedNew = newFrames.withUnsafeBufferPointer { buf in
+            context.enqueue(channels: [UnsafeMutablePointer(mutating: buf.baseAddress!)], frames: 480)
+        }
+        #expect(enqueuedNew)
+        captureQueue.sync {}
+        mic.stop()
+
+        let chunks = lock.withLock { received }
+        #expect(chunks.map(\.count) == [960])
+        let firstSample = chunks.first?.withUnsafeBytes {
+            Int16(littleEndian: $0.loadUnaligned(as: Int16.self))
+        }
+        #expect(firstSample == -8_192)
+    }
+
+    @Test func renderContextCapsBacklogAndReportsPersistentRenderErrorsOnce() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        let captureQueue = DispatchQueue(label: "test.capture.bounded")
+        let lock = NSLock()
+        var delivered = 0
+        var renderFailures: [OSStatus] = []
+        let context = CoreAudioRenderContext(
+            unit: nil,
+            format: format,
+            maxFrames: 4096,
+            slotCount: 4,
+            captureQueue: captureQueue,
+            handler: { _ in lock.withLock { delivered += 1 } },
+            onRenderFailure: { status in lock.withLock { renderFailures.append(status) } }
+        )
+
+        let gate = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        captureQueue.async {
+            entered.signal()
+            gate.wait()
+        }
+        #expect(entered.wait(timeout: .now() + 2) == .success)
+
+        let samples = [Float](repeating: 0.25, count: 480)
+        var accepted = 0
+        samples.withUnsafeBufferPointer { buf in
+            let ptr = UnsafeMutablePointer(mutating: buf.baseAddress!)
+            for _ in 0..<20 {
+                if context.enqueue(channels: [ptr], frames: 480) { accepted += 1 }
+            }
+        }
+        #expect(accepted == 4)
+
+        for _ in 0..<20 {
+            context.recordRenderError(kAudioUnitErr_TooManyFramesToProcess)
+        }
+
+        gate.signal()
+        captureQueue.sync {}
+        let (finalDelivered, finalFailures) = lock.withLock { (delivered, renderFailures) }
+        #expect(finalDelivered == 4)
+        #expect(finalFailures == [kAudioUnitErr_TooManyFramesToProcess])
+
+        // Verify MicStreamer routes runtime failure through onFailure and stops cleanly.
+        let backend = FakeAudioBackend(rate: 24_000)
+        let mic = MicStreamer(backend: backend)
+        var reported: [MicStreamer.StartError] = []
+        mic.onFailure = { err in
+            if let e = err as? MicStreamer.StartError { reported.append(e) }
+            mic.stop()
+        }
+        try mic.start()
+        backend.onRuntimeFailure?(MicStreamer.StartError.unavailable, { true })
+        #expect(!mic.running)
+        #expect(reported == [.unavailable])
     }
 }

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -365,5 +366,30 @@ import Testing
         let stereo = try #require(CoreAudioInputBackend.makeClientFormat(sampleRate: 48_000, channels: 2, preferredLayout: nil))
         #expect(stereo.channelCount == 2 && stereo.sampleRate == 48_000)
         #expect(PCMConverter(from: stereo) != nil)
+    }
+
+    @Test func halPropertyListenerUnregistersCleanlyAndReleasesBackendAndQueue() {
+        weak var weakBackend: CoreAudioInputBackend?
+        weak var weakQueue: DispatchQueue?
+        autoreleasepool {
+            let queue = DispatchQueue(label: "test.hal.listener.release")
+            let backend = CoreAudioInputBackend(listenerQueue: queue)
+            weakQueue = queue
+            weakBackend = backend
+            let registered = backend.registerHALListener(
+                objectID: AudioObjectID(kAudioObjectSystemObject),
+                address: AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                ),
+                change: .defaultInputChanged,
+                token: 0
+            )
+            #expect(registered)
+            backend.removeRouteListeners()
+        }
+        #expect(weakBackend == nil)
+        #expect(weakQueue == nil)
     }
 }

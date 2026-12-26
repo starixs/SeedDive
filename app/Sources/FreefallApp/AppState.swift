@@ -3141,7 +3141,7 @@ final class AppState: ObservableObject {
                     self.endLive(notify: true)
                     self.overlay.model.showError(message)
                 } else if self.listening {
-                    self.stopListening()
+                    self.discardListening()
                     self.overlay.model.showError(message)
                 }
             }

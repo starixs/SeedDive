@@ -187,6 +187,9 @@ public extension MicrophoneStreaming {
 protocol AudioInputBackend: AnyObject {
     var permission: AVAuthorizationStatus { get }
     var onConfigurationChange: (() -> Void)? { get set }
+    var onGuardedConfigurationChange: ((@escaping () -> Bool) -> Void)? { get set }
+    var onRuntimeFailure: ((Error, @escaping () -> Bool) -> Void)? { get set }
+    var lastSelectionError: Error? { get }
     func requestAccess()
     func hasInputDevice(_ deviceID: UInt32?) -> Bool
     func selectDevice(_ deviceID: UInt32?)
@@ -195,6 +198,7 @@ protocol AudioInputBackend: AnyObject {
     func start() throws
     func stop()
     func removeTap()
+    func discardPendingCapture()
 }
 
 extension AudioInputBackend {
@@ -202,6 +206,16 @@ extension AudioInputBackend {
         get { nil }
         set {}
     }
+    var onGuardedConfigurationChange: ((@escaping () -> Bool) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onRuntimeFailure: ((Error, @escaping () -> Bool) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var lastSelectionError: Error? { nil }
+    func discardPendingCapture() {}
 }
 
 enum InputDeviceResolution: Equatable {
@@ -233,30 +247,65 @@ private func coreAudioInputRenderCallback(
     )
 }
 
-/// Real-time AUHAL render bridge: renders hardware input frames into preallocated
-/// non-interleaved Float32 scratch buffers and hands copies to a serial capture
-/// queue so CoreAudio's IO thread never blocks on locks or sample-rate conversion.
-private final class CoreAudioRenderContext {
-    let unit: AudioComponentInstance
+/// Bounded preallocated ring bridge from CoreAudio's RT IO thread to a serial
+/// capture queue. RT callbacks never allocate or block; overflow drops newest
+/// frames, and `discardPending()` drops queued frames across an epoch boundary.
+final class CoreAudioRenderContext {
+    static let defaultSlotCount = 32
+    static let renderErrorThreshold = 10
+
+    private final class Slot {
+        let channels: [UnsafeMutablePointer<Float>]
+        var frames = 0
+        var epoch: UInt64 = 0
+
+        init(channelCount: Int, capacity: Int) {
+            channels = (0..<channelCount).map { _ in
+                UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+            }
+        }
+
+        deinit {
+            for ptr in channels { ptr.deallocate() }
+        }
+    }
+
+    let unit: AudioComponentInstance?
     let format: AVAudioFormat
     let channelCount: Int
     let maxFrames: UInt32
+    let slotCount: Int
     let captureQueue: DispatchQueue
     let handler: (AVAudioPCMBuffer) -> Void
+    private let onRenderFailure: ((OSStatus) -> Void)?
 
     private let scratchChannels: [UnsafeMutablePointer<Float>]
     private let bufferListStorage: UnsafeMutableAudioBufferListPointer
+    private let slots: [Slot]
+    private var ringLock = os_unfair_lock_s()
+    private var readIndex = 0
+    private var writeIndex = 0
+    private var queuedCount = 0
+    private var discardEpoch: UInt64 = 0
+    private var consecutiveRenderErrors = 0
+    private var reportedRenderFailure = false
 
-    init(unit: AudioComponentInstance, format: AVAudioFormat, maxFrames: UInt32,
-         captureQueue: DispatchQueue, handler: @escaping (AVAudioPCMBuffer) -> Void) {
+    init(unit: AudioComponentInstance?, format: AVAudioFormat, maxFrames: UInt32,
+         slotCount: Int = CoreAudioRenderContext.defaultSlotCount,
+         captureQueue: DispatchQueue,
+         handler: @escaping (AVAudioPCMBuffer) -> Void,
+         onRenderFailure: ((OSStatus) -> Void)? = nil) {
         let channels = Int(format.channelCount)
         let capacity = max(4096, maxFrames)
+        let ringSlots = max(2, slotCount)
         self.unit = unit
         self.format = format
         self.channelCount = channels
         self.maxFrames = capacity
+        self.slotCount = ringSlots
         self.captureQueue = captureQueue
         self.handler = handler
+        self.onRenderFailure = onRenderFailure
         let scratch = (0..<channels).map { _ in
             UnsafeMutablePointer<Float>.allocate(capacity: Int(capacity))
         }
@@ -270,6 +319,7 @@ private final class CoreAudioRenderContext {
             )
         }
         self.bufferListStorage = storage
+        self.slots = (0..<ringSlots).map { _ in Slot(channelCount: channels, capacity: Int(capacity)) }
     }
 
     deinit {
@@ -283,74 +333,148 @@ private final class CoreAudioRenderContext {
         inBusNumber: UInt32,
         inNumberFrames: UInt32
     ) -> OSStatus {
-        guard inNumberFrames > 0, channelCount > 0 else { return noErr }
+        guard let unit, inNumberFrames > 0, channelCount > 0 else { return noErr }
+        guard inNumberFrames <= maxFrames else {
+            recordRenderError(kAudioUnitErr_TooManyFramesToProcess)
+            return kAudioUnitErr_TooManyFramesToProcess
+        }
         let frames = Int(inNumberFrames)
         let bytesPerChannel = frames * MemoryLayout<Float>.size
-
-        if inNumberFrames <= maxFrames {
-            for ch in 0..<channelCount {
-                bufferListStorage[ch].mNumberChannels = 1
-                bufferListStorage[ch].mDataByteSize = UInt32(bytesPerChannel)
-                bufferListStorage[ch].mData = UnsafeMutableRawPointer(scratchChannels[ch])
-            }
-            let status = AudioUnitRender(unit, ioActionFlags, inTimeStamp, inBusNumber,
-                                         inNumberFrames, bufferListStorage.unsafeMutablePointer)
-            guard status == noErr else { return status }
-            let renderedBytes = min(bytesPerChannel, Int(bufferListStorage[0].mDataByteSize))
-            let renderedFrames = renderedBytes / MemoryLayout<Float>.size
-            guard renderedFrames > 0 else { return noErr }
-            enqueue(channels: scratchChannels, frames: renderedFrames)
-            return noErr
-        }
-
-        let tempChannels = (0..<channelCount).map { _ in UnsafeMutablePointer<Float>.allocate(capacity: frames) }
-        let tempList = AudioBufferList.allocate(maximumBuffers: channelCount)
-        defer {
-            for ptr in tempChannels { ptr.deallocate() }
-            free(tempList.unsafeMutablePointer)
-        }
         for ch in 0..<channelCount {
-            tempList[ch] = AudioBuffer(
-                mNumberChannels: 1,
-                mDataByteSize: UInt32(bytesPerChannel),
-                mData: UnsafeMutableRawPointer(tempChannels[ch])
-            )
+            bufferListStorage[ch].mNumberChannels = 1
+            bufferListStorage[ch].mDataByteSize = UInt32(bytesPerChannel)
+            bufferListStorage[ch].mData = UnsafeMutableRawPointer(scratchChannels[ch])
         }
         let status = AudioUnitRender(unit, ioActionFlags, inTimeStamp, inBusNumber,
-                                     inNumberFrames, tempList.unsafeMutablePointer)
-        guard status == noErr else { return status }
-        let renderedBytes = min(bytesPerChannel, Int(tempList[0].mDataByteSize))
+                                     inNumberFrames, bufferListStorage.unsafeMutablePointer)
+        guard status == noErr else {
+            recordRenderError(status)
+            return status
+        }
+        let renderedBytes = min(bytesPerChannel, Int(bufferListStorage[0].mDataByteSize))
         let renderedFrames = renderedBytes / MemoryLayout<Float>.size
         guard renderedFrames > 0 else { return noErr }
-        enqueue(channels: tempChannels, frames: renderedFrames)
+        consecutiveRenderErrors = 0
+        enqueue(channels: scratchChannels, frames: renderedFrames)
         return noErr
     }
 
-    private func enqueue(channels: [UnsafeMutablePointer<Float>], frames: Int) {
-        let count = channelCount
-        let format = self.format
-        let handler = self.handler
+    /// Testable entry point for pushing already-rendered non-interleaved Float32 frames.
+    @discardableResult
+    func enqueue(channels: [UnsafeMutablePointer<Float>], frames: Int) -> Bool {
+        guard frames > 0, frames <= Int(maxFrames), channels.count == channelCount else { return false }
         let bytesPerChannel = frames * MemoryLayout<Float>.size
-        var copy = Data(count: bytesPerChannel * count)
-        copy.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            for ch in 0..<count {
-                memcpy(base.advanced(by: ch * bytesPerChannel), channels[ch], bytesPerChannel)
+        guard os_unfair_lock_trylock(&ringLock) else { return false }
+        if queuedCount >= slotCount {
+            os_unfair_lock_unlock(&ringLock)
+            return false
+        }
+        let slot = slots[writeIndex]
+        for ch in 0..<channelCount {
+            memcpy(slot.channels[ch], channels[ch], bytesPerChannel)
+        }
+        slot.frames = frames
+        slot.epoch = discardEpoch
+        writeIndex = (writeIndex + 1) % slotCount
+        queuedCount += 1
+        os_unfair_lock_unlock(&ringLock)
+
+        captureQueue.async { [weak self] in
+            self?.drainOne()
+        }
+        return true
+    }
+
+    func recordRenderError(_ status: OSStatus) {
+        consecutiveRenderErrors += 1
+        guard !reportedRenderFailure, consecutiveRenderErrors >= Self.renderErrorThreshold else { return }
+        reportedRenderFailure = true
+        guard let onRenderFailure else { return }
+        captureQueue.async {
+            onRenderFailure(status)
+        }
+    }
+
+    func discardPending() {
+        os_unfair_lock_lock(&ringLock)
+        discardEpoch &+= 1
+        os_unfair_lock_unlock(&ringLock)
+        captureQueue.sync {}
+    }
+
+    private func drainOne() {
+        os_unfair_lock_lock(&ringLock)
+        guard queuedCount > 0 else {
+            os_unfair_lock_unlock(&ringLock)
+            return
+        }
+        let idx = readIndex
+        let slot = slots[idx]
+        let frames = slot.frames
+        let slotEpoch = slot.epoch
+        if slotEpoch != discardEpoch {
+            readIndex = (readIndex + 1) % slotCount
+            queuedCount -= 1
+            os_unfair_lock_unlock(&ringLock)
+            return
+        }
+        os_unfair_lock_unlock(&ringLock)
+
+        let bytesPerChannel = frames * MemoryLayout<Float>.size
+        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
+        if let pcm, let dst = pcm.floatChannelData {
+            pcm.frameLength = AVAudioFrameCount(frames)
+            for ch in 0..<channelCount {
+                memcpy(dst[ch], slot.channels[ch], bytesPerChannel)
             }
         }
-        captureQueue.async {
-            guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
-                  let dst = pcm.floatChannelData else { return }
-            pcm.frameLength = AVAudioFrameCount(frames)
-            copy.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                for ch in 0..<count {
-                    memcpy(dst[ch], base.advanced(by: ch * bytesPerChannel), bytesPerChannel)
-                }
-            }
+
+        os_unfair_lock_lock(&ringLock)
+        readIndex = (readIndex + 1) % slotCount
+        queuedCount -= 1
+        let stillValid = slotEpoch == discardEpoch
+        os_unfair_lock_unlock(&ringLock)
+
+        if stillValid, let pcm {
             handler(pcm)
         }
     }
+}
+
+private final class HALPropertyListenerBox {
+    let objectID: AudioObjectID
+    var address: AudioObjectPropertyAddress
+    let change: InputRouteChange
+    let token: UInt64
+    let queue: DispatchQueue
+    weak var backend: CoreAudioInputBackend?
+
+    init(objectID: AudioObjectID, address: AudioObjectPropertyAddress,
+         change: InputRouteChange, token: UInt64,
+         queue: DispatchQueue, backend: CoreAudioInputBackend) {
+        self.objectID = objectID
+        self.address = address
+        self.change = change
+        self.token = token
+        self.queue = queue
+        self.backend = backend
+    }
+}
+
+private func coreAudioHALPropertyListenerCallback(
+    inObjectID: AudioObjectID,
+    inNumberAddresses: UInt32,
+    inAddresses: UnsafePointer<AudioObjectPropertyAddress>,
+    inClientData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let inClientData else { return noErr }
+    let box = Unmanaged<HALPropertyListenerBox>.fromOpaque(inClientData).takeUnretainedValue()
+    let change = box.change
+    let token = box.token
+    box.queue.async { [weak backend = box.backend] in
+        backend?.handleHALNotification(change: change, token: token)
+    }
+    return noErr
 }
 
 /// Pure input-only CoreAudio AUHAL microphone backend.
@@ -370,23 +494,32 @@ final class CoreAudioInputBackend: AudioInputBackend {
         let maxFrames: UInt32
     }
 
+    private struct RouteSnapshot {
+        let deviceID: UInt32
+        let followingDefault: Bool
+        let sampleRate: Double
+        let inputChannels: Int
+    }
+
     private struct InstalledListener {
         let objectID: AudioObjectID
         var address: AudioObjectPropertyAddress
-        let block: AudioObjectPropertyListenerBlock
+        let refCon: UnsafeMutableRawPointer
     }
 
     private let inputChannels: (UInt32) -> Int
     private let defaultDeviceID: () -> UInt32?
     private let isDeviceAlive: (UInt32) -> Bool
     private let nominalSampleRate: (UInt32) -> Double?
-    private let listenerQueue = DispatchQueue(label: "com.starixs.StarDive.mic-route", qos: .userInitiated)
+    let listenerQueue: DispatchQueue
     private let listenerLock = NSLock()
     private var listenerGeneration: UInt64 = 0
+    private var routeSnapshot: RouteSnapshot?
     private var installedListeners: [InstalledListener] = []
     private var pendingRebuildWork: DispatchWorkItem?
 
     private var lastDeviceID: UInt32?
+    private(set) var lastSelectionError: Error?
     private var staged: StagedUnit?
     private var renderContext: CoreAudioRenderContext?
     private var activeCaptureQueue: DispatchQueue?
@@ -394,6 +527,8 @@ final class CoreAudioInputBackend: AudioInputBackend {
     private var unitRunning = false
 
     var onConfigurationChange: (() -> Void)?
+    var onGuardedConfigurationChange: ((@escaping () -> Bool) -> Void)?
+    var onRuntimeFailure: ((Error, @escaping () -> Bool) -> Void)?
     var permission: AVAuthorizationStatus { MicStreamer.permission }
     func requestAccess() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
 
@@ -401,12 +536,14 @@ final class CoreAudioInputBackend: AudioInputBackend {
         inputChannels: @escaping (UInt32) -> Int = CoreAudioInputs.inputChannels,
         defaultDeviceID: @escaping () -> UInt32? = CoreAudioInputs.defaultInputDeviceID,
         isDeviceAlive: @escaping (UInt32) -> Bool = CoreAudioInputs.isDeviceAlive,
-        nominalSampleRate: @escaping (UInt32) -> Double? = CoreAudioInputs.nominalSampleRate
+        nominalSampleRate: @escaping (UInt32) -> Double? = CoreAudioInputs.nominalSampleRate,
+        listenerQueue: DispatchQueue = DispatchQueue(label: "com.starixs.StarDive.mic-route", qos: .userInitiated)
     ) {
         self.inputChannels = inputChannels
         self.defaultDeviceID = defaultDeviceID
         self.isDeviceAlive = isDeviceAlive
         self.nominalSampleRate = nominalSampleRate
+        self.listenerQueue = listenerQueue
     }
 
     deinit {
@@ -503,6 +640,7 @@ final class CoreAudioInputBackend: AudioInputBackend {
     func selectDevice(_ deviceID: UInt32?) {
         teardownUnit()
         lastDeviceID = deviceID
+        lastSelectionError = nil
         guard case .resolved(let targetID, let followingDefault) = Self.resolveDevice(
             preferred: deviceID,
             inputChannels: inputChannels,
@@ -510,6 +648,12 @@ final class CoreAudioInputBackend: AudioInputBackend {
         ) else {
             Self.log.error("selectDevice failed: no available input device")
             return
+        }
+
+        func recordFailure(_ step: String, _ status: OSStatus, dispose unit: AudioComponentInstance? = nil) {
+            Self.log.error("AUHAL \(step, privacy: .public) failed for device \(targetID): status=\(status)")
+            if let unit { AudioComponentInstanceDispose(unit) }
+            lastSelectionError = hasInputDevice(deviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice
         }
 
         var desc = AudioComponentDescription(
@@ -520,19 +664,14 @@ final class CoreAudioInputBackend: AudioInputBackend {
             componentFlagsMask: 0
         )
         guard let component = AudioComponentFindNext(nil, &desc) else {
-            Self.log.error("selectDevice failed: HALOutput audio component not found")
+            recordFailure("findHALOutput", kAudioUnitErr_InvalidProperty)
             return
         }
         var instance: AudioComponentInstance?
         let newStatus = AudioComponentInstanceNew(component, &instance)
         guard newStatus == noErr, let unit = instance else {
-            Self.log.error("AudioComponentInstanceNew failed: status=\(newStatus)")
+            recordFailure("AudioComponentInstanceNew", newStatus)
             return
-        }
-
-        func fail(_ step: String, _ status: OSStatus) {
-            Self.log.error("AUHAL \(step, privacy: .public) failed for device \(targetID): status=\(status)")
-            AudioComponentInstanceDispose(unit)
         }
 
         // Enable input on bus 1 and disable output on bus 0 before binding the
@@ -542,25 +681,25 @@ final class CoreAudioInputBackend: AudioInputBackend {
         var status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO,
                                           kAudioUnitScope_Input, 1, &enableInput,
                                           UInt32(MemoryLayout<UInt32>.size))
-        guard status == noErr else { fail("enableInput", status); return }
+        guard status == noErr else { recordFailure("enableInput", status, dispose: unit); return }
 
         status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO,
                                       kAudioUnitScope_Output, 0, &disableOutput,
                                       UInt32(MemoryLayout<UInt32>.size))
-        guard status == noErr else { fail("disableOutput", status); return }
+        guard status == noErr else { recordFailure("disableOutput", status, dispose: unit); return }
 
         var device = targetID
         status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
                                       kAudioUnitScope_Global, 0, &device,
                                       UInt32(MemoryLayout<UInt32>.size))
-        guard status == noErr else { fail("setCurrentDevice", status); return }
+        guard status == noErr else { recordFailure("setCurrentDevice", status, dispose: unit); return }
 
         var hwASBD = AudioStreamBasicDescription()
         var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         status = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat,
                                       kAudioUnitScope_Input, 1, &hwASBD, &asbdSize)
         guard status == noErr, hwASBD.mSampleRate > 0, hwASBD.mChannelsPerFrame > 0 else {
-            fail("getInputStreamFormat", status)
+            recordFailure("getInputStreamFormat", status, dispose: unit)
             return
         }
 
@@ -570,7 +709,7 @@ final class CoreAudioInputBackend: AudioInputBackend {
             channels: hwASBD.mChannelsPerFrame,
             preferredLayout: preferredLayout
         ) else {
-            fail("makeClientFormat", kAudioUnitErr_FormatNotSupported)
+            recordFailure("makeClientFormat", kAudioUnitErr_FormatNotSupported, dispose: unit)
             return
         }
 
@@ -578,7 +717,7 @@ final class CoreAudioInputBackend: AudioInputBackend {
         status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat,
                                       kAudioUnitScope_Output, 1, &clientASBD,
                                       UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
-        guard status == noErr else { fail("setClientStreamFormat", status); return }
+        guard status == noErr else { recordFailure("setClientStreamFormat", status, dispose: unit); return }
 
         var unitMaxFrames: UInt32 = 0
         var maxFramesSize = UInt32(MemoryLayout<UInt32>.size)
@@ -606,10 +745,16 @@ final class CoreAudioInputBackend: AudioInputBackend {
 
     func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw MicStreamer.StartError.noInputDevice
+            throw lastSelectionError ?? MicStreamer.StartError.noInputDevice
         }
         guard let staged else {
-            throw hasInputDevice(lastDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice
+            throw lastSelectionError ?? (hasInputDevice(lastDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice)
+        }
+        let token: UInt64 = listenerLock.withLock {
+            listenerGeneration &+= 1
+            pendingRebuildWork?.cancel()
+            pendingRebuildWork = nil
+            return listenerGeneration
         }
         let captureQueue = DispatchQueue(label: "com.starixs.StarDive.mic-capture", qos: .userInteractive)
         let context = CoreAudioRenderContext(
@@ -617,7 +762,10 @@ final class CoreAudioInputBackend: AudioInputBackend {
             format: format,
             maxFrames: staged.maxFrames,
             captureQueue: captureQueue,
-            handler: handler
+            handler: handler,
+            onRenderFailure: { [weak self] status in
+                self?.handleRenderFailure(status: status, token: token)
+            }
         )
         renderContext = context
         activeCaptureQueue = captureQueue
@@ -644,7 +792,7 @@ final class CoreAudioInputBackend: AudioInputBackend {
 
     func start() throws {
         guard let staged, initialized else {
-            throw hasInputDevice(lastDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice
+            throw lastSelectionError ?? (hasInputDevice(lastDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice)
         }
         let status = AudioOutputUnitStart(staged.unit)
         if status != noErr {
@@ -665,100 +813,120 @@ final class CoreAudioInputBackend: AudioInputBackend {
         teardownUnit()
     }
 
+    func discardPendingCapture() {
+        renderContext?.discardPending()
+    }
+
+    func isListenerTokenCurrent(_ token: UInt64) -> Bool {
+        listenerLock.withLock { listenerGeneration == token }
+    }
+
+    /// Registers a CoreAudio HAL property listener using the C callback API so
+    /// removal matches the exact registered `(proc, refCon)` identity without
+    /// Swift-to-ObjC block bridging leaks.
+    @discardableResult
+    func registerHALListener(
+        objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        change: InputRouteChange,
+        token: UInt64
+    ) -> Bool {
+        let box = HALPropertyListenerBox(
+            objectID: objectID,
+            address: address,
+            change: change,
+            token: token,
+            queue: listenerQueue,
+            backend: self
+        )
+        let refCon = Unmanaged.passRetained(box).toOpaque()
+        var mutableAddress = address
+        let status = AudioObjectAddPropertyListener(objectID, &mutableAddress, coreAudioHALPropertyListenerCallback, refCon)
+        guard status == noErr else {
+            Unmanaged<HALPropertyListenerBox>.fromOpaque(refCon).release()
+            return false
+        }
+        let stale: Bool = listenerLock.withLock {
+            guard listenerGeneration == token else { return true }
+            installedListeners.append(InstalledListener(objectID: objectID, address: mutableAddress, refCon: refCon))
+            return false
+        }
+        if stale {
+            var addr = mutableAddress
+            _ = AudioObjectRemovePropertyListener(objectID, &addr, coreAudioHALPropertyListenerCallback, refCon)
+            Unmanaged<HALPropertyListenerBox>.fromOpaque(refCon).release()
+            return false
+        }
+        return true
+    }
+
     private func installRouteListeners(for unit: StagedUnit) {
         let token: UInt64 = listenerLock.withLock {
-            listenerGeneration &+= 1
-            pendingRebuildWork?.cancel()
-            pendingRebuildWork = nil
+            routeSnapshot = RouteSnapshot(
+                deviceID: unit.deviceID,
+                followingDefault: unit.followingDefault,
+                sampleRate: unit.format.sampleRate,
+                inputChannels: unit.inputChannels
+            )
             return listenerGeneration
         }
 
-        let boundDeviceID = unit.deviceID
-        let followingDefault = unit.followingDefault
-        let boundSampleRate = unit.format.sampleRate
-        let boundChannels = unit.inputChannels
-
-        func add(objectID: AudioObjectID, address: AudioObjectPropertyAddress, change: InputRouteChange) {
-            var mutableAddress = address
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.handleHALNotification(
-                    change: change,
-                    token: token,
-                    boundDeviceID: boundDeviceID,
-                    followingDefault: followingDefault,
-                    boundSampleRate: boundSampleRate,
-                    boundChannels: boundChannels
-                )
-            }
-            let status = AudioObjectAddPropertyListenerBlock(objectID, &mutableAddress, listenerQueue, block)
-            guard status == noErr else { return }
-            let stale: Bool = listenerLock.withLock {
-                guard listenerGeneration == token else { return true }
-                installedListeners.append(InstalledListener(objectID: objectID, address: mutableAddress, block: block))
-                return false
-            }
-            if stale {
-                var addr = mutableAddress
-                AudioObjectRemovePropertyListenerBlock(objectID, &addr, listenerQueue, block)
-            }
-        }
-
-        add(
-            objectID: boundDeviceID,
+        registerHALListener(
+            objectID: unit.deviceID,
             address: AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyDeviceIsAlive,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             ),
-            change: .deviceAliveChanged
+            change: .deviceAliveChanged,
+            token: token
         )
-        add(
-            objectID: boundDeviceID,
+        registerHALListener(
+            objectID: unit.deviceID,
             address: AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyNominalSampleRate,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             ),
-            change: .sampleRateChanged
+            change: .sampleRateChanged,
+            token: token
         )
-        add(
-            objectID: boundDeviceID,
+        registerHALListener(
+            objectID: unit.deviceID,
             address: AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyStreamConfiguration,
                 mScope: kAudioDevicePropertyScopeInput,
                 mElement: kAudioObjectPropertyElementMain
             ),
-            change: .streamConfigurationChanged
+            change: .streamConfigurationChanged,
+            token: token
         )
-        if followingDefault {
-            add(
+        if unit.followingDefault {
+            registerHALListener(
                 objectID: AudioObjectID(kAudioObjectSystemObject),
                 address: AudioObjectPropertyAddress(
                     mSelector: kAudioHardwarePropertyDefaultInputDevice,
                     mScope: kAudioObjectPropertyScopeGlobal,
                     mElement: kAudioObjectPropertyElementMain
                 ),
-                change: .defaultInputChanged
+                change: .defaultInputChanged,
+                token: token
             )
         }
     }
 
-    private func handleHALNotification(
-        change: InputRouteChange,
-        token: UInt64,
-        boundDeviceID: UInt32,
-        followingDefault: Bool,
-        boundSampleRate: Double,
-        boundChannels: Int
-    ) {
-        let stillCurrent = listenerLock.withLock { listenerGeneration == token }
-        guard stillCurrent else { return }
+    func handleHALNotification(change: InputRouteChange, token: UInt64) {
+        let snapshot: RouteSnapshot? = listenerLock.withLock {
+            guard listenerGeneration == token else { return nil }
+            return routeSnapshot
+        }
+        guard let snapshot else { return }
         guard Self.shouldRebuild(
             change: change,
-            boundDeviceID: boundDeviceID,
-            followingDefault: followingDefault,
-            boundSampleRate: boundSampleRate,
-            boundChannels: boundChannels,
+            boundDeviceID: snapshot.deviceID,
+            followingDefault: snapshot.followingDefault,
+            boundSampleRate: snapshot.sampleRate,
+            boundChannels: snapshot.inputChannels,
             isAlive: isDeviceAlive,
             inputChannels: inputChannels,
             nominalSampleRate: nominalSampleRate,
@@ -766,7 +934,7 @@ final class CoreAudioInputBackend: AudioInputBackend {
         ) else {
             return
         }
-        Self.log.info("HAL input route change detected: \(String(describing: change), privacy: .public) device=\(boundDeviceID)")
+        Self.log.info("HAL input route change detected: \(String(describing: change), privacy: .public) device=\(snapshot.deviceID)")
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let valid = self.listenerLock.withLock { () -> Bool in
@@ -775,7 +943,11 @@ final class CoreAudioInputBackend: AudioInputBackend {
                 return true
             }
             guard valid else { return }
-            self.onConfigurationChange?()
+            if let guarded = self.onGuardedConfigurationChange {
+                guarded { [weak self] in self?.isListenerTokenCurrent(token) ?? false }
+            } else {
+                self.onConfigurationChange?()
+            }
         }
         let scheduled = listenerLock.withLock { () -> Bool in
             guard listenerGeneration == token else { return false }
@@ -788,16 +960,35 @@ final class CoreAudioInputBackend: AudioInputBackend {
         }
     }
 
-    private func removeRouteListeners() {
+    private func handleRenderFailure(status: OSStatus, token: UInt64) {
+        let deviceID: UInt32? = listenerLock.withLock {
+            guard listenerGeneration == token else { return nil }
+            return routeSnapshot?.deviceID
+        }
+        guard let deviceID else { return }
+        Self.log.error("AUHAL persistent render failure on device \(deviceID): status=\(status)")
+        let error: Error = hasInputDevice(lastDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice
+        listenerQueue.async { [weak self] in
+            guard let self, self.isListenerTokenCurrent(token) else { return }
+            self.onRuntimeFailure?(error) { [weak self] in
+                self?.isListenerTokenCurrent(token) ?? false
+            }
+        }
+    }
+
+    func removeRouteListeners() {
         let listeners: [InstalledListener] = listenerLock.withLock {
             listenerGeneration &+= 1
+            routeSnapshot = nil
             pendingRebuildWork?.cancel()
             pendingRebuildWork = nil
             defer { installedListeners.removeAll() }
             return installedListeners
         }
         for var listener in listeners {
-            AudioObjectRemovePropertyListenerBlock(listener.objectID, &listener.address, listenerQueue, listener.block)
+            _ = AudioObjectRemovePropertyListener(listener.objectID, &listener.address,
+                                                  coreAudioHALPropertyListenerCallback, listener.refCon)
+            Unmanaged<HALPropertyListenerBox>.fromOpaque(listener.refCon).release()
         }
     }
 
@@ -834,6 +1025,7 @@ private final class MicRecording {
     private let output = DispatchQueue(label: "com.starixs.StarDive.mic-output")
     private let onLevel: ((Double) -> Void)?
     private let onChunk: ((Data) -> Void)?
+    let onFailure: ((Error) -> Void)?
     private var converter: PCMConverter?
     private var chunker = PCMChunker()
 
@@ -842,10 +1034,12 @@ private final class MicRecording {
     private typealias Batch = (level: Double, packets: [Data])
     private var starting: [Batch]? = []
 
-    init(format: AVAudioFormat, onLevel: ((Double) -> Void)?, onChunk: ((Data) -> Void)?) {
+    init(format: AVAudioFormat, onLevel: ((Double) -> Void)?, onChunk: ((Data) -> Void)?,
+         onFailure: ((Error) -> Void)?) {
         converter = PCMConverter(from: format)
         self.onLevel = onLevel
         self.onChunk = onChunk
+        self.onFailure = onFailure
     }
 
     func receive(_ buffer: AVAudioPCMBuffer) {
@@ -927,10 +1121,18 @@ public final class MicStreamer: MicrophoneStreaming {
         self.backend.onConfigurationChange = { [weak self] in
             self?.handleConfigurationChange()
         }
+        self.backend.onGuardedConfigurationChange = { [weak self] isValid in
+            self?.handleConfigurationChange(ifValid: isValid)
+        }
+        self.backend.onRuntimeFailure = { [weak self] error, isValid in
+            self?.handleRuntimeFailure(error, ifValid: isValid)
+        }
     }
 
     deinit {
         backend.onConfigurationChange = nil
+        backend.onGuardedConfigurationChange = nil
+        backend.onRuntimeFailure = nil
     }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
@@ -968,8 +1170,10 @@ public final class MicStreamer: MicrophoneStreaming {
         guard backend.hasInputDevice(deviceID) else { throw StartError.noInputDevice }
         backend.selectDevice(deviceID)
         let format = backend.tapFormat()
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw StartError.noInputDevice }
-        let current = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw backend.lastSelectionError ?? StartError.noInputDevice
+        }
+        let current = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk, onFailure: onFailure)
         try backend.installTap(format: format) { [weak current] in current?.receive($0) }
         do {
             try backend.start()
@@ -987,7 +1191,58 @@ public final class MicStreamer: MicrophoneStreaming {
     /// Rebuilds the input capture and converter seamlessly when CoreAudio changes
     /// hardware route or sample rate (e.g. AirPods HFP switch or USB mic hot-plug).
     public func handleConfigurationChange() {
-        let failure: Error? = lifecycle.withLock {
+        handleConfigurationChange(ifValid: { true })
+    }
+
+    func handleConfigurationChange(ifValid: () -> Bool) {
+        let report: (handler: ((Error) -> Void)?, error: Error)? = lifecycle.withLock {
+            guard ifValid() else { return nil }
+            let previous = state.withLock { () -> MicRecording? in
+                defer { recording = nil }
+                return recording
+            }
+            guard let previous else { return nil }
+            let boundFailure = previous.onFailure
+            previous.cancel()
+            backend.stop()
+            backend.removeTap()
+            guard backend.permission == .authorized else {
+                Self.log.error("mic route rebuild aborted: permission=\(self.backend.permission.rawValue)")
+                return (boundFailure, StartError.permission)
+            }
+            guard backend.hasInputDevice(deviceID) else {
+                Self.log.error("mic route rebuild aborted: no input device")
+                return (boundFailure, StartError.noInputDevice)
+            }
+            backend.selectDevice(deviceID)
+            let format = backend.tapFormat()
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                let err = backend.lastSelectionError ?? StartError.noInputDevice
+                Self.log.error("mic route rebuild aborted: invalid format (\(String(describing: err), privacy: .public))")
+                return (boundFailure, err)
+            }
+            let fresh = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk, onFailure: boundFailure)
+            do {
+                try backend.installTap(format: format) { [weak fresh] in fresh?.receive($0) }
+                try backend.start()
+            } catch {
+                backend.removeTap()
+                Self.log.error("mic route rebuild failed: \(String(describing: error), privacy: .public)")
+                return (boundFailure, error)
+            }
+            state.withLock { recording = fresh }
+            fresh.started()
+            Self.log.info("mic route rebuild succeeded: rate=\(format.sampleRate, format: .fixed(precision: 0)) ch=\(format.channelCount)")
+            return nil
+        }
+        if let report {
+            report.handler?(report.error)
+        }
+    }
+
+    func handleRuntimeFailure(_ error: Error, ifValid: () -> Bool = { true }) {
+        let boundFailure: ((Error) -> Void)? = lifecycle.withLock {
+            guard ifValid() else { return nil }
             let previous = state.withLock { () -> MicRecording? in
                 defer { recording = nil }
                 return recording
@@ -996,37 +1251,10 @@ public final class MicStreamer: MicrophoneStreaming {
             previous.cancel()
             backend.stop()
             backend.removeTap()
-            guard backend.permission == .authorized else {
-                Self.log.error("mic route rebuild aborted: permission=\(self.backend.permission.rawValue)")
-                return StartError.permission
-            }
-            guard backend.hasInputDevice(deviceID) else {
-                Self.log.error("mic route rebuild aborted: no input device")
-                return StartError.noInputDevice
-            }
-            backend.selectDevice(deviceID)
-            let format = backend.tapFormat()
-            guard format.sampleRate > 0, format.channelCount > 0 else {
-                Self.log.error("mic route rebuild aborted: invalid format")
-                return StartError.noInputDevice
-            }
-            let fresh = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
-            do {
-                try backend.installTap(format: format) { [weak fresh] in fresh?.receive($0) }
-                try backend.start()
-            } catch {
-                backend.removeTap()
-                Self.log.error("mic route rebuild failed: \(String(describing: error), privacy: .public)")
-                return error
-            }
-            state.withLock { recording = fresh }
-            fresh.started()
-            Self.log.info("mic route rebuild succeeded: rate=\(format.sampleRate, format: .fixed(precision: 0)) ch=\(format.channelCount)")
-            return nil
+            Self.log.error("mic runtime failure: \(String(describing: error), privacy: .public)")
+            return previous.onFailure
         }
-        if let failure {
-            onFailure?(failure)
-        }
+        boundFailure?(error)
     }
 
     /// The format the microphone tap is installed with: the input hardware's
@@ -1040,7 +1268,12 @@ public final class MicStreamer: MicrophoneStreaming {
     }
 
     public func discardPendingAudio() {
-        state.withLock { recording }?.discardPendingAudio()
+        let current: MicRecording? = lifecycle.withLock {
+            guard let rec = state.withLock({ recording }) else { return nil }
+            backend.discardPendingCapture()
+            return rec
+        }
+        current?.discardPendingAudio()
     }
 
     public func stop() {
