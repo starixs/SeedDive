@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import wave
 from contextlib import ExitStack
@@ -21,7 +22,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .audio import SAMPLE_RATE
+from freefall.skydive.audio import SAMPLE_RATE
+
+_log = logging.getLogger(__name__)
+DEFAULT_MAX_QUEUE_SIZE = 256
 
 
 @dataclass
@@ -40,6 +44,7 @@ class FlywheelRecorder:
         *,
         episode_id: str | None = None,
         meta: dict[str, Any] | None = None,
+        max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
     ) -> None:
         ts_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self.episode_id = episode_id or f"ep-{ts_id}"
@@ -53,11 +58,38 @@ class FlywheelRecorder:
             self.dir.mkdir(mode=0o700, parents=True)
         self._meta = dict(meta or {})
         self._started_at = time.time()
-        self._queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        self._max_queue_size = max(1, int(max_queue_size))
+        self._queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
+        self._dropped_records = 0
         self._worker: asyncio.Task[dict[str, Any]] | None = None
         self._closed = False
         self._view_seqs: dict[int, int] = {}
         self._open_volume(self.dir)
+
+    @property
+    def dropped_records(self) -> int:
+        return self._dropped_records
+
+    def _enqueue(self, item: tuple[str, Any]) -> None:
+        while self._queue.full():
+            try:
+                oldest = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if oldest[0] == "close":
+                # Keep close sentinel if already queued.
+                self._queue.put_nowait(oldest)
+                self._dropped_records += 1
+                return
+            self._dropped_records += 1
+            if self._dropped_records == 1 or self._dropped_records % 64 == 0:
+                _log.warning(
+                    "flywheel_queue_overflow episode_id=%s dropped_records=%d maxsize=%d",
+                    self.episode_id,
+                    self._dropped_records,
+                    self._max_queue_size,
+                )
+        self._queue.put_nowait(item)
 
     def _open_volume(self, directory: Path) -> None:
         self.frames_dir = directory / "frames"
@@ -81,7 +113,7 @@ class FlywheelRecorder:
     ) -> None:
         if self._closed:
             return
-        self._queue.put_nowait(("frame", (seq, ts, jpeg, width, height, tier)))
+        self._enqueue(("frame", (seq, ts, jpeg, width, height, tier)))
 
     def record_image(self, role: str, step: int, seq: int, jpeg: bytes) -> None:
         """Pin the exact image for a step, independent of capture deduplication."""
@@ -91,7 +123,7 @@ class FlywheelRecorder:
             raise ValueError("unknown image role")
         if role == "view":
             self._view_seqs[step] = seq
-        self._queue.put_nowait(("image", (time.monotonic(), role, step, {"frame_seq": seq}, jpeg)))
+        self._enqueue(("image", (time.monotonic(), role, step, {"frame_seq": seq}, jpeg)))
 
     def record_recall(self, step: int, source_step: int, jpeg: bytes) -> None:
         """History identifies a step, not the client's capture sequence."""
@@ -100,17 +132,17 @@ class FlywheelRecorder:
         ref = {"source_step": source_step}
         if source_step in self._view_seqs:
             ref["frame_seq"] = self._view_seqs[source_step]
-        self._queue.put_nowait(("image", (time.monotonic(), "recall", step, ref, jpeg)))
+        self._enqueue(("image", (time.monotonic(), "recall", step, ref, jpeg)))
 
     def record_audio(self, ts: float, pcm16: bytes, *, seq: int | None = None, client_ts: float | None = None) -> None:
         if self._closed or not pcm16:
             return
-        self._queue.put_nowait(("audio", (ts, pcm16, seq, client_ts)))
+        self._enqueue(("audio", (ts, pcm16, seq, client_ts)))
 
     def record_event(self, kind: str, payload: dict[str, Any], *, ts: float | None = None) -> None:
         if self._closed:
             return
-        self._queue.put_nowait(
+        self._enqueue(
             ("event", FlywheelEvent(ts=ts if ts is not None else time.monotonic(), kind=kind, payload=payload))
         )
 
@@ -196,7 +228,7 @@ class FlywheelRecorder:
         if not self._closed:
             self._closed = True
             self.start()
-            self._queue.put_nowait(("close", None))
+            self._enqueue(("close", None))
         # Repeated closes share the worker's result, including any write failure.
         assert self._worker is not None
         return await asyncio.shield(self._worker)
@@ -213,6 +245,7 @@ class FlywheelRecorder:
             "audio_bytes": self._audio_bytes,
             "audio_duration_s": round(self._audio_bytes / (SAMPLE_RATE * 2), 3),
             "events": self._event_count,
+            "dropped_records": self._dropped_records,
             "has_audio_wav": self.audio_path.exists(),
             "trajectory": str(self.trajectory_path.name),
             "meta": self._meta,
