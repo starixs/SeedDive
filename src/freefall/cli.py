@@ -2114,6 +2114,62 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     return f"brain python: {exe} (Python {platform.python_version()}, {origin})"
 
 
+def _watch_windows_stdin_pipe() -> bool:
+    """Drain a Windows stdin pipe via non-blocking PeekNamedPipe until EOF.
+
+    Returns True if stdin was a Windows pipe (and has now closed), or False
+    when stdin is not a pipe (caller falls back to regular blocking read).
+    A blocking synchronous ReadFile/os.read on an open Windows anonymous pipe
+    holds the kernel synchronous file-object lock, which deadlocks DLL
+    initializers (e.g. NumPy/OpenBLAS calling GetFileType(stdin) during import).
+    """
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    FILE_TYPE_PIPE = 3
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFileType.argtypes = [wintypes.HANDLE]
+    k32.GetFileType.restype = wintypes.DWORD
+    k32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.PeekNamedPipe.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
+
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (OSError, ValueError):
+        return False
+    if k32.GetFileType(handle) != FILE_TYPE_PIPE:
+        return False
+
+    buf = ctypes.create_string_buffer(4096)
+    avail = wintypes.DWORD(0)
+    nread = wintypes.DWORD(0)
+    while True:
+        if not k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None):
+            return True
+        if avail.value > 0:
+            to_read = min(4096, avail.value)
+            if not k32.ReadFile(handle, buf, to_read, ctypes.byref(nread), None) or nread.value == 0:
+                return True
+        else:
+            time.sleep(0.05)
+
+
 def exit_with_app(stdin=None) -> None:
     """StarDive.app keeps our stdin open; when the app goes away (even a crash
     or force quit) stdin closes and the brain it started exits with it, so a
@@ -2126,12 +2182,14 @@ def exit_with_app(stdin=None) -> None:
     # sys.stdin.buffer.read() holds the buffer's lock, and a brain that shuts
     # down cleanly then aborts with "Fatal Python error: could not acquire
     # lock for <stdin> at interpreter shutdown" (public #1931).
+    use_win_pipe = stdin is None and sys.platform == "win32"
     read = stdin.read if stdin is not None else functools.partial(os.read, sys.stdin.fileno())
 
     def watch():
         try:
-            while read(4096):
-                pass
+            if not (use_win_pipe and _watch_windows_stdin_pipe()):
+                while read(4096):
+                    pass
         except (OSError, ValueError):
             pass
         # Started here, not only by the SIGTERM handler: a loop stuck in a

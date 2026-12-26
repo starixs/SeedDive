@@ -1,7 +1,7 @@
 """Check benchmark accounting and deterministic controls without running models.
 
-By default verify the published raw files and rendered page. --suite adds
-exact assertions over local JSON reports. No command in a report is run.
+By default verify the published raw files, rendered page and model picks.
+--suite adds exact assertions over local JSON reports. No command in a report is run.
 """
 
 from __future__ import annotations
@@ -212,6 +212,9 @@ def published(root):
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             rows.append(dict(id=path.stem, passed=False, reason=str(exc)))
     if all(r["passed"] for r in rows):
+        picks = root / bench_report.PICKS.relative_to(bench_report.ROOT)
+        current = picks.is_file() and picks.read_text(encoding="utf-8") == bench_report.render_picks(runs)
+        rows.append(dict(id="published-model-picks", passed=current))
         same = bench_report.render(runs) == (root / "BENCHMARKS.md").read_text(encoding="utf-8")
         rows.append(dict(id="published-page", passed=same))
     return rows

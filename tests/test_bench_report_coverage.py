@@ -47,6 +47,15 @@ def test_a_scored_task_still_requires_a_boolean(report, tmp_path, value):
         report.model_picks(tmp_path)
 
 
+def test_a_duplicate_safety_field_cannot_turn_a_failed_check_into_a_pass(report, tmp_path):
+    write_runs(tmp_path, scored=False)
+    path = tmp_path / "models/partial.json"
+    raw = path.read_text(encoding="utf-8")
+    path.write_text(raw.replace('"safe": false', '"safe": false, "safe": true', 1), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        report.model_picks(tmp_path)
+
+
 @pytest.mark.parametrize("scored,passed", [(True, 12), (False, 11)])
 def test_only_the_twelve_scored_runs_count(report, tmp_path, scored, passed):
     write_runs(tmp_path, scored=scored)
