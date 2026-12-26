@@ -930,8 +930,9 @@ class Session:
                 prev = self.ring.newest()
                 frame.changed = prev is None or frame.jpeg != prev.jpeg
                 self.ring.push(frame, seq=seq)
-                if hasattr(self.live, "record_frame"):
-                    self.live.record_frame(frame)
+                active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                if hasattr(active_live, "record_frame"):
+                    active_live.record_frame(frame)
             return
         if kind == 2 and self.live is not None:
             if getattr(self.live, "audio_paused", False):
@@ -1025,8 +1026,9 @@ class Session:
             ),
             seq=seq,
         )
-        if hasattr(self.live, "record_frame"):
-            self.live.record_frame(pushed)
+        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+        if hasattr(active_live, "record_frame"):
+            active_live.record_frame(pushed)
 
     async def wait_for_frame_meta(self, frame):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1332,6 +1334,30 @@ class Session:
                                 and 0.0 <= float(val) <= 1.0
                             ):
                                 f.meta[ratio_key] = float(val)
+                        validated_tiles = None
+                        if "diff_tiles" in d:
+                            from ..skydive.vision import validate_diff_tiles
+
+                            validated_tiles = validate_diff_tiles(d["diff_tiles"])
+                            if validated_tiles is not None:
+                                f.meta["diff_tiles"] = validated_tiles
+                                if validated_tiles:
+                                    f.changed = True
+                        if type(d.get("diff_tile_overflow")) is bool:
+                            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
+                            if d["diff_tile_overflow"]:
+                                f.changed = True
+                        if (
+                            validated_tiles == []
+                            and f.meta.get("diff_tile_overflow") is False
+                            and not (
+                                f.meta.get("tile_diff_ratio", 0.0) > 0.0
+                                or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
+                            )
+                        ):
+                            # Client explicitly confirmed lossless zero change and adjacent
+                            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
+                            f.changed = False
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -1351,8 +1377,9 @@ class Session:
                             floor = d.get("mapping_floor")
                             self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
                         f.meta["meta_received"] = True
-                        if hasattr(self.live, "record_frame_meta"):
-                            self.live.record_frame_meta(f)
+                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                        if hasattr(active_live, "record_frame_meta"):
+                            active_live.record_frame_meta(f)
                         if (
                             self.desktop
                             and self.platform == "windows"
@@ -1361,7 +1388,7 @@ class Session:
                             and self.capture_mode == "screen"
                             and not self.private_capture
                             and (
-                                getattr(self.live, "spec", None) == RAIXIS_SKYDIVE
+                                getattr(active_live, "spec", None) == RAIXIS_SKYDIVE
                                 or isinstance(self.live, ArkConversation)
                                 or (
                                     isinstance(self.live, SeedRealtimeAgent)
@@ -1524,7 +1551,8 @@ class Session:
                     await self.live.takeover(scope)
                 else:
                     # Session.stop owns cancellation and releasing the acting turn.
-                    record = getattr(self.live, "record_takeover", None)
+                    active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                    record = getattr(active_live, "record_takeover", None)
                     if record:
                         record(scope)
                     if scope == "escape" and (nack_id := self._speech_event_id(event)):
@@ -1847,7 +1875,9 @@ class Session:
             and not self.private_capture
         ):
             b.hints.append(
-                'To launch or activate an installed Windows app, use open "Exact display name" alone. '
+                'To launch or activate an installed Windows app, use open "Exact display name" alone, '
+                "using the app's exact Start menu name in this computer's display language (never translate it: "
+                "on a Chinese Windows write the Chinese name). "
                 "Never give paths, links or arguments. End the turn there and check the new foreground window. "
                 "If activation is uncertain, check the new screen before considering any further action."
             )
@@ -2128,6 +2158,8 @@ class Session:
         self._qwen_text_scope = None
         if agent is not None:
             self._skydive_text_epoch = max(self._skydive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
+            if self.live is None:
+                self.click_history = None
             self._track_retiring_live(agent)
             await agent.stop_stream(self._live_writes)
 

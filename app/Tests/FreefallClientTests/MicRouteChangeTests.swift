@@ -276,6 +276,7 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
 
         let oldFrames = [Float](repeating: 0.5, count: 480)
         let newFrames = [Float](repeating: -0.25, count: 480)
+        let oldEpoch = try #require(context.currentDiscardEpochNonBlocking())
         let gate = DispatchSemaphore(value: 0)
         let inQueue = DispatchSemaphore(value: 0)
         captureQueue.async {
@@ -290,16 +291,25 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         }
         #expect(enqueuedOld)
 
-        // Start discardPendingAudio() on another thread and release captureQueue so
-        // discardPending() bumps the epoch and drains stale queued slots before returning.
+        // Discard advances the epoch before waiting for the capture queue.
+        // Keep that queue blocked until the old slot is actually stale.
         let discarded = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             mic.discardPendingAudio()
             discarded.signal()
         }
-        Thread.sleep(forTimeInterval: 0.02)
+        let deadline = DispatchTime.now() + 2
+        var invalidated = false
+        while DispatchTime.now() < deadline {
+            if let epoch = context.currentDiscardEpochNonBlocking(), epoch != oldEpoch {
+                invalidated = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.001)
+        }
         gate.signal()
-        #expect(discarded.wait(timeout: .now() + 2) == .success)
+        #expect(invalidated)
+        #expect(discarded.wait(timeout: deadline) == .success)
 
         // Now enqueue -0.25 audio for the new session and stop to flush.
         let enqueuedNew = newFrames.withUnsafeBufferPointer { buf in
