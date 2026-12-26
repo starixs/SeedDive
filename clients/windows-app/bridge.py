@@ -2585,6 +2585,8 @@ def _service_logs_for_report(max_bytes=128 * 1024):
     log_dir = Path.home() / ".stardive" / "logs"
     out = []
     for name in (
+        "stardive-brain.log",
+        "stardive-brain.1.log",
         "desktop-service.log",
         "desktop-service.1.log",
         "desktop-bridge.log",

@@ -3361,16 +3361,27 @@ class Session:
 
     def _make_windows_audio_gate(self, settings):
         """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
-        from ..audio.silero import SileroDetector
-        from ..skydive.audio_gate import AudioGate
+        from freefall.audio.silero import SileroDetector
+        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
+            _log.warning(
+                "session_windows_firered_vad_unavailable session_id=%s mode=%s reason=%s",
+                self.id,
+                getattr(self.mode, "value", self.mode),
+                detector.reason or detector.backend,
+            )
             raise LiveStartError(
                 f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
                 "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
             )
-        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
+        return AudioGate(
+            detector=detector,
+            profile=settings,
+            allow_fallback=False,
+            max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
+        )
 
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
@@ -3556,14 +3567,19 @@ class Session:
                     ):
                         from pathlib import Path
 
-                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
-                        from ..live.speaker_lock import SpeakerExecutionLock
+                        from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from freefall.live.speaker_lock import SpeakerExecutionLock
 
                         try:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
                             )
-                        except Exception:
+                        except Exception as exc:
+                            _log.warning(
+                                "session_windows_speaker_init_failed session_id=%s path=skydive exc_type=%s",
+                                self.id,
+                                type(exc).__name__,
+                            )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._skydive_start != opening:
                             return
@@ -3631,10 +3647,15 @@ class Session:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
                             )
-                        except Exception:
+                        except Exception as exc:
+                            _log.warning(
+                                "session_windows_speaker_init_failed session_id=%s path=ark exc_type=%s",
+                                self.id,
+                                type(exc).__name__,
+                            )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if loaded:
-                            from ..audio.speaker_profile import WindowsVoiceFilter
+                            from freefall.audio.speaker_profile import WindowsVoiceFilter
 
                             profile, encoder = loaded
                             agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)

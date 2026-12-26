@@ -1529,7 +1529,11 @@ impl<T: Transport> Client<T> {
         let _ = self.b.input.take_posted_at();
         let _ = self.b.ax.take_posted_at();
         let track_posted = self.private_click_active();
-        let pointer_anim = self.begin_pointer_overlay(c);
+        let pointer_anim = if c.readonly_mode == Some(true) {
+            None
+        } else {
+            self.begin_pointer_overlay(c)
+        };
         let pre_run = Instant::now();
         let (outcome, bound_at) = if c.after_click.is_some()
             && c.private_click_seq.is_none()
@@ -1603,7 +1607,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn begin_pointer_overlay(&mut self, c: &WireCommand) -> Option<(u64, &'static str)> {
-        if !self.cfg.pointer_visual || self.stopped || self.b.overlay.is_none() {
+        if c.readonly_mode == Some(true) || !self.cfg.pointer_visual || self.stopped || self.b.overlay.is_none() {
             return None;
         }
         let mode = c.mode.unwrap_or(self.cfg.mode);
@@ -5074,5 +5078,90 @@ mod tests {
         assert_eq!(r["error"], "readonly_mode");
         assert_eq!(r["observed"]["posted"], "0");
         assert_eq!(arrows.get(), 0);
+    }
+
+    #[test]
+    fn readonly_mode_skips_pointer_overlay_animation() {
+        struct CountingOverlay {
+            begins: std::rc::Rc<std::cell::Cell<usize>>,
+            finishes: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+        impl crate::backend::Overlay for CountingOverlay {
+            fn draw(&mut self, _ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {}
+            fn begin_pointer(
+                &mut self,
+                _serial: u64,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+                _x: f64,
+                _y: f64,
+                _verb: &str,
+                _live: bool,
+            ) {
+                self.begins.set(self.begins.get() + 1);
+            }
+            fn finish_pointer(&mut self, _serial: u64, _ok: bool, _verb: &str) {
+                self.finishes.set(self.finishes.get() + 1);
+            }
+            fn clear(&mut self) {}
+        }
+
+        let begins = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let finishes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let (end, mut peer) = mem_pair();
+        let (mut backends, h) = fakes::backends(None);
+        backends.overlay = Some(Box::new(CountingOverlay {
+            begins: begins.clone(),
+            finishes: finishes.clone(),
+        }));
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.pointer_visual = true;
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Read-only command must be rejected and must NEVER trigger pointer overlay animations.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [
+                    {"cmd_id": "ro_click", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert!(h.posted.borrow().is_empty());
+        assert_eq!(begins.get(), 0);
+        assert_eq!(finishes.get(), 0);
+
+        // Normal (non-readonly) command still starts & finishes the pointer overlay.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            2.0,
+            2,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "ok_click", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], true);
+        assert_eq!(begins.get(), 1);
+        assert_eq!(finishes.get(), 1);
     }
 }
