@@ -151,13 +151,14 @@ def gate_profile_for(
 
 def _replace(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        try:
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp as f:
             f.write(data)
-            f.flush()
-            os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+        # Windows requires both handles to be closed before replacement.
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 class MicProfileStore:
@@ -286,6 +287,39 @@ _SPEAKER_REASONS = frozenset(
 )
 
 
+def _open_eval_log(path: str, flags: int) -> int:
+    """Append to the checked regular file only, including on Windows."""
+
+    def check_file():
+        info = os.lstat(path)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise PermissionError("invalid audio log")
+        return info
+
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags | os.O_EXCL, 0o600)
+    except FileExistsError:
+        check_file()
+        # Do not create a target through a dangling link if the path changes.
+        fd = os.open(path, flags & ~os.O_CREAT)
+    try:
+        # File type and identity must still agree after opening. Windows has
+        # neither O_NOFOLLOW nor POSIX descriptor permissions.
+        if not os.path.samestat(check_file(), os.fstat(fd)):
+            raise PermissionError("audio log changed")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class AudioEvalLog:
     def __init__(self, path: Path, *, meta):
         self.path = path
@@ -332,15 +366,16 @@ class AudioEvalLog:
         try:
             line = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode()
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with open(self.path, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as f:
-                os.fchmod(f.fileno(), 0o600)
+            retained = None
+            with open(self.path, "a+b", opener=_open_eval_log) as f:
                 f.write(line)
                 size = f.tell()
-            if size > 2 * 1024**2:
-                with self.path.open("rb") as f:
+                if size > 2 * 1024**2:
                     f.seek(size // 2)
                     f.readline()
-                    _replace(self.path, f.read())
+                    retained = f.read()
+            if retained is not None:
+                _replace(self.path, retained)
         except (OSError, ValueError):
             pass
 
