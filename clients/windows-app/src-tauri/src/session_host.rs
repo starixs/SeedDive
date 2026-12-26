@@ -160,6 +160,32 @@ impl RaixisProfile {
     }
 }
 
+/// Only explicit account changes retire pending lookups. No network work runs under this lock.
+#[derive(Default)]
+struct AccountState {
+    revision: u64,
+    profile: Option<RaixisProfile>,
+}
+
+impl AccountState {
+    fn check(&self, expected: u64) -> Result<(), String> {
+        if self.revision != expected {
+            return Err("账号已更改，请重新开始。".into());
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, lookup: Option<u64>, profile: Option<RaixisProfile>) -> Result<(), String> {
+        if let Some(expected) = lookup {
+            self.check(expected)?;
+        } else {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.profile = profile;
+        Ok(())
+    }
+}
+
 /// Active direct 20 ms WS binary audio uplink handle used by the WASAPI capture thread.
 /// Uses a dedicated per-live-run bounded error channel (`SyncSender<String>`) instead of
 /// cloning `HostCmd`'s `cmd_tx`, so dropping `SessionHost.cmd_tx` on shutdown always closes
@@ -263,7 +289,7 @@ pub struct SessionHost {
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
-    raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: Arc<Mutex<AccountState>>,
 }
 
 impl SessionHost {
@@ -274,7 +300,7 @@ impl SessionHost {
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(true));
-        let raixis_profile = Arc::new(Mutex::new(None));
+        let raixis_profile = Arc::new(Mutex::new(AccountState::default()));
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let busy_w = Arc::clone(&busy);
@@ -323,22 +349,44 @@ impl SessionHost {
             .unwrap_or(false)
     }
 
-    pub fn update_raixis_profile(&self, profile: Option<RaixisProfile>) {
-        if let Ok(mut guard) = self.raixis_profile.lock() {
-            *guard = profile;
-        }
+    pub fn update_raixis_profile(&self, lookup: Option<u64>, profile: Option<RaixisProfile>) -> Result<(), String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .update(lookup, profile)
     }
 
-    pub fn cached_raixis_profile(&self) -> Option<RaixisProfile> {
-        self.raixis_profile.lock().ok().and_then(|g| g.clone())
+    pub fn account_status(&self) -> Result<(u64, bool), String> {
+        let account = self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?;
+        Ok((account.revision, account.profile.as_ref().is_some_and(|p| p.signed)))
+    }
+
+    pub fn check_account(&self, expected: u64) -> Result<(), String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .check(expected)
+    }
+
+    fn try_reserve(&self, app: &AppHandle, account: Option<u64>) -> Result<bool, String> {
+        // Check and reserve under the same short admission lock used by login/logout.
+        let running = app.state::<crate::Running>();
+        let guard = running.0.lock().map_err(|_| "任务状态异常")?;
+        if guard.is_some() {
+            return Ok(false);
+        }
+        if let Some(expected) = account {
+            self.check_account(expected)?;
+        }
+        Ok(!self.busy.swap(true, Ordering::AcqRel))
     }
 
     /// Execute a desktop `task` request over the persistent WS session.
-    pub fn run_task(&self, app: AppHandle, req: Value) -> Result<Value, String> {
+    pub fn run_task(&self, app: AppHandle, req: Value, account: Option<u64>) -> Result<Value, String> {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
         }
-        if self.busy.swap(true, Ordering::AcqRel) {
+        if !self.try_reserve(&app, account)? {
             return Err("请先停止当前任务".into());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -357,7 +405,7 @@ impl SessionHost {
     }
 
     /// Execute a desktop `live` voice call over the persistent WS session.
-    pub fn run_live(&self, app: AppHandle, req: Value) -> Result<Value, String> {
+    pub fn run_live(&self, app: AppHandle, req: Value, account: Option<u64>) -> Result<Value, String> {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
         }
@@ -367,7 +415,7 @@ impl SessionHost {
             Some(_) => "",
         };
         validate_live_speech_mode(speech)?;
-        if self.busy.swap(true, Ordering::AcqRel) {
+        if !self.try_reserve(&app, account)? {
             return Err("请先停止当前任务".into());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -522,7 +570,7 @@ fn run_session_worker(
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
-    raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: Arc<Mutex<AccountState>>,
 ) {
     let _com = freefall_windows::win::init().ok();
 
@@ -896,7 +944,7 @@ fn execute_task(
     shutdown_flag: &AtomicBool,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
-    raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: &Arc<Mutex<AccountState>>,
 ) -> Result<Value, String> {
     let text = req["text"]
         .as_str()
@@ -909,7 +957,7 @@ fn execute_task(
 
     let service = resolve_service(req, official)?;
     let profile = if service.provider == "raixis" {
-        let prof = raixis_profile.lock().ok().and_then(|g| g.clone());
+        let prof = raixis_profile.lock().ok().and_then(|g| g.profile.clone());
         if let Some(ref p) = prof {
             p.validate_for_run()?;
         }
@@ -1290,7 +1338,7 @@ fn execute_live(
     live_audio: &Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
-    raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: &Arc<Mutex<AccountState>>,
 ) -> Result<Value, String> {
     let stream_id = req["stream"]
         .as_str()
@@ -1312,7 +1360,7 @@ fn execute_live(
     let paths = BrainRuntimePaths::discover_desktop()?;
     let _speaker = validate_speaker_mode(req, &paths.service_home)?;
 
-    let profile = raixis_profile.lock().ok().and_then(|g| g.clone());
+    let profile = raixis_profile.lock().ok().and_then(|g| g.profile.clone());
     if let Some(ref p) = profile {
         p.validate_for_run()?;
     }
@@ -2752,6 +2800,33 @@ mod tests {
             Ok(CaptureScope::FullScreen { display: 2 })
         ));
         assert!(scope.capture_scope(None).is_err());
+    }
+
+    #[test]
+    fn an_old_account_reply_cannot_replace_a_login_or_restore_a_logout() {
+        for signed_in in [false, true] {
+            let mut account = AccountState::default();
+            let old = account.revision;
+            let previous = RaixisProfile {
+                signed: true,
+                credits: 0,
+                ..Default::default()
+            };
+            account.update(Some(old), Some(previous.clone())).unwrap();
+            let next = signed_in.then(|| RaixisProfile {
+                signed: true,
+                credits: 1,
+                ..Default::default()
+            });
+            account.update(None, next).unwrap();
+            assert!(account.update(Some(old), Some(previous)).is_err());
+            assert!(account.check(old).is_err());
+            assert_eq!(account.profile.as_ref().map(|p| p.credits), signed_in.then_some(1));
+
+            let current = account.revision;
+            account.update(Some(current), Some(RaixisProfile::default())).unwrap();
+            assert!(!account.profile.unwrap().signed);
+        }
     }
 
     #[test]
