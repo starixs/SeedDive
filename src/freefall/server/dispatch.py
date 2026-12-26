@@ -3163,8 +3163,8 @@ class SessionBrain(Brain):
         table = None
         commands = parse()
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
-        direct = self.executor.live_action is not None or self.executor.live_step is not None
-        if self.elements and not direct and not spoken:
+        live_batch = self.executor.live_action is not None or self.executor.live_step is not None
+        if self.elements and not live_batch and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
             if table is not None:
                 commands = parse(table)
@@ -3176,7 +3176,7 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements and spoken and not direct:
+                    if self.elements and spoken and not live_batch:
                         # Let a queued Stop run before the next line is announced.
                         await asyncio.sleep(0)
                     elif (

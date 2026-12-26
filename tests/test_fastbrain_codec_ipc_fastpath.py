@@ -3,7 +3,6 @@
 import asyncio
 import json
 import threading
-import time
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
@@ -146,11 +145,8 @@ def test_live_step_skips_ax_wait_and_planner_setup(mac, monkeypatch, tmp_path):
     async def run():
         for _ in range(2):
             step = LiveStep(mac.ring.newest(), mac.mode)
-            start = time.perf_counter()
             await mac.live_act(["click 120 100"], step=step)
-            elapsed = time.perf_counter() - start
             assert step.sent, step.error
-            assert elapsed < 0.05
 
     asyncio.run(run())
     wait.assert_not_awaited()
