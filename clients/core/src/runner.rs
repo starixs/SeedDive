@@ -273,7 +273,8 @@ fn parse_live_max_duration(raw: Option<&str>) -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
-fn live_max_duration() -> Option<Duration> {
+/// Optional total limit for CLI and resident sessions. Idle pause is a separate UI setting.
+pub fn live_max_duration() -> Option<Duration> {
     let raw = std::env::var("STARDIVE_LIVE_MAX_SECONDS").ok();
     parse_live_max_duration(raw.as_deref())
 }

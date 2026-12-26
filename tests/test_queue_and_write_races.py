@@ -7,7 +7,6 @@ import json
 import sqlite3
 import threading
 import time
-from collections import deque
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -377,48 +376,26 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
     asyncio.run(run())
 
 
-def test_windows_ui_filter_packets_exits_when_audio_paused_and_serializes_live_text(monkeypatch):
-    """P1 #4: Audio pause aborts in-flight packet backpressure; live_text serializes with live_audio."""
+def test_windows_ui_ignores_pcm_when_audio_paused_and_serializes_live_text(monkeypatch):
+    """P1 #4: Audio pause drops PCM packets cleanly; live_text serializes with live_audio."""
 
     async def run():
-        # Part A: _filter_packets must not trigger _stop_backlog when agent becomes audio_paused.
+        # Part A: windows_ui._receive drops incoming PCM packets while agent.audio_paused is True.
+        import base64
+
         s = Session(Config(stt="none", provider="fake:scripted", decider="local"))
         s.owner = True
         s.platform = "windows"
-        stop_calls: list[str] = []
-
-        async def fake_live_stop(**kwargs):
-            stop_calls.append("stopped")
-
-        s.live_stop = fake_live_stop
-        filter_entered = threading.Event()
-        release_filter = threading.Event()
-
-        class SlowFilter:
-            def push(self, packet: bytes) -> bytes:
-                filter_entered.set()
-                assert release_filter.wait(2)
-                return packet
-
-        agent = SimpleNamespace(
-            windows_input=SlowFilter(),
-            mic_packets=deque([(time.monotonic() - 0.92, b"\x00" * 2048, 1)]),
-            mic_overflow=False,
-            _generation=1,
-            audio_paused=False,
-            audio_backpressured=lambda _n: True,
-            feed_audio=lambda _pcm: stop_calls.append("fed"),
-        )
+        fed: list[bytes] = []
+        agent = SimpleNamespace(audio_paused=True, feed_audio=fed.append)
         s.live = agent
-        monkeypatch.setattr(windows_ui, "send", lambda *a, **k: None)
-
-        task = asyncio.create_task(windows_ui._filter_packets(s, agent))
-        assert await asyncio.to_thread(filter_entered.wait, 2)
-        await asyncio.sleep(0.12)  # packet is now > 1.0s old while paused
-        agent.audio_paused = True
-        release_filter.set()
-        await asyncio.wait_for(task, timeout=2.0)
-        assert stop_calls == [], f"paused audio packet must not feed or kill session: {stop_calls}"
+        monkeypatch.setenv("STARDIVE_LIVE", "1")
+        monkeypatch.setattr(windows_ui, "_session", s)
+        windows_ui._receive({"pcm": base64.b64encode(b"\x00" * 2048).decode()})
+        assert fed == [], f"paused audio packet must not feed live agent: {fed}"
+        agent.audio_paused = False
+        windows_ui._receive({"pcm": base64.b64encode(b"\x00" * 2048).decode()})
+        assert len(fed) == 1
 
         # Part B: live_audio(true) followed immediately by live_text runs strictly in order.
         order: list[str] = []

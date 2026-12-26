@@ -52,10 +52,8 @@ async def conversation(spec, speaker, pcm, expected):
         patch.dict(
             os.environ,
             STARDIVE_LIVE="1",
-            STARDIVE_FILTER_MIC="1",
             STARDIVE_GATEWAY_MIC="1",
             STARDIVE_WINDOWS_ASR=spec,
-            STARDIVE_SPEAKER=speaker,
         ),
         patch("freefall.raixis_auth.is_logged_in", return_value=True),
         patch("freefall.live.ark.RaixisProvider", return_value=NS(name="offline")),

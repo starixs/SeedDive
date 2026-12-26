@@ -143,6 +143,55 @@ def test_setup_error_is_reported_without_the_key():
     asyncio.run(run())
 
 
+def test_keepalive_does_not_send_old_silence_on_a_new_socket(monkeypatch):
+    async def run():
+        now = [10.0]
+        timers = asyncio.Queue()
+
+        class ManualTimer:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            async def sleep(self, seconds):
+                assert seconds == ia.KEEPALIVE_S
+                pulse = asyncio.get_running_loop().create_future()
+                timers.put_nowait(pulse)
+                await pulse
+
+        monkeypatch.setattr(ia, "asyncio", ManualTimer())
+        first, second = FakeSocket(), FakeSocket()
+        b, _ = backend(first, second)
+        b._clock = lambda: now[0]
+
+        async def backoff(seconds):
+            assert seconds >= ia.KEEPALIVE_S
+            now[0] += seconds
+            return True
+
+        b._wait_backoff = backoff
+        await b.connect("", TOOLS)
+        try:
+            old_tick = await timers.get()
+            await b.send_audio(pcm(240), 24000)
+            assert await b._reconnect()
+            old_tick.set_result(None)
+            new_tick = await timers.get()
+            assert second.kinds() == ["interaction.connect"]
+            now[0] += 2 * ia.KEEPALIVE_S
+            async with b._lock:
+                new_tick.set_result(None)
+                idle_tick = await timers.get()
+                assert second.kinds() == ["interaction.connect"]
+            idle_tick.set_result(None)
+            await timers.get()
+            assert second.kinds() == ["interaction.connect", "input.audio.append"]
+            assert not any(base64.b64decode(second.sent[-1]["data"]))
+        finally:
+            await b.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
 def test_silence_keeps_the_audio_stream_unbroken():
     """The duplex model stalls and times out without continuous audio."""
 

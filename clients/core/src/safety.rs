@@ -155,14 +155,20 @@ impl InputArbiter {
         self.tolerance = value;
         self.moves.clear();
     }
+    pub fn reset(&mut self) {
+        self.kill.reset();
+        self.moves.clear();
+    }
 }
 
-/// What a client without UI answers to `confirm.request`.
+/// What a client answers to `confirm.request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Hand the request to the host UI; the host calls `Client::send_confirm_reply`.
+    Defer,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

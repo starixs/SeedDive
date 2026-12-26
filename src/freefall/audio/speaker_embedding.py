@@ -100,21 +100,55 @@ def bundled_vad_dirs() -> list[Path]:
     return [models / BUNDLED_FIRERED_DIR, models / "speaker-eres2netv2-v1"]
 
 
+def firered_dir(root: Path | None = None) -> Path | None:
+    """Return the first directory containing verified FireRedVAD weights (`firered_vad.onnx` + `cmvn.json`)."""
+    override = os.getenv("SKYDIVE_FIRERED_VAD_DIR")
+    candidates: list[Path] = []
+    raw = [
+        *([Path(override)] if override else []),
+        *bundled_vad_dirs(),
+        model_dir(root or default_speaker_models_root()),
+    ]
+    for cand in raw:
+        if cand not in candidates:
+            candidates.append(cand)
+    for cand in candidates:
+        try:
+            checked_file(cand, FIRERED)
+            checked_file(cand, CMVN)
+            return cand
+        except SpeakerModelUnavailableError:
+            continue
+    return None
+
+
 def models_ready(root: Path) -> bool:
     try:
-        for name in (SPEAKER, VAD):
-            checked(root, name)
+        checked(root, SPEAKER)
+    except SpeakerModelUnavailableError:
+        return False
+    if firered_dir(root) is not None:
+        return True
+    try:
+        checked(root, VAD)
     except SpeakerModelUnavailableError:
         return False
     return True
 
 
-def prepare_models(root: Path, progress: Callable[[float], None] | None = None) -> None:
+def prepare_models(
+    root: Path,
+    progress: Callable[[float], None] | None = None,
+    *,
+    names: tuple[str, ...] | None = None,
+) -> None:
     directory = model_dir(root)
     directory.mkdir(parents=True, exist_ok=True)
-    for index, (name, (digest, _)) in enumerate(MODELS.items()):
+    selected = [(name, MODELS[name]) for name in names] if names is not None else list(MODELS.items())
+    total_models = max(1, len(selected))
+    for index, (name, (digest, _)) in enumerate(selected):
         if progress:
-            progress(index / len(MODELS))
+            progress(index / total_models)
         try:
             checked(root, name)
             continue
@@ -134,7 +168,7 @@ def prepare_models(root: Path, progress: Callable[[float], None] | None = None) 
                             total = getattr(response, "length", None)
                             if progress and total:
                                 fraction = out.tell() / (out.tell() + total)
-                                progress((index + fraction) / len(MODELS))
+                                progress((index + fraction) / total_models)
                     if sha.hexdigest() == digest:
                         path.replace(directory / name)
                         break
@@ -217,6 +251,18 @@ class SpeakerEncoder:
         return self._engine.compute(stream) if self._engine.is_ready(stream) else None
 
     def _count_speech(self, samples):
+        cand = firered_dir(self.root)
+        if cand is not None:
+            from .firered_vad import FireRedVAD
+
+            np = _numpy()
+            pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            vad = FireRedVAD(cand)
+            count = 0
+            for start in range(0, len(pcm16) - 639, 640):
+                if vad.feed(pcm16[start : start + 640]) >= 0.5:
+                    count += 320
+            return count
         sherpa = _sherpa()
         cfg = sherpa.VadModelConfig()
         cfg.silero_vad.model = str(checked(self.root, VAD))
