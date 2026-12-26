@@ -509,15 +509,14 @@ def test_qwen_direct_revoke_clears_pending_inspect_flag():
     agent = QwenDirectLiveAgent(s, adapter=_NoopAdapter())
     agent._inspect_next_turn = True
     agent._inspect_next_reason = "click_loop"
+    agent._inspect_next_focus = (500, 500)
     agent.revoke_memory()
     assert agent._inspect_next_turn is False
     assert agent._inspect_next_reason == "none"
+    assert agent._inspect_next_focus is None
 
 
-def test_qwen_direct_click_loop_keeps_fullscreen_inspect_and_model_can_zoom_explicitly():
-    """Auto `click_loop` escalates to full-screen P2b inspect (no coordinate-space surprise),
-    while explicit `inspect X Y` zooms into a focused ROI crop."""
-
+def test_qwen_direct_click_loop_focuses_stalled_target_and_preserves_model_zoom(capsys):
     class _LoopAdapter(ModelSessionAdapter):
         arch = "realtime_ws"
         model = "qwen3.8-omni-flash-realtime"
@@ -598,8 +597,9 @@ def test_qwen_direct_click_loop_keeps_fullscreen_inspect_and_model_can_zoom_expl
     frames = asyncio.run(run())
     assert len(frames) == 3
     assert frames[0].tier == "cruise" and frames[0].crop_box is None
-    # Auto click_loop escalation stays full-screen so anti-loop coordinates never shift unexpectedly.
-    assert frames[1].tier == "inspect" and frames[1].crop_box is None
+    assert frames[1].tier == "inspect"
+    assert frames[1].crop_box == compute_roi_crop_box(1280, 720, (670, 631))
+    assert any("inspect_src=click_loop" in line and "roi=1" in line for line in capsys.readouterr().err.splitlines())
     # Explicit `inspect 670 631` zooms into the focused local ROI crop.
     assert frames[2].tier == "inspect" and frames[2].crop_box is not None
     assert frames[2].tiles <= ROI_CROP_TOKEN_BUDGET

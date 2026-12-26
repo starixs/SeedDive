@@ -33,7 +33,7 @@ def test_task_progress_16px_pixel_boundary_and_screen_change_reset():
     progress.observe_click(
         c2_inside, frame_jpeg=frame_a, frame_w=1000, frame_h=1000, receipt="effect_unknown", failed=True
     )
-    assert progress.consume_inspect_flag() is True
+    assert progress.consume_inspect_flag() == ("click_loop", (500, 500))
     hint = progress.next_hint(frame_a)
     assert "(500, 500)" in hint and "effect_unknown" in hint and "px" not in hint
 
@@ -171,10 +171,11 @@ def test_structured_failures_recorded_for_roi_stale_and_effect_unknown():
         try:
             await a2._run_utterance(bytes(640))
             assert any(f.reason == "effect_unknown" and (f.x_norm, f.y_norm) == (250, 750) for f in a2.context.failures)
-            # Second utterance on the exact same frozen screen with 2px shift (within 16px) is caught and triggers inspect.
-            a2.adapter._replies.append("click 252 751\n")
+            # The 320x200 crop covers the lower-left quarter. Keep targeting
+            # the same global zone (252,751 then 251,749) in crop coordinates.
+            a2.adapter._replies.append("click 504 502\n")
             await a2._run_utterance(bytes(640))
-            a2.adapter._replies.append("click 251 749\n")
+            a2.adapter._replies.append("click 502 498\n")
             await a2._run_utterance(bytes(640))
             assert len(c_frozen.commands) <= 2
             assert a2.stats["last_error"] == "loop_blocked_same_zone"

@@ -187,6 +187,28 @@ def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(verb)
     asyncio.run(run())
 
 
+def test_realtime_key_watchdog_does_not_request_fullscreen_inspect(capsys):
+    from test_progress_driven_autonomy import _distinct_jpeg, _new_session, _SteppingWS
+
+    async def run():
+        ws = _SteppingWS(lambda step, _line: _distinct_jpeg(step % 2))
+        s = _new_session(ws)
+        s.capabilities.add("frame.inspect")
+        adapter = _ScriptedAdapter(["key right", "key left", "key right", "done ok"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=8, stall_limit=6, db_path=":memory:")
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "移动方块", text_input=True)
+            assert agent.stats["watchdog_fires"] >= 1
+            assert not any(msg.get("type") == "frame.request" for msg in ws.messages)
+            assert agent.stats["auto_inspect_steps"] == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+    assert "inspect_src=click_loop" not in capsys.readouterr().err
+
+
 def test_macos_pre_click_roi_mutated_reobserves_then_completes():
     """Reproduces sid=8316c5db turn=2,9 and sid=52c253a1: macOS pre-click ROI mutation posts 0 OS input
     and re-observes on the fresh frame instead of aborting the turn."""
