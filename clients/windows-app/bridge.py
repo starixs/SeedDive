@@ -620,17 +620,45 @@ def problem(message, provider="raixis"):
             "404": f"{label} 模型或接口不存在（404），请检查模型 ID 和接口地址。",
             "429": f"{label} 请求受限（429），请稍后重试。",
         }.get(status, f"{label} 请求未完成，请检查网络、接口地址、模型 ID 和权限。")
-    if "upstream HTTP 401" in message:
-        trace = re.search(r"Raixis HTTP 502 \(upstream HTTP 401\) trace=([0-9a-fA-F]{32})\Z", message)
-        detail = f"请向服务方提供追踪号 {trace[1]}" if trace else "请联系服务方检查上游授权。"
-        return "锐识上游模型授权失败（502 / 401）。" + detail
-    if "502" in message:
-        return "锐识模型服务暂不可用（502）。"
-    if "401" in message:
-        return "请重新验证锐识登录状态。"
-    if "402" in message or "积分" in message:
+    return _raixis_problem(message) or "模型请求未完成，请检查网络和服务状态。"
+
+
+def _raixis_problem(message):
+    # Unwrap only the service's task and retry notices. A duration, model ID
+    # or quoted past error elsewhere in a message is not a gateway status.
+    detail = re.sub(r"^(?:Model call failed \(raixis:[^)\n]+\)|Task failed): ", "", message)
+    detail = detail.removeprefix("ProviderError: ").removeprefix("UpstreamAuthError: ")
+    retry = re.fullmatch(
+        r"(?:Wait a minute|Try again in a minute) or pick another model\. "
+        r"\(the model call failed(?: after one retry)?: (Raixis HTTP [45][0-9]{2})\)",
+        detail,
+    )
+    if retry:
+        detail = retry[1]
+    if detail.startswith(("锐识登录已失效", "尚未登录锐识账号")):
+        return "请在「模型与语音 → 模型与服务」登录锐识账号。"
+    if detail.startswith("锐识积分余额不足"):
         return "请检查锐识积分余额。"
-    return "模型请求未完成，请检查网络和服务状态。"
+    if detail.startswith("Raixis HTTP 502 (upstream HTTP 401)"):
+        trace = re.fullmatch(r"Raixis HTTP 502 \(upstream HTTP 401\) trace=([0-9a-fA-F]{32})", detail)
+        hint = f"请向服务方提供追踪号 {trace[1]}" if trace else "请联系服务方检查上游授权。"
+        return "锐识上游模型授权失败（502 / 401）。" + hint
+    status = re.fullmatch(r"Raixis HTTP ([45][0-9]{2})", detail)
+    if status:
+        return {
+            "401": "请重新验证锐识登录状态。",
+            "402": "请检查锐识积分余额。",
+            "429": "锐识请求受限（HTTP 429），请稍后重试。",
+            "502": "锐识模型服务暂不可用（502）。",
+        }.get(status[1], f"锐识网关请求失败（HTTP {status[1]}）。")
+    return None
+
+
+def _speech_problem(message):
+    # The speech service sends only a fixed status, never a transcript or a trace.
+    if re.fullmatch(r"Raixis HTTP (?:[45][0-9]{2}|502 \(upstream HTTP 401\))", message):
+        return _raixis_problem(message)
+    return None
 
 
 REFUSAL_DETAILS = {
@@ -648,6 +676,9 @@ def live_problem(code, message, refusal=None):
     """The desktop may refuse an action after a valid response from the gateway."""
     if code == "audio" and message in ("本机处理积压，已停止通话。", "本地语音过滤异常，已停止通话。"):
         return message
+    # This phrase can fail before a transcript clears the previous turn's refusal.
+    if code == "audio" and (notice := _speech_problem(message)):
+        return notice
     if refusal in REFUSAL_DETAILS:
         return REFUSAL_DETAILS[refusal]
     if refusal in ("no_frame_mapping", "stale_target", "frame_changed"):
@@ -681,10 +712,9 @@ def live_problem(code, message, refusal=None):
         return "尚未收到新画面，请核对共享窗口后再说。"
     if message.startswith("Doubao Live skipped a long recording"):
         return "语音过长，请分成短句。"
-    if "Raixis HTTP" in message or "upstream HTTP" in message or "积分" in message:
-        status = re.search(r"Raixis HTTP (\d{3})", message)
-        if status and status[1] not in ("401", "402", "502"):
-            return f"锐识网关请求失败（HTTP {status[1]}）。"
+    if notice := _raixis_problem(message):
+        return notice
+    if "锐识积分不足，请充值后恢复监听" in message:
         return problem(message)
     if code == "voice_task" and message in (
         "当前任务还在进行，请说明要补充还是改做其他任务。",
@@ -1410,7 +1440,9 @@ class Task:
                 and msg.get("state") in ("short", "other", "recognizing", "locked", "matched", "ignored", "retry")
             ):
                 self.record("speaker_" + msg["state"])
-                emit("live", stream=self.live_id, kind="speaker", state=msg["state"])
+                detail = _speech_problem(text) if msg["state"] == "retry" else None
+                extra = {"text": detail} if detail else {}
+                emit("live", stream=self.live_id, kind="speaker", state=msg["state"], **extra)
             elif event == "caption" and msg.get("state") in (
                 "found",
                 "unclear",

@@ -116,6 +116,8 @@ const path=require("node:path"),assert=require("node:assert/strict");
      await page.waitForFunction(()=>lateTrack.readyState==="ended");
      assert.deepEqual(await page.evaluate(()=>[liveRequests,track.readyState,localStorage.state]),[1,"live","处理中"]);
      assert.equal(await page.evaluate(()=>localStorage.getItem("raixisBalanceRefresh")),null);
+     assert.equal(await page.getAttribute("#voiceSignal","data-phase"),"listening");
+     assert.equal(await page.getAttribute("#voiceSignal","aria-label"),"麦克风正在收音");
      assert.equal(await page.isDisabled("#keyboard"),true);
     }
     assert.deepEqual(await signal(),["none","block"]);
@@ -142,6 +144,13 @@ const path=require("node:path"),assert=require("node:assert/strict");
        await speech("ignored");
        assert.equal(await page.innerText("#caption"),prior);
      }
+     const retry=text=>page.evaluate(text=>handlers.live({payload:{
+       stream:req.stream,kind:"speaker",state:"retry",text
+     }}),text);
+     await retry();
+     assert.match(await page.innerText("#caption"),/未能核对这句话/);
+     await retry("锐识请求受限（HTTP 429），请稍后重试。");
+     assert.match(await page.innerText("#caption"),/HTTP 429/);
      await speech("understood","正式结果");
      await speech("preview","过期预览");
      assert.match(await page.innerText("#caption"),/正式结果/);

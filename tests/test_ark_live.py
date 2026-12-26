@@ -248,6 +248,56 @@ def test_malformed_speech_never_starts_a_job(session, monkeypatch, data):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("source", ["account", "upstream", "other", "no_status", "old", "without_desktop"])
+def test_gateway_speech_status_is_scoped_to_the_current_phrase(session, monkeypatch, filtered, source):
+    from freefall.config import RAIXIS_SEED
+    from freefall.providers.base import ProviderError, UpstreamAuthError
+
+    s = session
+    s.cfg.provider = s.cfg.live_provider = RAIXIS_SEED
+    if source != "without_desktop":
+        s.desktop = SimpleNamespace(send=lambda *a, **kw: None)
+    live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)
+
+    async def reject(*_):
+        if source == "old":
+            if filtered:
+                live._caption_seq += 1
+            else:
+                live.generation += 1
+        if source == "upstream":
+            raise UpstreamAuthError("private sample", status=502, vendor="raixis")
+        vendor = "ark" if source == "other" else "raixis"
+        status = None if source == "no_status" else 401
+        raise ProviderError("private sample quoting Raixis HTTP 404", status=status, vendor=vendor)
+
+    monkeypatch.setattr(ark, "recognize", reject)
+
+    async def run():
+        live.scope = live._scope()
+        live.previous_job = s.job
+        if filtered:
+            live.microphone = SimpleNamespace(process=lambda pcm: pcm)
+            live._pending_phrases = 1
+            await live._check_phrase((live.scope, s.job), WORD, live._caption_seq)
+        else:
+            ready = asyncio.get_running_loop().create_future()
+            ready.set_result(None)
+            await live._finish(live.generation, ready, WORD)
+        assert not s.job and not events(s, "computer.commands") and not events(s, "live.transcript")
+        if source == "old":
+            assert not events(s, "error")
+            return
+        fallback = (
+            "语音核对失败，未提交此句。" if filtered else "Doubao Live could not process that request. Try again."
+        )
+        expected = {"account": "Raixis HTTP 401", "upstream": "Raixis HTTP 502 (upstream HTTP 401)"}
+        assert events(s, "error") == [{"code": "audio", "message": expected.get(source, fallback)}]
+
+    asyncio.run(run())
+
+
 def test_cancelled_transcript_cannot_come_back_after_new_speech(session, monkeypatch):
     s = session
     started = asyncio.Event()

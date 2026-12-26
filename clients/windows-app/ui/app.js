@@ -1670,7 +1670,6 @@ function island(){
     events.forEach(name=>track.addEventListener(name,update));
     return {update,close(){
       events.forEach(name=>track.removeEventListener(name,update));
-      voiceSignal("idle");
     }};
   }
   // Only the local WebView hover light uses these values.
@@ -1794,7 +1793,8 @@ function island(){
         mic=null;
       }
       signal?.close();signal=null;
-      voiceSignal("idle");
+      // A cancelled permission request may resolve while a new call is listening.
+      if(live===call)voiceSignal("idle");
     }
     async function attachMicCapture(){
       if(!ctx||ctx.state==="closed"){
@@ -1984,7 +1984,9 @@ function island(){
       }else if(m.kind==="speaker"){
         if(!gateway&&live.planning)return;
         const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
-        if(hint[m.state])say(hint[m.state],destination(p));
+        if(gateway&&m.state==="retry"&&m.text){
+          if(connected&&!muted)say("本句未完成",m.text,"failure_visible");
+        }else if(hint[m.state])say(hint[m.state],destination(p));
       }else if(m.kind==="speech"&&gateway&&connected){
         if(m.stage==="onset"){
           if(!live.hearing)live.before=[caption.firstElementChild.textContent,caption.lastElementChild.textContent];
@@ -2251,7 +2253,8 @@ function island(){
     function release(){
       if(recording!==take)return;
       recording=null;clearTimeout(timer);
-      if(signal)signal.close();else voiceSignal("idle");
+      signal?.close();
+      voiceSignal("idle");
       stream?.getTracks().forEach(t=>t.stop());
       $("mic").classList.remove("recording");
     }

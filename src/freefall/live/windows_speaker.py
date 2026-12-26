@@ -35,8 +35,8 @@ class SpeakerConversation(ark.ArkConversation):
         self._probe = None
         self._next_probe = 0
 
-    def _maybe_preview(self, samples):
-        super()._maybe_preview(samples)
+    def _maybe_preview(self, samples, scope):
+        super()._maybe_preview(samples, scope)
         if not self.vad.quiet_tail:
             self._tested_pause = False
         if self._serial.locked() or (self._probe and not self._probe.done()):
@@ -48,11 +48,15 @@ class SpeakerConversation(ark.ArkConversation):
             self._next_probe = self.vad.clip_samples + self.rate
             self._probe = self._spawn(self._check_background(self.ready, self.vad.utterance()))
 
+    def _probe_current(self, clip, generation):
+        return clip == self.ready and self._preview_scope() is not None and self._valid(generation)
+
     async def _prepare_text(self, clip, pcm):
         # Only a verified local speaker. If speech resumes, decode the full clip.
+        generation = self.generation
         async with self._serial:
             vector = await asyncio.to_thread(self.speaker.extract, pcm, minimum=0.32)
-            if not (clip == self.ready and self._previewing() and self.vad.quiet_tail and self.speaker.accepts(vector)):
+            if not (self._probe_current(clip, generation) and self.vad.quiet_tail and self.speaker.accepts(vector)):
                 return
             timeline_mark("local_asr_early")
             self._early = (clip, pcm, self._spawn(self._early_text(pcm)))
@@ -88,12 +92,7 @@ class SpeakerConversation(ark.ArkConversation):
                 score = self.speaker.similarity(vector)
                 if score is None or not score < BACKGROUND_CEILING:
                     return
-            if (
-                clip != self.ready
-                or not self._previewing()
-                or not self._valid(generation)
-                or not self.vad.drop_background(len(pcm))
-            ):
+            if not self._probe_current(clip, generation) or not self.vad.drop_background(len(pcm)):
                 return
             timeline_mark("speaker_other_early")
             timeline_mark("speech_rejected")
@@ -232,13 +231,16 @@ class SpeakerConversation(ark.ArkConversation):
         self._pause_preview = False
         self._stage("onset")
 
-    def _abort(self, reason="aborted"):
+    def _abort(self, reason="aborted", *, detail=""):
         self._cancel_voice_job(self.ready, reason)
         self.generation += 1
         self._release()
         super()._discard_audio(gap=True)
         self._stage("ignored")
-        self._notice("retry")
+        if detail:
+            self.s.desktop.send("speaker", state="retry", text=detail)
+        else:
+            self._notice("retry")
 
     async def _finish(self, generation, ready, pcm):
         async with self._serial:
@@ -251,7 +253,10 @@ class SpeakerConversation(ark.ArkConversation):
                 await self._check_clip(generation, ready, pcm)
             except Exception as exc:
                 if generation == self.generation:
-                    self._abort("timeout" if isinstance(exc, TimeoutError) else "error")
+                    # Still cancel and release the batch. Only the current clip can report its status.
+                    current = ready == self.ready and self.confirmation is None and self._valid(generation)
+                    detail = exc.notice if current and isinstance(exc, ark.SpeechGatewayError) else ""
+                    self._abort("timeout" if isinstance(exc, TimeoutError) else "error", detail=detail)
             finally:
                 if generation == self.generation and ready == self.ready and self._batch:
                     self._abort()

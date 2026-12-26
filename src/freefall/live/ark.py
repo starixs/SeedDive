@@ -15,7 +15,7 @@ from ..audio.vad import EnergyVAD
 from ..config import is_ark_live_spec, split_spec
 from ..decide.base import addressed_to_agent
 from ..providers.ark import ArkProvider
-from ..providers.base import ProviderError
+from ..providers.base import ProviderError, UpstreamAuthError
 from ..providers.raixis import RaixisProvider
 
 PROMPT = (
@@ -55,6 +55,14 @@ async def recognize(provider: ArkProvider, pcm: bytes, rate: int) -> str:
     ):
         raise ProviderError("Invalid Ark speech response")
     return data["transcript"] if data["addressed"] else ""
+
+
+class SpeechGatewayError(Exception):
+    """A fixed status for the Windows island. Never forward the provider's exception text."""
+
+    def __init__(self, status: int, *, upstream: bool):
+        self.notice = "Raixis HTTP 502 (upstream HTTP 401)" if upstream else f"Raixis HTTP {status}"
+        super().__init__(self.notice)
 
 
 class ArkConversation:
@@ -324,7 +332,18 @@ class ArkConversation:
                 raise
             timeline_mark("local_asr_completed")
             return text
-        return await recognize(self.backend, pcm, self.rate)
+        try:
+            return await recognize(self.backend, pcm, self.rate)
+        except ProviderError as exc:
+            if (
+                self.s.desktop
+                and exc.vendor == "raixis"
+                and exc.stream_output is None
+                and type(exc.status) is int
+                and 400 <= exc.status < 600
+            ):
+                raise SpeechGatewayError(exc.status, upstream=isinstance(exc, UpstreamAuthError)) from None
+            raise
 
     async def _listen_for_decision(self, key, pcm, decision):
         # Independent of the planner turn: another phrase must not cancel a pending stop.
@@ -486,9 +505,10 @@ class ArkConversation:
                     if seq == self._caption_seq:
                         self._stage("understood", text)
                     self.turn = self._spawn(self._finish(self.generation, self.ready, pcm, verified=text))
-        except Exception:
-            if current():
-                await self.s.emit("error", code="audio", message="语音核对失败，未提交此句。")
+        except Exception as exc:
+            if current() and seq == self._caption_seq:
+                message = exc.notice if isinstance(exc, SpeechGatewayError) else "语音核对失败，未提交此句。"
+                await self.s.emit("error", code="audio", message=message)
         finally:
             if seq == self._caption_seq:
                 self._caption_seq += 1
@@ -606,9 +626,12 @@ class ArkConversation:
             await s.start(text, provider=self.backend.name)
             self.job, self.task_id = s.job, s.current
             await asyncio.shield(self.job)
-        except Exception:
-            if self._current(generation):
-                await s.emit("error", code="audio", message="Doubao Live could not process that request. Try again.")
+        except Exception as exc:
+            if self._current(generation) and self.confirmation is None:
+                fallback = "Doubao Live could not process that request. Try again."
+                await s.emit(
+                    "error", code="audio", message=exc.notice if isinstance(exc, SpeechGatewayError) else fallback
+                )
         finally:
             if generation == self.generation and s.live is self and not s.turn_busy() and not s.guard_tripped():
                 await s.label("Listening")
