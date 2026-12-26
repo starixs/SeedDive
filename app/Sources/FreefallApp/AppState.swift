@@ -306,7 +306,12 @@ final class AppState: ObservableObject {
     /// Custom base URL for local OpenAI-compatible servers (Ollama, llama-server, LM Studio, vLLM).
     /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/stardive/config.toml / http://127.0.0.1:11434/v1.
     @Published var localModelBaseURL: String {
-        didSet { defaults.set(localModelBaseURL, forKey: "localModelBaseURL") }
+        didSet {
+            defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
+            if ModelCatalog.effectiveLocalBaseURL(localModelBaseURL) != ModelCatalog.effectiveLocalBaseURL(oldValue) {
+                invalidateModelDiscovery(for: "Local")
+            }
+        }
     }
     /// Per-vendor custom base URL overrides configured in the open-source UI
     /// (keyed by brain vendor, e.g. "openai", "ark", "bailian", "deepseek", "openai-compatible").
@@ -1503,6 +1508,16 @@ final class AppState: ObservableObject {
     /// Live key-check and model-discovery status per provider, shared by Onboarding and Settings.
     @Published var modelDiscovery: [String: ModelDiscoveryState] = [:]
     var modelDiscoveryGeneration: [String: UUID] = [:]
+    private(set) var modelEndpointRevision: [String: UUID] = [:]
+
+    func invalidateModelDiscovery(for providerName: String) {
+        // Keep the user's model. The catalog, pending requests and key check
+        // feedback belong to the previous connection, even after A → B → A.
+        modelEndpointRevision[providerName] = UUID()
+        modelDiscoveryGeneration[providerName] = nil
+        modelDiscovery[providerName] = nil
+    }
+
     /// Remembered for a few seconds: the popover's model card asks on every redraw.
     static let keyPresence = KeyPresence(lookup: { KeychainStore.has(account: $0) })
     /// This app's own grants, read without prompting; replaced in tests.
@@ -1849,7 +1864,8 @@ final class AppState: ObservableObject {
     /// Updates the stored custom base URL for `providerName` (open-source edition only).
     func setCustomBaseURL(_ raw: String, for providerName: String) {
         guard edition == .openSource else { return }
-        let vendor = BrainLaunch.provider(named: providerName, edition: edition).vendor
+        let service = BrainLaunch.provider(named: providerName, edition: edition)
+        let vendor = service.vendor
         guard vendor != "raixis", vendor != "fake", vendor != "chatgpt" else { return }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if vendor == "ollama" {
@@ -1864,6 +1880,7 @@ final class AppState: ObservableObject {
         }
         if next != customBaseURLs {
             customBaseURLs = next
+            invalidateModelDiscovery(for: service.name)
         }
     }
 

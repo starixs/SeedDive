@@ -376,16 +376,7 @@ extension OnboardingView {
             HStack(spacing: 8) {
                 if isSaved && !keyDraft.replacing {
                     let discovery = state.discoveryState(for: chosen.name)
-                    let statusText: String = {
-                        if case .verified(_, _) = discovery.phase, !discovery.models.isEmpty {
-                            return tr("已验证 · \(discovery.models.count) 个可用模型", "Verified · \(discovery.models.count) models")
-                        }
-                        if keyCheck == .done(.notVerified) {
-                            return tr("已保存，未验证", "Key saved, not verified")
-                        }
-                        return tr("已存入钥匙串", "Key saved in Keychain")
-                    }()
-                    SetupStatus(on: true, onText: statusText)
+                    discovery.savedKeyTag
                     if !isStatic {
                         Button(discovery.isChecking ? tr("检测中…", "Checking…") : tr("检测可用模型", "Check models")) {
                             checkSavedKeyModels()
@@ -435,21 +426,20 @@ extension OnboardingView {
             if case .done(let verdict) = keyCheck {
                 SeedCard(
                     padding: 12,
-                    fill: verdict.saves ? P.positive : P.negative,
-                    border: (verdict.saves ? P.success : P.danger).opacity(0.32)
+                    fill: verdict.checkFill,
+                    border: verdict.checkColor.opacity(0.32)
                 ) {
                     HStack(spacing: 12) {
-                        Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        Label(verdict.message, systemImage: verdict.checkSymbol)
                             .font(T.callout.weight(.medium))
                             .lineSpacing(Theme.Leading.compact)
-                            .foregroundStyle(verdict.saves ? P.success : P.danger)
+                            .foregroundStyle(verdict.checkColor)
                             .fixedSize(horizontal: false, vertical: true)
                             .obLabel(verdict.message)
                         Spacer(minLength: 8)
                         if verdict == .unreachable && keyDraft.canSave {
                             Button(tr("不验证，直接保存", "Save without checking")) {
                                 saveKey()
-                                if hasKey { keyCheck = .done(.notVerified) }
                             }
                             .buttonStyle(SeedSecondaryButton())
                             .obControl(tr("不验证，直接保存", "Save without checking"), hint: tr("跳过检查，直接存入钥匙串。", "Save to the login Keychain without verification."))
@@ -480,7 +470,7 @@ extension OnboardingView {
             CustomBaseURLControl(state: state, provider: chosen.name) {
                 state.applyBrainSettings()
                 if !isStatic && chosen.name == OpenAICompatible.name {
-                    Task { @MainActor in await state.discoverCompatibleModels() }
+                    state.refreshModels(for: OpenAICompatible.name)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -504,7 +494,7 @@ extension OnboardingView {
             ) {
                 state.applyBrainSettings()
                 if !isStatic {
-                    Task { @MainActor in await state.discoverLocalModels() }
+                    state.refreshModels(for: "Local")
                 }
             }
             .frame(maxWidth: .infinity)
@@ -536,18 +526,22 @@ extension OnboardingView {
     func checkAndSaveKey() {
         guard let account = chosen.keyAccount, keyDraft.canSave, keyCheck != .checking else { return }
         let provider = chosen.name, key = keyDraft.value
+        let replacing = keyDraft.replacing
+        let revision = state.modelEndpointRevision[provider]
         keyCheck = .checking
         Task { @MainActor in
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             let (inspection, saved) = await state.verifyAndSaveKey(
                 provider: provider,
                 keyAccount: account,
                 rawKey: key,
+                replacing: replacing,
                 save: { _ in
                     guard state.provider == provider, keyDraft.value == key else { return false }
                     return keyDraft.save(using: { KeychainStore.save($0, account: account) })
                 }
             )
-            guard state.provider == provider else { return }
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             if saved || (!inspection.verdict.saves && keyDraft.value == key) {
                 keyCheck = .done(inspection.verdict)
             } else if keyDraft.value == key {
@@ -559,10 +553,12 @@ extension OnboardingView {
     func checkSavedKeyModels() {
         guard chosen.keyAccount != nil, keyCheck != .checking else { return }
         let provider = chosen.name
+        let revision = state.modelEndpointRevision[provider]
         keyCheck = .checking
         Task { @MainActor in
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             let inspection = await state.discoverModelsForSavedKey(provider: provider)
-            guard state.provider == provider else { return }
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             if let inspection {
                 keyCheck = .done(inspection.verdict)
             } else {
@@ -574,6 +570,8 @@ extension OnboardingView {
     func saveKey() {
         guard let account = chosen.keyAccount else { return }
         if keyDraft.save(using: { KeychainStore.save($0, account: account) }) {
+            state.savedKeyWithoutChecking(for: chosen.name)
+            keyCheck = .done(.notVerified)
             state.keySaved(account: account)
         }
     }

@@ -1307,7 +1307,8 @@ function settings(){
       hostedVoice=a.signed===true&&a.realtime===true;
       qwenRealtime=hostedVoice&&a.qwenRealtime===true;
       $("recharge").hidden=!a.signed;
-      render();
+      // A late account reply must not overwrite a draft in another provider's fields.
+      if(p.provider==="raixis")render();
 
       $("profile").textContent=a.signed?a.name+" · "+a.credits+" 积分":
         a.expired?"登录已过期，请重新登录":"未登录";
@@ -1343,7 +1344,8 @@ function settings(){
         $("accountBadge").textContent="未同步";
         $("accountEmail").hidden=$("recharge").hidden=true;
         $("accountBanner").hidden=true;
-        hostedVoice=false;render();
+        hostedVoice=false;
+        if(p.provider==="raixis")render();
         $("profile").textContent="账号状态暂时无法确认";
         $("login").hidden=$("logout").hidden=false;
       }

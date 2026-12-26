@@ -9,6 +9,7 @@ struct ModelDiscoveryState: Equatable {
         case idle
         case checking
         case verified(verdict: KeyCheck.Verdict, preselected: String?)
+        case savedUnchecked
         case failed(KeyCheck.Verdict)
         case localReady(preselected: String?)
         case localUnreachable
@@ -18,6 +19,35 @@ struct ModelDiscoveryState: Equatable {
     var models: [DiscoveredModel] = []
 
     var isChecking: Bool { phase == .checking }
+
+    @MainActor var savedKeyTag: StatusTag {
+        let verdict: KeyCheck.Verdict
+        switch phase {
+        case .verified(let result, _), .failed(let result): verdict = result
+        case .savedUnchecked: verdict = .notVerified
+        default:
+            return StatusTag(text: tr("已存入钥匙串", "Saved in Keychain"),
+                             color: P.success, symbol: "checkmark", pillFill: P.positive)
+        }
+        let text: String
+        switch verdict {
+        case .valid:
+            text = models.isEmpty ? tr("密钥已验证", "Key verified")
+                : tr("已验证 · \(models.count) 个模型", "Verified · \(models.count) models")
+        case .limited: text = tr("调用受限或额度不足", "Rate or quota limited")
+        case .notVerified: text = tr("已保存，未验证", "Saved, not verified")
+        case .refused: text = tr("密钥被拒绝", "Key refused")
+        case .unreachable: text = tr("验证未通过", "Check failed")
+        }
+        return StatusTag(text: text, color: verdict.checkColor, symbol: verdict.checkSymbol, pillFill: verdict.checkFill)
+    }
+}
+
+// A key may be saved even when the service could not verify it.
+extension KeyCheck.Verdict {
+    var checkColor: Color { self == .valid ? P.success : saves ? P.hold : P.danger }
+    var checkFill: Color { self == .valid ? P.positive : saves ? P.warning : P.negative }
+    var checkSymbol: String { self == .valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill" }
 }
 
 extension AppState {
@@ -41,6 +71,38 @@ extension AppState {
         modelDiscovery[providerName] ?? ModelDiscoveryState()
     }
 
+    func savedKeyWithoutChecking(for providerName: String) {
+        modelDiscoveryGeneration[providerName] = nil
+        modelDiscovery[providerName] = ModelDiscoveryState(phase: .savedUnchecked)
+    }
+
+    /// Don't start a queued refresh against a different address.
+    @MainActor @discardableResult
+    func refreshModels(for name: String) -> Task<Void, Never> {
+        let revision = modelEndpointRevision[name]
+        return Task { @MainActor in
+            guard provider == name, modelEndpointRevision[name] == revision else { return }
+            switch name {
+            case "Local": await discoverLocalModels()
+            case OpenAICompatible.name: await discoverCompatibleModels()
+            default: _ = await discoverModelsForSavedKey(provider: name)
+            }
+        }
+    }
+
+    @MainActor
+    private func inspectKey(_ name: String, key: String, current: String, token: UUID) async -> KeyCheck.Inspection {
+        let base = KeyCheck.vendor(provider: name).flatMap { brainBaseURL(vendor: $0) }
+        return await KeyCheck.inspect(
+            provider: name, key: key, baseURL: base, allowCleartext: allowsCleartextBaseURL,
+            currentModel: current, edition: edition
+        ) { @MainActor request in
+            // Some services query a separate catalog after checking the key.
+            guard self.modelDiscoveryGeneration[name] == token else { return .init(status: nil) }
+            return await self.performHTTPCheck(request)
+        }
+    }
+
     /// Verifies `rawKey` for `providerName`, discovers available models from the same
     /// endpoint, persists the key when accepted, and auto-preselects the best available model.
     @MainActor
@@ -48,26 +110,19 @@ extension AppState {
         provider providerName: String,
         keyAccount: String,
         rawKey: String,
+        replacing: Bool = false,
         save: (String) -> Bool
     ) async -> (inspection: KeyCheck.Inspection, saved: Bool) {
         let token = UUID()
         modelDiscoveryGeneration[providerName] = token
-        var existing = discoveryState(for: providerName)
-        existing.phase = .checking
-        modelDiscovery[providerName] = existing
+        // A failed draft must not discredit the key still stored for this provider.
+        // A check superseded by this one cannot finish, so never restore its spinner.
+        var prior = discoveryState(for: providerName)
+        if !replacing || prior.isChecking { prior.phase = .idle }
+        modelDiscovery[providerName] = ModelDiscoveryState(phase: .checking, models: prior.models)
 
-        let base = KeyCheck.vendor(provider: providerName).flatMap { brainBaseURL(vendor: $0) }
-        let cleartext = ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
         let current = provider == providerName ? model : ""
-        let inspection = await KeyCheck.inspect(
-            provider: providerName,
-            key: rawKey,
-            baseURL: base,
-            allowCleartext: cleartext,
-            currentModel: current,
-            edition: edition,
-            send: performHTTPCheck
-        )
+        let inspection = await inspectKey(providerName, key: rawKey, current: current, token: token)
         guard modelDiscoveryGeneration[providerName] == token else {
             return (inspection, false)
         }
@@ -75,7 +130,7 @@ extension AppState {
         if inspection.verdict.saves {
             let didSave = save(rawKey)
             guard didSave else {
-                modelDiscovery[providerName] = ModelDiscoveryState(phase: .idle, models: existing.models)
+                modelDiscovery[providerName] = prior
                 return (inspection, false)
             }
             keySaved(account: keyAccount)
@@ -88,7 +143,7 @@ extension AppState {
             return (KeyCheck.Inspection(verdict: inspection.verdict, models: inspection.models, recommendedModel: preselected), true)
         }
 
-        modelDiscovery[providerName] = ModelDiscoveryState(phase: .failed(inspection.verdict), models: [])
+        modelDiscovery[providerName] = replacing ? prior : ModelDiscoveryState(phase: .failed(inspection.verdict))
         return (inspection, false)
     }
 
@@ -109,18 +164,8 @@ extension AppState {
         existing.phase = .checking
         modelDiscovery[providerName] = existing
 
-        let base = KeyCheck.vendor(provider: providerName).flatMap { brainBaseURL(vendor: $0) }
-        let cleartext = ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
         let current = provider == providerName ? model : ""
-        let inspection = await KeyCheck.inspect(
-            provider: providerName,
-            key: key,
-            baseURL: base,
-            allowCleartext: cleartext,
-            currentModel: current,
-            edition: edition,
-            send: performHTTPCheck
-        )
+        let inspection = await inspectKey(providerName, key: key, current: current, token: token)
         guard modelDiscoveryGeneration[providerName] == token else { return nil }
 
         if inspection.verdict.saves {
@@ -227,7 +272,7 @@ extension AppState {
             }
         }
         modelDiscovery[providerName] = ModelDiscoveryState(
-            phase: .verified(verdict: verdict, preselected: applied),
+            phase: verdict == .notVerified ? .savedUnchecked : .verified(verdict: verdict, preselected: applied),
             models: models
         )
         return applied
@@ -340,15 +385,7 @@ struct ModelSelectorControl: View {
 
                 if !isStatic && canProbe {
                     Button {
-                        Task { @MainActor in
-                            if provider == "Local" {
-                                await state.discoverLocalModels()
-                            } else if provider == OpenAICompatible.name {
-                                await state.discoverCompatibleModels()
-                            } else {
-                                _ = await state.discoverModelsForSavedKey(provider: provider)
-                            }
-                        }
+                        state.refreshModels(for: provider)
                     } label: {
                         if discovery.isChecking {
                             ProgressView().controlSize(.small).frame(width: 14, height: 14)
@@ -398,7 +435,7 @@ struct ModelSelectorControl: View {
                             if provider == "Local" {
                                 Button(tr("重新检测", "Retry")) {
                                     guard !isStatic else { return }
-                                    Task { @MainActor in await state.discoverLocalModels() }
+                                    state.refreshModels(for: "Local")
                                 }
                                 .buttonStyle(SeedSecondaryButton())
                                 .disabled(discovery.isChecking)
@@ -454,10 +491,10 @@ struct ModelSelectorControl: View {
                 if let picked = preselected, picked == state.model {
                     text += tr("，已预选 \(picked)", ", preselected \(picked)")
                 }
-                return (text, "checkmark.circle.fill", verdict == .limited ? P.hold : P.success, nil)
+                return (text, verdict.checkSymbol, verdict.checkColor, nil)
             }
             return nil
-        case .failed:
+        case .savedUnchecked, .failed:
             return nil
         case .localReady(let preselected):
             let count = discovery.models.count
