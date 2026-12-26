@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -9,9 +10,10 @@ from enum import Enum, auto
 from typing import Any, Literal
 
 from freefall.audio.utterance import clean_transcript, is_stop
+from freefall.skydive.mailbox import is_epoch_valid
 
-from .mailbox import is_epoch_valid
-
+_log = logging.getLogger(__name__)
+PROBE_ASR_WINDOW_BYTES = 16_000 * 2 * 12  # 12s @ 16kHz PCM16 tail window to avoid O(N^2) copy on long speech
 EOUActionKind = Literal["probe_asr", "start_speculation", "cancel_speculation_and_merge", "commit_utterance"]
 
 
@@ -104,10 +106,13 @@ class EOUController:
         *,
         probe_ms: int = 200,
         speculate_ms: int = 300,
+        default_silence_ms: int = 600,
+        speculate_without_probe: bool = False,
         max_utterance_ms: int | None = None,
         long_speech_threshold_ms: int = 3500,
         long_default_ms: int = 1100,
         long_extend_ms: int = 1600,
+        probe_window_bytes: int = PROBE_ASR_WINDOW_BYTES,
     ):
         self.long_speech_threshold_ms = long_speech_threshold_ms
         self.long_default_ms = long_default_ms
@@ -115,13 +120,16 @@ class EOUController:
         self.voiced_ms = 0
         self.probe_ms = probe_ms
         self.speculate_ms = speculate_ms
+        self.default_silence_ms = default_silence_ms
+        self.speculate_without_probe = speculate_without_probe
         self.max_utterance_ms = max_utterance_ms
+        self.probe_window_bytes = max(2, int(probe_window_bytes) - (int(probe_window_bytes) % 2))
         self.state = EOUState.IDLE
         self.epoch = self.utterance_id = self.spec_id = 0
         self.pcm_buf = bytearray()
         self._held: list[Any] = []
         self.run: SpeculativeRun | None = None
-        self.closure = evaluate_semantic_closure("")
+        self.closure = evaluate_semantic_closure("", default_ms=self.default_silence_ms)
         self._elapsed = self._silence = 0
 
     @property
@@ -136,7 +144,13 @@ class EOUController:
 
     def _event(self, kind: EOUActionKind, released: tuple[Any, ...] = ()) -> EOUAction:
         spec_id = self.run.spec_id if self.run else None
-        return EOUAction(kind, self.utterance_id, self.epoch, spec_id, bytes(self.pcm_buf), released)
+        if kind == "probe_asr" and len(self.pcm_buf) > self.probe_window_bytes:
+            end = len(self.pcm_buf) & ~1
+            start = max(0, end - self.probe_window_bytes)
+            pcm = bytes(self.pcm_buf[start:end])
+        else:
+            pcm = bytes(self.pcm_buf)
+        return EOUAction(kind, self.utterance_id, self.epoch, spec_id, pcm, released)
 
     def on_frame(
         self,
@@ -175,6 +189,12 @@ class EOUController:
                 assert self.run
                 self.run.status = "cancelled_for_resume"
                 self.run.held_actions.clear()
+                _log.info(
+                    "eou_speculation_cancelled epoch=%d utterance_id=%d spec_id=%d",
+                    self.epoch,
+                    self.utterance_id,
+                    self.run.spec_id,
+                )
                 events.append(self._event("cancel_speculation_and_merge"))
             if self.state != EOUState.SPEAKING:
                 # Rotate the probe token on resume, retaining the original audio and onset.
@@ -182,7 +202,7 @@ class EOUController:
                 self.utterance_id += 1
                 self.run = None
             if self.state != EOUState.SPEAKING or was_long != self.long_speech:
-                self.closure = self._adapt(evaluate_semantic_closure(""))
+                self.closure = self._adapt(evaluate_semantic_closure("", default_ms=self.default_silence_ms))
             self.state = EOUState.SPEAKING
             self._silence = 0
         else:
@@ -190,12 +210,22 @@ class EOUController:
         self.pcm_buf.extend(pcm_chunk)
         self._elapsed += chunk_ms
         if self.max_utterance_ms is not None and self._elapsed >= self.max_utterance_ms:
+            _log.warning(
+                "eou_commit_limit epoch=%d utterance_id=%d elapsed_ms=%d voiced_ms=%d",
+                self.epoch,
+                self.utterance_id,
+                self._elapsed,
+                self.voiced_ms,
+            )
             return [*events, self.commit()]
         if self.state == EOUState.SPEAKING and self._silence >= self.probe_ms:
             self.state = EOUState.PAUSE_PROBING
             events.append(self._event("probe_asr"))
+        can_speculate = self.state == EOUState.PAUSE_EVALUATED or (
+            self.speculate_without_probe and self.state == EOUState.PAUSE_PROBING
+        )
         if (
-            self.state == EOUState.PAUSE_EVALUATED
+            can_speculate
             and not self.long_speech
             and self._silence >= self.speculate_ms
             and self.closure.tier != "extend"
@@ -249,4 +279,14 @@ class EOUController:
         released = tuple(self._held) if valid else ()
         self._held.clear()
         self.state = EOUState.COMMITTED
+        _log.info(
+            "eou_commit epoch=%d utterance_id=%d reason=%s tier=%s voiced_ms=%d silence_ms=%d pcm_bytes=%d",
+            self.epoch,
+            self.utterance_id,
+            self.closure.reason,
+            self.closure.tier,
+            self.voiced_ms,
+            self._silence,
+            len(self.pcm_buf),
+        )
         return self._event("commit_utterance", released)

@@ -100,6 +100,39 @@ public final class CoreAudioInputs: AudioInputListing {
         if let id = deviceID, id != kAudioObjectUnknown, inputChannels(id) > 0 { return true }
         return defaultInputDeviceID() != nil
     }
+
+    static func isDeviceAlive(_ id: AudioDeviceID) -> Bool {
+        guard id != kAudioObjectUnknown else { return false }
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &alive) == noErr else { return false }
+        return alive != 0
+    }
+
+    static func nominalSampleRate(_ id: AudioDeviceID) -> Double? {
+        guard id != kAudioObjectUnknown else { return nil }
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &rate) == noErr, rate > 0 else { return nil }
+        return rate
+    }
+
+    static func bufferFrameSize(_ id: AudioDeviceID) -> UInt32? {
+        guard id != kAudioObjectUnknown else { return nil }
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
+                                              mScope: kAudioDevicePropertyScopeInput,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var frames: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &frames) == noErr, frames > 0 else { return nil }
+        return frames
+    }
 }
 
 // MARK: - Launch at login

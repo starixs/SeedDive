@@ -33,6 +33,15 @@ public final class BrainProcess {
     /// listens (public #958). Behind a lock: start() runs on `queue` and can
     /// take seconds, while sessions read the token on the main thread.
     private let tokenLock = NSLock()
+    /// Atomic shutdown/cancellation flag: allows `stop()` on the main thread to
+    /// interrupt an in-flight `start()` polling wait immediately instead of blocking 25s+.
+    private let cancelLock = NSLock()
+    private var _cancelling = false
+    var cancelling: Bool {
+        get { cancelLock.withLock { _cancelling } }
+        set { cancelLock.withLock { _cancelling = newValue } }
+    }
+    var logger: ClientLogStore = .shared
     /// `port`: where the brain listens. `requested`: the port of the brain
     /// URL; they differ when another program held it (public #1048).
     private var owner: (token: String, host: String, port: Int, requested: Int)?
@@ -92,6 +101,12 @@ public final class BrainProcess {
 
     public var running: Bool { tokenLock.withLock { _process?.isRunning == true } }
 
+    /// The active owner token of the brain process currently tracked by this
+    /// instance, for diagnostic redaction (never logged or displayed).
+    public var currentOwnerToken: String? {
+        tokenLock.withLock { owner?.token }
+    }
+
     /// The owner token for a session to `brainURL`, only when that is the
     /// brain this object started and it still runs; never for a remote brain
     /// or one someone else started.
@@ -140,7 +155,8 @@ public final class BrainProcess {
     }
 
     /// True when something accepts TCP connections on host:port (IPv4 and IPv6).
-    public static func listening(host: String, port: Int) -> Bool {
+    /// Uses `O_NONBLOCK` + `poll` with a 200 ms cap so stalled sockets never freeze exit.
+    public static func listening(host: String, port: Int, timeoutMs: Int32 = 200) -> Bool {
         guard (1...65535).contains(port) else { return false }
         let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         guard !cleanHost.isEmpty else { return false }
@@ -152,12 +168,35 @@ public final class BrainProcess {
         guard getaddrinfo(cleanHost, String(port), &hints, &res) == 0, let head = res else { return false }
         defer { freeaddrinfo(head) }
         var cur: UnsafeMutablePointer<addrinfo>? = head
+        let capMs = max(1, timeoutMs)
         while let info = cur {
             let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
             if fd >= 0 {
+                defer { close(fd) }
+                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                let flags = fcntl(fd, F_GETFL, 0)
+                if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
                 let r = connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
-                close(fd)
                 if r == 0 { return true }
+                if errno == EINPROGRESS {
+                    let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(capMs) * 1_000_000
+                    while true {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        if now >= deadline { break }
+                        let remMs = Int32(min(UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000))
+                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        let pr = poll(&pfd, 1, max(1, remMs))
+                        if pr < 0 && errno == EINTR { continue }
+                        if pr > 0 && (pfd.revents & Int16(POLLOUT)) != 0 {
+                            var soError: Int32 = 0
+                            var len = socklen_t(MemoryLayout<Int32>.size)
+                            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 && soError == 0 {
+                                return true
+                            }
+                        }
+                        break
+                    }
+                }
             }
             cur = info.pointee.ai_next
         }
@@ -177,16 +216,32 @@ public final class BrainProcess {
             return
         }
         queue.async { [self] in
+            if cancelling {
+                logger.log(.brain, "brain ensure aborted due to shutdown")
+                DispatchQueue.main.async { done(.failed("Brain start cancelled")) }
+                return
+            }
             var current: [String: String]?
             if running {
                 let k = keys()
                 current = k
-                if spec != providerSpec || args != arguments || extraEnv != environment || keysPrint != BrainLaunch.fingerprint(k) { stopNow() }
+                var reasons: [String] = []
+                if spec != providerSpec { reasons.append("spec") }
+                if args != arguments { reasons.append("args") }
+                if extraEnv != environment { reasons.append("env") }
+                if keysPrint != BrainLaunch.fingerprint(k) { reasons.append("keys") }
+                if !reasons.isEmpty {
+                    logger.log(.brain, "restarting local brain reason=\(reasons.joined(separator: ","))")
+                    stopNow(reason: "restart_\(reasons.joined(separator: "_"))")
+                }
             }
             // The brain URL changed (another port) while our brain runs, maybe
             // on the port it moved to: it is not the brain for this URL, and a
             // session there would get no owner token. Stop it; one starts below.
-            if running, let u = URL(string: brainURL), ownerToken(for: u) == nil { stopNow() }
+            if running, let u = URL(string: brainURL), ownerToken(for: u) == nil {
+                logger.log(.brain, "restarting local brain reason=url_port_changed target_port=\(ep.port)")
+                stopNow(reason: "url_port_changed")
+            }
             // Our brain for this URL, on its port or the one it moved to.
             if running, let port = listeningPort, Self.listening(host: ep.host, port: port) {
                 DispatchQueue.main.async { done(.started) }
@@ -196,6 +251,7 @@ public final class BrainProcess {
             if Self.listening(host: ep.host, port: ep.port) {
                 if isFreefallBrain(ep.host, ep.port) {
                     // A StarDive brain someone else runs: never given our keys.
+                    logger.log(.brain, "detected external StarDive brain on port=\(ep.port); skipping managed launch")
                     DispatchQueue.main.async { done(.alreadyRunning) }
                     return
                 }
@@ -205,10 +261,12 @@ public final class BrainProcess {
                     !Self.listening(host: ep.host, port: $0)
                 }
                 guard let next else {
+                    logger.log(.brain, level: .error, "brain port migration failed: ports \(ep.port)...\(ep.port + Self.fallbackPorts) occupied")
                     let why = BrainLaunch.portsTakenMessage(port: ep.port, count: Self.fallbackPorts)
                     DispatchQueue.main.async { done(.failed(why)) }
                     return
                 }
+                logger.log(.brain, level: .warning, "port \(ep.port) occupied by non-StarDive process; migrating brain to port \(next)")
                 port = next
             }
             let outcome = start(host: ep.host, port: port, requested: ep.port, providerSpec: providerSpec,
@@ -255,6 +313,10 @@ public final class BrainProcess {
 
     func start(host: String, port: Int, requested: Int? = nil, providerSpec: String, arguments: [String] = [],
                environment: [String: String] = [:], keys: [String: String]) -> Outcome {
+        if cancelling {
+            logger.log(.brain, "brain start skipped: cancellation requested")
+            return .failed("Brain start cancelled")
+        }
         let cmd: BrainLaunch.Command
         do {
             cmd = try BrainLaunch.command(
@@ -262,6 +324,7 @@ public final class BrainProcess {
                 host: host, port: port, providerSpec: providerSpec, extraArguments: arguments,
                 patchRoot: patchRoot, exists: { FileManager.default.fileExists(atPath: $0) })
         } catch {
+            logger.log(.brain, level: .error, "brain launch failed: interpreter not installed")
             return .failed(BrainLaunch.notInstalledMessage)
         }
         lastCommand = cmd
@@ -282,9 +345,11 @@ public final class BrainProcess {
         }
         let pipe = Pipe()  // we keep the write end; it closes when this app exits
         p.standardInput = pipe
+        logger.log(.brain, "starting local brain host=\(host) port=\(port) requested=\(requested ?? port) spec=\(providerSpec) bundled=\(cmd.bundled)")
         do {
             try p.run()
         } catch {
+            logger.log(.brain, level: .error, "brain process spawn failed: \(error.localizedDescription)")
             return .failed("Could not start the brain (\(cmd.executable)): \(error.localizedDescription)")
         }
         process = p
@@ -296,12 +361,31 @@ public final class BrainProcess {
         stdinPipe = pipe
         let deadline = Date().addingTimeInterval(startTimeout)
         while Date() < deadline {
-            if Self.listening(host: host, port: port) { return .started }
-            if !p.isRunning { break }
-            Thread.sleep(forTimeInterval: 0.2)
+            if cancelling {
+                logger.log(.brain, "brain startup polling interrupted by stop() pid=\(p.processIdentifier) port=\(port)")
+                stopNow(reason: "cancelled_during_start")
+                return .failed("Brain start cancelled")
+            }
+            if Self.listening(host: host, port: port) {
+                logger.log(.brain, "local brain ready pid=\(p.processIdentifier) port=\(port)")
+                return .started
+            }
+            if !p.isRunning {
+                let term = p.terminationReason == .uncaughtSignal ? "signal" : "exit"
+                logger.log(.brain, level: .error, "local brain exited before ready pid=\(p.processIdentifier) termination=\(term) status=\(p.terminationStatus)")
+                break
+            }
+            // Slice the 200 ms poll interval into 25 ms steps so stop() cancels promptly.
+            for _ in 0..<8 {
+                if cancelling || !p.isRunning { break }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
         }
-        let tail = BrainLaunch.redact(logTail(), secrets: Array(keys.values))
-        stopNow()
+        if p.isRunning {
+            logger.log(.brain, level: .error, "local brain startup timed out after \(Int(startTimeout))s pid=\(p.processIdentifier) port=\(port)")
+        }
+        let tail = BrainLaunch.redact(logTail(), secrets: Array(keys.values) + [token])
+        stopNow(reason: "start_failed")
         return .failed(BrainLaunch.explain(logTail: tail, port: port, bundled: cmd.bundled))
     }
 
@@ -313,17 +397,35 @@ public final class BrainProcess {
     }
 
     func logTail(bytes: Int = 4000) -> String {
-        guard let d = try? Data(contentsOf: logURL) else { return "" }
-        return String(decoding: d.suffix(bytes), as: UTF8.self)
+        ClientLogs.readTail(from: logURL, maxBytes: bytes) ?? ""
     }
 
-    func stopNow() {
+    func stopNow(reason: String = "stop") {
         guard let p = process else { return }
+        let pid = p.processIdentifier
         if p.isRunning {
             p.terminate()
             let deadline = Date().addingTimeInterval(3)
             while p.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            if p.isRunning {
+                if pid > 0 {
+                    logger.log(.brain, level: .warning, "brain pid=\(pid) ignored SIGTERM (\(reason)); sending SIGKILL")
+                    kill(pid, SIGKILL)
+                    // Bounded wait after SIGKILL so the kernel reclaims the listening socket
+                    // before a subsequent launch probes the port.
+                    let killDeadline = Date().addingTimeInterval(1)
+                    while p.isRunning, Date() < killDeadline { Thread.sleep(forTimeInterval: 0.02) }
+                    if p.isRunning {
+                        logger.log(.brain, level: .error, "brain pid=\(pid) still alive 1s after SIGKILL")
+                    }
+                } else {
+                    logger.log(.brain, level: .warning, "brain ignored SIGTERM (\(reason)) with non-positive pid=\(pid); skipping SIGKILL")
+                }
+            }
+        }
+        if !p.isRunning {
+            let term = p.terminationReason == .uncaughtSignal ? "signal" : "exit"
+            logger.log(.brain, "brain stopped pid=\(pid) reason=\(reason) termination=\(term) status=\(p.terminationStatus)")
         }
         try? stdinPipe?.fileHandleForWriting.close()
         stdinPipe = nil
@@ -336,5 +438,13 @@ public final class BrainProcess {
     }
 
     /// Stop the brain we started (no-op for a brain someone else runs).
-    public func stop() { queue.sync { stopNow() } }
+    /// Sets `cancelling = true` before syncing on `queue` so an in-flight `start()`
+    /// polling loop exits promptly instead of stalling shutdown for 25s+.
+    public func stop() {
+        cancelling = true
+        queue.sync {
+            stopNow(reason: "app_stop")
+            cancelling = false
+        }
+    }
 }

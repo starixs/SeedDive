@@ -1,8 +1,6 @@
 """Audio: sources (WAV, mic), energy VAD, pluggable STT, voice pipeline."""
 
-import os
 from importlib import import_module
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .sources import mic_chunks, read_wav, wav_chunks, write_wav
@@ -24,16 +22,6 @@ __all__ = [
     "wav_chunks",
     "write_wav",
 ]
-
-
-def _bundled_audio_dir() -> Path:
-    # boot.py overlays Python code only. The Windows installer keeps the
-    # pinned ONNX files beside the interpreter's original audio package.
-    if os.environ.get("STARDIVE_PATCH_VERSION"):
-        import sysconfig
-
-        return Path(sysconfig.get_path("purelib")) / "freefall" / "audio"
-    return Path(__file__).parent
 
 
 # Keep the existing module attributes and re-exports available without loading

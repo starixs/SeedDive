@@ -38,6 +38,24 @@ _WS_SYSMENU = 0x00080000
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_APPWINDOW = 0x00040000
 _GWL_EXSTYLE = -20
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_ERROR_ACCESS_DENIED = 5
+
+
+def spawn_breakaway(args, *, base_flags=None, **kwargs):
+    """Spawn a third-party user process outside StarDive's ChildJob.
+
+    Falls back to `base_flags` if a nested host Job disallows breakaway
+    (`ERROR_ACCESS_DENIED` / WinError 5).
+    """
+    if base_flags is None:
+        base_flags = getattr(sp, "CREATE_NO_WINDOW", 0)
+    try:
+        return sp.Popen(args, creationflags=base_flags | CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == _ERROR_ACCESS_DENIED:
+            return sp.Popen(args, creationflags=base_flags, **kwargs)
+        raise
 
 _EXCLUDED_STEMS = {"stardivedesktop", "stardive-windows", "applicationframehost", "windowsterminal"}
 _GENERIC_VERSION_NAMES = {
@@ -810,6 +828,11 @@ def _wake_tray_bound(name, key, mode="background"):
                 return hidden_hwnd
             time.sleep(0.015)
 
+    # ADR 0003: background mode must never call ActivateApplication(AO_NONE) or
+    # re-spawn an executable, both of which steal foreground focus.
+    if mode != "drive":
+        return None
+
     # Fallback: single-instance wake via verified catalog AUMID or exact same zero-arg .exe.
     aumid = _package_app_id(pid)
     catalog = apps_folder_catalog()
@@ -831,13 +854,13 @@ def _wake_tray_bound(name, key, mode="background"):
         woke = _activate_aumid(matched["aumid"])
     elif matched.get("exe_path") and Path(matched["exe_path"]).is_file():
         try:
-            sp.Popen(
+            spawn_breakaway(
                 [matched["exe_path"]],
                 cwd=str(Path(matched["exe_path"]).parent),
                 stdin=sp.DEVNULL,
                 stdout=sp.DEVNULL,
                 stderr=sp.DEVNULL,
-                creationflags=sp.CREATE_NO_WINDOW,
+                base_flags=getattr(sp, "CREATE_NO_WINDOW", 0),
             )
             woke = True
         except OSError:

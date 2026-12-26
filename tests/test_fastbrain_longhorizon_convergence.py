@@ -952,7 +952,7 @@ def test_completed_short_command_not_cancelled_by_short_noise_during_final_verif
                 agent.feed_audio_packet(SILENCE, round(mic.now * 50), mic.now)
                 await asyncio.sleep(0)
             await asyncio.wait_for(entered.wait(), 2)
-            first = agent.duplex.current
+            first = agent.duplex.finishing or agent.duplex.current
             assert first is not None and lock.state.status == "verifying"
 
             # 100ms short noise opens a new gate while final verify is in-flight

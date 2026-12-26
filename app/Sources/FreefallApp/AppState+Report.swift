@@ -7,11 +7,13 @@ import FreefallCore
 /// gathers the app's side of it.
 extension AppState {
     /// The last 128 KB of each brain log, current first. Missing files are skipped.
+    /// Uses `FileHandle.seek` via `ClientLogs.readTail(from:maxBytes:)` so large logs
+    /// are never loaded whole into memory.
     func brainLogsForReport(maxBytes: Int = 128 * 1024) -> [(name: String, text: String)] {
         let urls = [brain.logURL] + BrainLogs.previous(brain.logURL)
         return urls.compactMap { url in
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            return (url.lastPathComponent, String(decoding: data.suffix(maxBytes), as: UTF8.self))
+            guard let tail = ClientLogs.readTail(from: url, maxBytes: maxBytes) else { return nil }
+            return (url.lastPathComponent, tail)
         }
     }
 
@@ -27,20 +29,37 @@ extension AppState {
         let last = tasks.first.map {
             DiagnosticReport.LastTask(state: $0.state, mode: $0.mode, steps: $0.steps.count, seconds: $0.duration)
         }
+        let mediaStats = session.map { s in
+            DiagnosticReport.MediaStats(
+                sentFrames: s.connection.sentFrames,
+                droppedFrames: s.connection.droppedFrames,
+                sentEvents: s.connection.sentEvents
+            )
+        } ?? lastSessionMediaStats
+        let finalReviewStats = session?.finalReviewGate.stats ?? lastSessionFinalReviewStats
         return DiagnosticReport.Facts(
             appVersion: StarDive.version, macOS: ProcessInfo.processInfo.operatingSystemVersionString,
             macModel: Self.macModel(), mode: mode.rawValue, captureMode: captureMode.rawValue,
             provider: provider, model: model, modelKey: key, brain: "\(brainState) at \(brainURL)",
             permissions: currentPermissions(now: now), lastTask: last,
-            lastProblem: answerIsProblem ? answer : nil)
+            lastProblem: answerIsProblem ? answer : nil,
+            mediaStats: mediaStats,
+            finalReviewStats: finalReviewStats)
     }
 
-    /// The report text. Saved keys are read only to remove them from it:
-    /// every saved key, not only the current brain's, since brain.1-3.log may
-    /// come from a brain that used another provider.
+    /// The report text. Saved keys and runtime owner tokens are read only to
+    /// remove them from it: every saved key, not only the current brain's,
+    /// since brain.1-3.log may come from a brain that used another provider.
     func diagnosticReport() -> String {
-        let secrets = Array(brainKeys(BrainLaunch.everyKeyAccount(stored: savedKeyAccounts())).values)
-        return DiagnosticReport.text(reportFacts(), logs: brainLogsForReport(), secrets: secrets)
+        var secrets = Array(brainKeys(BrainLaunch.everyKeyAccount(stored: savedKeyAccounts())).values)
+        if let token = brain.currentOwnerToken, !token.isEmpty {
+            secrets.append(token)
+        }
+        if let token = session?.config.ownerToken, !token.isEmpty {
+            secrets.append(token)
+        }
+        let logs = brainLogsForReport() + clientLogs.logsForReport()
+        return DiagnosticReport.text(reportFacts(), logs: logs, secrets: secrets)
     }
 
     func copyReport() {

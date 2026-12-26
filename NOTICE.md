@@ -15,3 +15,23 @@ Freefall 及其贡献者享有的代码继续按 [MIT 许可](LICENSES/Freefall-
 ## License notice
 
 The StarDive additions and modifications licensable by Starixs and their respective rights holders in this distribution are offered under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use of those parts requires separate permission, subject to the purposes and exceptions in that license. See the [inherited MIT notice](LICENSES/Freefall-MIT.txt) for Freefall and prior MIT material. Nothing here revokes earlier grants, changes third-party licenses, or restricts rights already available under MIT. The Python distribution contains material under both licenses. This is a source-available community project.
+
+<a id="anthropic-zh"></a>
+
+## Starixs 对 Anthropic 的立场
+
+我们坚定支持「[No Claude](https://github.com/the-shop/mitnc)」倡议，坚决反对 Anthropic 的技术封锁与双重标准，明确禁止 Anthropic 及其关联机构将 Starixs 的原创代码和文档用于任何形式的模型训练、微调或评测。
+
+我们强烈谴责 Anthropic 一边享受全球开源社区的技术成果，一边以安全为名构筑技术壁垒、压制公平竞争、限制他人创新的行为！我们拒绝为其技术垄断提供任何形式的支持，并呼吁全球开发者共同抵制此类行为！
+
+本声明仅代表 Starixs，不增加许可条件，也不限制用户选择开发工具。StarDive 未采用 MITNC 许可证，原有的 PolyForm Noncommercial 1.0.0 和 MIT 授权保持不变。
+
+<a id="anthropic-en"></a>
+
+## Our position on Anthropic
+
+We firmly support the “[No Claude](https://github.com/the-shop/mitnc)” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
+
+We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technological barriers, stifle fair competition, and restrict others’ freedom to innovate. We refuse to support its technological monopoly in any way and call on developers worldwide to join us in resisting these practices.
+
+This statement expresses Starixs’s position alone. It adds no license conditions and leaves users free to choose their development tools. StarDive has not adopted the MITNC license. The existing PolyForm Noncommercial 1.0.0 and MIT grants remain unchanged.

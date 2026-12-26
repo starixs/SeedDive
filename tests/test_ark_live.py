@@ -1080,7 +1080,6 @@ def test_windows_current_preview_can_arrive_during_recognition(session, monkeypa
 
 def test_windows_skips_a_queued_draft_after_the_next_phrase_starts(session, monkeypatch):
     from freefall import raixis_auth
-    from freefall.audio import local_speech
     from freefall.config import RAIXIS_SEED
     from freefall.server import windows_ui
 
@@ -1105,13 +1104,8 @@ def test_windows_skips_a_queued_draft_after_the_next_phrase_starts(session, monk
             windows_ui._receive({"pcm": payload})
 
     monkeypatch.setenv("STARDIVE_LIVE", "1")
-    monkeypatch.setenv("STARDIVE_FILTER_MIC", "1")
-    monkeypatch.setenv("STARDIVE_SPEAKER", "off")
     monkeypatch.setattr(windows_ui, "_session", s)
-    monkeypatch.setattr(windows_ui, "take_microphone", lambda: SimpleNamespace(process=process))
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
-    monkeypatch.setattr(local_speech, "preload", lambda _: None)
-    monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", staticmethod(caption))
     monkeypatch.setattr(ark, "recognize", recognize)
     s.owner = True
     s.cfg.provider = s.cfg.live_provider = s.cfg.stt = RAIXIS_SEED
@@ -1120,6 +1114,10 @@ def test_windows_skips_a_queued_draft_after_the_next_phrase_starts(session, monk
     async def run():
         try:
             await s.live_start()
+            s.live.microphone = SimpleNamespace(process=process)
+            s.live.vad.pre_blocks = 13
+            s.live.vad.min_db = -58.0
+            s.live.captioner = SimpleNamespace(transcribe=caption)
             # Both utterances have arrived before the preview task gets a turn.
             for sample in (b"\x00\x20", b"\x00\x30"):
                 packets(sample, 10)

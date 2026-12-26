@@ -292,3 +292,9 @@ Starixs 在本仓库新增的 StarDive 原创代码与改动采用 [PolyForm Non
 </blockquote>
 
 </details>
+
+## [Starixs 对 Anthropic 的立场](NOTICE.md#anthropic-zh)
+
+我们坚定支持「No Claude」倡议，坚决反对 Anthropic 的技术封锁与双重标准，明确禁止 Anthropic 及其关联机构将 Starixs 的原创代码和文档用于任何形式的模型训练、微调或评测。
+
+我们强烈谴责 Anthropic 一边享受全球开源社区的技术成果，一边以安全为名构筑技术壁垒、压制公平竞争、限制他人创新的行为！我们拒绝为其技术垄断提供任何形式的支持，并呼吁全球开发者共同抵制此类行为！

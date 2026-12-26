@@ -48,7 +48,6 @@ def gateway(monkeypatch, tmp_path):
     monkeypatch.setattr(auth, "default_store", lambda: pytest.fail("credential store"))
     monkeypatch.setattr(Config, "api_key", lambda *a: pytest.fail("BYOK lookup"))
     monkeypatch.setenv("STARDIVE_FLYWHEEL_DIR", str(tmp_path / "private"))
-    monkeypatch.delenv("STARDIVE_FILTER_MIC", raising=False)
 
     def account(request):
         assert str(request.url) == "https://gateway.invalid/api/seeddive/v1/account"
@@ -201,41 +200,22 @@ async def first_request_denied(g, hint):
     assert hint in g.client.states[-1]["error"]
 
 
-def test_windows_filtered_input(gateway, monkeypatch):
-    import base64
-    import sys
-
-    from freefall.server import windows_ui
-
-    # Exercise routing and cancellation without the optional Windows speech runtime.
-    mic = object()
-
-    def live_input(source, *, speaker, notify):
-        assert source is mic and speaker == "saved" and notify is windows_ui.send
-        return SimpleNamespace(speaker=speaker, push=lambda packet: b"filtered" if packet == bytes(2048) else b"")
-
-    speaker_module = SimpleNamespace(Speaker=lambda saved: "saved" if saved else "session")
-    monkeypatch.setitem(sys.modules, "freefall.audio.windows_speaker", speaker_module)
-    monkeypatch.setitem(sys.modules, "freefall.audio.windows_frontend", SimpleNamespace(LiveInput=live_input))
+def test_windows_ws_strict_gate_and_no_legacy_windows_input(gateway):
+    from freefall.live.speaker_lock import SpeakerExecutionLock
+    from freefall.skydive.audio_gate import AudioGate
 
     s = gateway.s
-    s.desktop = windows_ui
+    s.desktop = None
     s.platform = "windows"
-    monkeypatch.setenv("STARDIVE_LIVE", "1")
-    monkeypatch.setenv("STARDIVE_FILTER_MIC", "1")
-    monkeypatch.setenv("STARDIVE_SPEAKER", "saved")
-    monkeypatch.setattr(windows_ui, "_session", s)
-    monkeypatch.setattr(windows_ui, "take_microphone", lambda: mic)
+    s.capabilities.add("live")
 
     async def run():
         await s.live_start(SPEC)
         agent = s.live
-        assert agent.windows_input.speaker == "saved"
-        received = []
-        monkeypatch.setattr(agent, "feed_audio", received.append)
-        windows_ui._receive({"pcm": base64.b64encode(bytes(2048)).decode()})
-        await agent.mic_task
-        assert received == [b"filtered"]
+        assert getattr(agent, "windows_input", None) is None
+        assert isinstance(agent.duplex.gate, AudioGate)
+        assert agent.duplex.gate.allow_fallback is False
+        assert isinstance(agent.speaker_lock, SpeakerExecutionLock)
         await s.live_stop()
 
     asyncio.run(run())

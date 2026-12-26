@@ -44,5 +44,11 @@ public enum Displays {
         return CGPoint(x: p.x, y: mainH - p.y)
     }
 
+    /// AppKit global rect (bottom-left of main screen) -> Quartz global rect (top-left of main screen).
+    public static func toQuartz(_ r: CGRect, mainHeight: CGFloat? = nil) -> CGRect {
+        let mainH = mainHeight ?? CGDisplayBounds(CGMainDisplayID()).height
+        return CGRect(x: r.minX, y: mainH - r.maxY, width: r.width, height: r.height)
+    }
+
     public static var pointer: CGPoint { CGEvent(source: nil)?.location ?? .zero }
 }

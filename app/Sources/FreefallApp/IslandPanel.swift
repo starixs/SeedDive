@@ -84,6 +84,19 @@ final class IslandPanel: NSPanel {
 
     deinit {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        OwnWindows.setIslandFrame(nil)
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        super.setFrame(frameRect, display: flag)
+        if isVisible && !ignoresMouseEvents {
+            OwnWindows.setIslandFrame(Displays.toQuartz(frameRect))
+        }
+    }
+
+    override func orderOut(_ sender: Any?) {
+        OwnWindows.setIslandFrame(nil)
+        super.orderOut(sender)
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -115,6 +128,7 @@ final class IslandPanel: NSPanel {
         if next == .hidden {
             finishEditing()
             ignoresMouseEvents = true
+            OwnWindows.setIslandFrame(nil)
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = reduce ? 0 : 0.14
                 animator().alphaValue = 0
@@ -140,6 +154,7 @@ final class IslandPanel: NSPanel {
             setFrame(reduce ? target : start, display: false)
             orderFrontRegardless()
         }
+        OwnWindows.setIslandFrame(Displays.toQuartz(target))
         NSAnimationContext.runAnimationGroup { context in
             let firstReveal = entering && next == .invitation
             context.duration = reduce ? 0 : firstReveal ? 0.42 : (entering ? 0.30 : 0.22)

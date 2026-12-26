@@ -280,3 +280,9 @@ StarDive additions and modifications by Starixs are licensed under the [PolyForm
 </blockquote>
 
 </details>
+
+## [Our position on Anthropic](NOTICE.md#anthropic-en)
+
+We firmly support the “No Claude” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
+
+We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technological barriers, stifle fair competition, and restrict others’ freedom to innovate. We refuse to support its technological monopoly in any way and call on developers worldwide to join us in resisting these practices.

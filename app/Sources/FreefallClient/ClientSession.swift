@@ -193,7 +193,18 @@ public final class ClientSession {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || seedResponding || busy || !executor.held.isEmpty)
     }
-    var capturer: ScreenCapturer?
+    private var _capturer: ScreenCapturer?
+    var capturer: ScreenCapturer? {
+        get { generationLock.withLock { _capturer } }
+        set { generationLock.withLock { _capturer = newValue } }
+    }
+    /// Thread-safe snapshot of the current capture's bound target process identity.
+    /// Background queues (`work`, `axWork`) must read this instead of touching `capturer` unlocked.
+    var boundSnapshot: ProcessIdentity? {
+        let current = generationLock.withLock { _capturer }
+        return current?.bound
+    }
+    var logger: ClientLogStore = .shared
     var linkedCapture: LinkedDisplayCapture?
     private var waitingForDisplay: UUID?
     var inventory: () -> DisplayTopology? = Displays.inventory
@@ -221,6 +232,13 @@ public final class ClientSession {
         set { generationLock.withLock { _generation = newValue } }
     }
     private var _generation = UUID()
+    /// Pending hardware takeover / emergency-stop tokens recorded synchronously
+    /// on the `CGEventTap` thread before the main-thread `halt` runs.
+    private var _pendingTakeoverTokens: Set<UUID> = []
+    private var _emergencyStopPending = false
+    var hasPendingTakeoverStop: Bool {
+        generationLock.withLock { !_pendingTakeoverTokens.isEmpty || _emergencyStopPending }
+    }
     // Listening also halts input. Only a cancelled or superseded recording invalidates speech.
     private var speechGeneration: UUID {
         get { generationLock.withLock { _speechGeneration } }
@@ -298,7 +316,11 @@ public final class ClientSession {
     /// The brain answered session.created and, for the brain the app
     /// started, proved it holds the owner token. Until then nothing leaves
     /// this client but session.create, and nothing the brain sends runs.
-    var brainVerified = false
+    private var _brainVerified = false
+    var brainVerified: Bool {
+        get { generationLock.withLock { _brainVerified } }
+        set { generationLock.withLock { _brainVerified = newValue } }
+    }
     /// The owner proof the brain must send back (nil: no owner token, any brain).
     var expectedBrainProof: String?
     /// Events, frames, audio and state may go to the brain, and its events
@@ -343,6 +365,7 @@ public final class ClientSession {
         let verb: String
         let line: String
         let globalPoint: CGPoint?
+        let dropPoint: CGPoint?
         let surface: UUID
         let recipient: ProcessIdentity?
         let snapshot: AXTargetSnapshot?
@@ -402,7 +425,7 @@ public final class ClientSession {
         _history = FrameHistory(staleMs: config.staleMs)
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
-            let bound = self.capturer?.bound
+            let bound = self.boundSnapshot
             guard !self.config.isPrivate || bound != nil,
                   let bundle = AXSearch.app(target: target, bound: bound)?.bundleURL?.standardizedFileURL else { return nil }
             // Only an app registered for both web schemes, never an arbitrary URL handler.
@@ -417,7 +440,7 @@ public final class ClientSession {
         // Private Drive types only while the app capture is bound to is in front.
         executor.boundTarget = { [weak self] in
             guard let self, self.config.isPrivate else { return nil }
-            return self.capturer?.bound
+            return self.boundSnapshot
         }
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
     }
@@ -903,13 +926,21 @@ public final class ClientSession {
             return
         }
         guard captureRestart == nil else { return }
+        let errNote = error.map { nsErrorSummary($0) } ?? "none"
         if screensAsleep {
             capturing = false
             captureRestarts = max(captureRestarts, 1)
+            logger.log(.capture, "capture stopped while screen unavailable error=\(errNote); waiting for wake/unlock")
             events.log("capture: waiting for the displays to wake")
             return
         }
+        logger.log(.capture, level: .warning, "capture stopped by system error=\(errNote)")
         scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
+    }
+
+    private func nsErrorSummary(_ error: Error) -> String {
+        let ns = error as NSError
+        return "\(ns.domain)(\(ns.code))"
     }
 
     /// A restart runs while the session is open and `source` is still its
@@ -959,6 +990,7 @@ public final class ClientSession {
         cancelCaptureRestart()
         let wait = delay ?? Self.captureRestartDelay(after: captureRestarts)
         captureRestarts += 1
+        logger.log(.capture, "capture restart scheduled attempt=\(captureRestarts) delay_s=\(Int(wait)) reason=\(why)")
         events.log("\(why); restarting in \(Int(wait)) s")
         let work = DispatchWorkItem { [weak self, weak source] in
             guard let self else { return }
@@ -1016,31 +1048,37 @@ public final class ClientSession {
 
     private func displayDidSleep() {
         displayAsleep = true
+        logger.log(.session, "system display sleep (displayAsleep=true)")
         pauseForScreenUnavailable()
     }
 
     private func displayDidWake() {
         displayAsleep = false
+        logger.log(.session, "system display wake (displayAsleep=false screensAsleep=\(screensAsleep))")
         if !screensAsleep { screensWoke() }
     }
 
     private func screenDidLock() {
         screenLocked = true
+        logger.log(.session, "system screen locked (screenLocked=true)")
         pauseForScreenUnavailable()
     }
 
     private func screenDidUnlock() {
         screenLocked = false
+        logger.log(.session, "system screen unlocked (screenLocked=false screensAsleep=\(screensAsleep))")
         if !screensAsleep { screensWoke() }
     }
 
     private func sessionDidResignActive() {
         sessionInactive = true
+        logger.log(.session, "system user session resigned active (sessionInactive=true)")
         pauseForScreenUnavailable()
     }
 
     private func sessionDidBecomeActive() {
         sessionInactive = false
+        logger.log(.session, "system user session became active (sessionInactive=false screensAsleep=\(screensAsleep))")
         if !screensAsleep { screensWoke() }
     }
 
@@ -1099,6 +1137,8 @@ public final class ClientSession {
         } else {
             message = "Screen capture failed. Try reconnecting."
         }
+        logger.log(.capture, level: .error,
+                   "capture start failed domain=\(cause.domain) code=\(cause.code) permitted=\(permitted) restarts=\(captureRestarts) interruption=\(interruption?.sharingCode ?? "none")")
         events.log("capture failed: \(cause.domain) (\(cause.code))")
         if captureRestarts > 0, permitted, !closed {
             // Restarting after a system stop: the display may sleep or not be
@@ -1204,6 +1244,10 @@ public final class ClientSession {
         if stopped { permissionFrames.reset(at: clock.now()) }
         let resuming = stopped
         stopped = false
+        generationLock.withLock {
+            _emergencyStopPending = false
+            _pendingTakeoverTokens.removeAll()
+        }
         if resuming, let group = linkedCapture {
             group.reset()
             group.paused = false
@@ -1557,12 +1601,12 @@ public final class ClientSession {
             reply("stale")
             return
         }
-        let bound = config.isPrivate ? capturer?.bound : nil
+        let bound = config.isPrivate ? boundSnapshot : nil
         guard !config.isPrivate || bound != nil else { reply("stale"); return }
         let valid: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.generation == ticket && self.surfaceEpoch == surface &&
-                (bound == nil || self.capturer?.bound == bound)
+                (bound == nil || self.boundSnapshot == bound)
         }
         let selected = directoryOptions.first {
             $0.id == q.directory_choice && $0.task == task && ProcessInfo.processInfo.systemUptime - $0.created <= 45
@@ -1610,7 +1654,7 @@ public final class ClientSession {
             send(EventType.axResult, answer)
         }
         controlToken = nil
-        let bound = config.isPrivate ? capturer?.bound : nil
+        let bound = config.isPrivate ? boundSnapshot : nil
         guard supportsScreenDirectory, !config.isPrivate || bound != nil,
               userDirectoryTask, !stopped, !seedActions, !takeoverPending,
               q.app == nil, q.directory_frame == nil, let task = activeTaskID,
@@ -1704,7 +1748,7 @@ public final class ClientSession {
         // A frame goes out: whatever held frames before (even a capture that
         // was restarted while holding) is over.
         if framesHeld != nil { heldFrames(nil, since: 0) }
-        connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
+        guard connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg)) else { return }
         send(EventType.mediaFrameMeta, f.meta)
         recordFrame(f)
     }
@@ -1895,7 +1939,7 @@ public final class ClientSession {
         framesHeld = why.map { ($0, since) }
         if let why {
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
-            overlay?.model.showError(why.overlayText)
+            overlay?.model.showError(CompanionNotice.screenHold(why.rawValue).short)
         } else {
             events.log("frames flow again")
         }
@@ -2740,7 +2784,7 @@ public final class ClientSession {
     }
 
     private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
-                                             mapping: Mapping, history: FrameHistory) -> Bool {
+                                             mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
         var targets = [point]
         if case .drag(_, _, let x, let y) = command { targets.append((x, y)) }
@@ -2774,9 +2818,11 @@ public final class ClientSession {
                     let location = (target.x * grid.width / base.width, target.y * grid.height / base.height)
                     let scaledRadius = max(1, (radius * grid.width + base.width - 1) / base.width,
                                            (radius * grid.height + base.height - 1) / base.height)
+                    let scaled = grid.width != current.width || grid.height != current.height
+                    let hovered = afterMove && target == point
                     if FinalReviewGate.isROIMutated(
                         source: grid, latest: current, around: location, patchRadius: scaledRadius,
-                        lumaThreshold: FrameGate().threshold, allowCaretBlink: false,
+                        lumaThreshold: scaled || hovered ? 16 : FrameGate().threshold, allowCaretBlink: true,
                         allowScaledSameSurface: sameSurface && entries[ref].display == mapping.display
                     ) { return false }
                 }
@@ -2796,7 +2842,7 @@ public final class ClientSession {
 
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive else { return }
+        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive, !stopped, !hasPendingTakeoverStop else { return }
         // Let speech and read-only answers flow. A fast planner's first
         // desktop input must not beat an outstanding screen disambiguation.
         var refuseTarget = false
@@ -2846,12 +2892,30 @@ public final class ClientSession {
         }
         let ticket = generation
         let original = cmd.frame_seq.flatMap { frames[$0] }
-        let mapping = seedActions ? original : original ?? latest
+        let explicitFrameEvicted = cmd.frame_seq != nil && original == nil
+        let mapping = cmd.frame_seq != nil ? original : (seedActions ? nil : latest)
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
         guard let p = parsed, let command = p.command else {
             var reason = "unparsed"
             if case .rejected(let r)? = parsed?.result { reason = r }
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
+            return
+        }
+        // Fail-closed: never silently fall back to `latest` mapping when a command
+        // carries an explicit `frame_seq` that has been evicted from `frames`.
+        let allowsEvictedFrame: Bool = {
+            switch command {
+            case .say, .done, .note, .taskAdd, .taskActivate, .taskDone, .clearInk, .copyRegion, .inspect:
+                return true
+            case .draw(let spec) where spec.shape == .erase || (spec.shape == .answer && spec.nums.isEmpty && spec.element == nil):
+                return true
+            default:
+                return false
+            }
+        }()
+        if explicitFrameEvicted && !allowsEvictedFrame {
+            finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }
         if command.verb != "answer" && command.verb != "done" { readingAnswerID = nil }
@@ -3028,9 +3092,12 @@ public final class ClientSession {
         }
         let acting = directReview && (backend.mode == .drive || backend.mode == .background)
         let reviewAct = acting && config.confirmations
-        let checkPatch = acting && ["click", "double", "drag", "scroll"].contains(command.verb)
-        let clickTargetCommand = acting && (command.verb == "click" || command.verb == "double")
-        let reviewClick = reviewAct && (command.verb == "click" || command.verb == "double")
+        let checkPatch = acting && ["click", "double", "drag", "scroll", "move"].contains(command.verb)
+        let isPointerReviewAction = LocalAXGuard.needsPointerReview(command)
+        let isHoldMouse: Bool = { if case .holdMouse = command { return true } else { return false } }()
+        let clickTargetCommand = acting && isPointerReviewAction
+        let movesBeforePress = acting && ["click", "double", "drag"].contains(command.verb)
+        let reviewClick = reviewAct && isPointerReviewAction
         let keyChordRisk: String? = {
             guard reviewAct else { return nil }
             let held = Set(backend.held.keys)
@@ -3053,12 +3120,27 @@ public final class ClientSession {
             && LocalAXGuard.needsFocusReview(command, held: Set(backend.held.keys))
         let isReturnSubmit = (reviewFocusKey || sendChordRisk != nil)
             && LocalAXGuard.isReturnSubmit(command, held: Set(backend.held.keys))
-        let point = clickTargetCommand ? command.point.flatMap { p in
-            mapping.map { m in
-                let g = m.toGlobal(Double(p.x), Double(p.y))
-                return CGPoint(x: g.x, y: g.y)
+        let point: CGPoint? = {
+            guard clickTargetCommand else { return nil }
+            if isHoldMouse {
+                if backend.mode == .drive {
+                    let cur = backend.pointerLocation()
+                    return CGPoint(x: cur.x, y: cur.y)
+                }
+                return backend.lastPoint
             }
-        } : nil
+            return command.point.flatMap { p in
+                mapping.map { m in
+                    let g = m.toGlobal(Double(p.x), Double(p.y))
+                    return CGPoint(x: g.x, y: g.y)
+                }
+            }
+        }()
+        let dragDropPoint: CGPoint? = {
+            guard clickTargetCommand, case .drag(_, _, let x2, let y2) = command, let m = mapping else { return nil }
+            let g = m.toGlobal(Double(x2), Double(y2))
+            return CGPoint(x: g.x, y: g.y)
+        }()
         let focusPID = linkedFocusPID
         let focusReadAt = lastFocusReadAt
         let knownHighRiskDialog: Bool = {
@@ -3085,7 +3167,14 @@ public final class ClientSession {
             let commandMatches: Bool
             if claimed.isClick {
                 if command.verb == claimed.verb, let p = point, let orig = claimed.globalPoint {
-                    commandMatches = hypot(p.x - orig.x, p.y - orig.y) <= 2.5
+                    let primaryMatches = hypot(p.x - orig.x, p.y - orig.y) <= 2.5
+                    let dropMatches: Bool
+                    if let d1 = dragDropPoint, let d2 = claimed.dropPoint {
+                        dropMatches = hypot(d1.x - d2.x, d1.y - d2.y) <= 2.5
+                    } else {
+                        dropMatches = (dragDropPoint == nil && claimed.dropPoint == nil)
+                    }
+                    commandMatches = primaryMatches && dropMatches
                 } else {
                     commandMatches = false
                 }
@@ -3109,7 +3198,7 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-        } else if reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil {
+        } else if reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil || (reviewClick && isHoldMouse) {
             if let seq = cmd.frame_seq {
                 guard let original, original.display == latest?.display, framesHeld == nil,
                       invalidThrough.map({ seq > $0 }) ?? true else {
@@ -3154,21 +3243,46 @@ public final class ClientSession {
             }
             let scopedClick = backend.mode == .background || self.config.isPrivate
             let recipient = reviewClick || reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil ? reviewRecipient() : nil
-            let owner = scopedClick && clickTargetCommand ? (recipient ?? reviewRecipient()) : nil
+            let owner = scopedClick && clickTargetCommand && command.point != nil ? (recipient ?? reviewRecipient()) : nil
+            func inspectPointer(_ targetPt: CGPoint) -> AXReadOutcome {
+                if scopedClick {
+                    guard let targetOwner = owner ?? recipient, process == nil || targetOwner == process else {
+                        return .empty
+                    }
+                    return self.readAppClickOutcome(targetOwner.pid, targetPt)
+                }
+                return self.readClickOutcome(targetPt)
+            }
             let axOutcome: AXReadOutcome
             // Legacy modal approval of a timeout or delete chord skips a redundant second 50 ms stall.
             // Token approvals (where user may have paused for seconds/minutes) always re-verify AX so
             // recovered controls (e.g. timeout -> "永久删除") or same-process focus switches cannot slip through.
             if wasApproved && !isTokenApproval && approvedSnapshot == nil {
                 axOutcome = .empty
-            } else if reviewClick, let point, scopedClick {
-                if let owner, process == nil || owner == process {
-                    axOutcome = self.readAppClickOutcome(owner.pid, point)
-                } else {
-                    axOutcome = .empty
-                }
             } else if reviewClick, let point {
-                axOutcome = self.readClickOutcome(point)
+                let primaryOutcome = inspectPointer(point)
+                if let dropPoint = dragDropPoint {
+                    let primaryIsRisky: Bool = {
+                        if primaryOutcome.isFailure { return true }
+                        if let snap = primaryOutcome.snapshot,
+                           LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) != nil { return true }
+                        return false
+                    }()
+                    if primaryIsRisky {
+                        axOutcome = primaryOutcome
+                    } else {
+                        let dropOutcome = inspectPointer(dropPoint)
+                        let dropIsRisky: Bool = {
+                            if dropOutcome.isFailure { return true }
+                            if let snap = dropOutcome.snapshot,
+                               LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) != nil { return true }
+                            return false
+                        }()
+                        axOutcome = dropIsRisky ? dropOutcome : primaryOutcome
+                    }
+                } else {
+                    axOutcome = primaryOutcome
+                }
             } else if reviewFocusKey || sendChordRisk != nil {
                 if self.config.isPrivate, let bound = backend.boundTarget() {
                     axOutcome = self.readAppFocusedOutcome(bound.pid)
@@ -3191,13 +3305,14 @@ public final class ClientSession {
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
             let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
             var checkedSeq: UInt32?
-            func patchIsCurrent() -> Bool {
+            func patchIsCurrent(afterMove: Bool = false) -> Bool {
                 guard validatePatch else { return true }
                 guard let seq = cmd.frame_seq, let mapping else { return false }
                 let snapshot = self.history
                 guard let last = snapshot.latest?.seq else { return false }
                 if checkedSeq == last { return true }
-                guard Self.liveTargetsUnchanged(command, since: seq, mapping: mapping, history: snapshot) else {
+                guard Self.liveTargetsUnchanged(command, since: seq, mapping: mapping,
+                                                history: snapshot, afterMove: afterMove) else {
                     return false
                 }
                 checkedSeq = last
@@ -3212,6 +3327,7 @@ public final class ClientSession {
                         verb: command.verb,
                         line: cmd.line,
                         globalPoint: point,
+                        dropPoint: dragDropPoint,
                         surface: surface,
                         recipient: recipient,
                         snapshot: snapshot,
@@ -3255,7 +3371,7 @@ public final class ClientSession {
             } else if resolvedToUnseenHighRisk {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
+            } else if reviewClick && ((scopedClick && command.point != nil && owner == nil) || self.surfaceEpoch != surface ||
                 (wasApproved && approvedSnapshot != nil && target != approvedSnapshot)) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
@@ -3340,12 +3456,12 @@ public final class ClientSession {
             ).errorCode {
                 out = ExecOutcome(ok: false, error: staleErr, via: "none")
             } else {
-                guard self.generation == ticket else { return }
+                guard self.generation == ticket, !self.hasPendingTakeoverStop else { return }
                 let postedBefore = backend.postedCount
                 var buttonPressedOnce = false
                 let preDispatchCheck: () -> String? = { [weak self] in
                     guard let self else { return "stale_context" }
-                    if self.generation != ticket { return "stale_context" }
+                    if self.generation != ticket || self.hasPendingTakeoverStop { return "stale_context" }
                     if self.surfaceEpoch != surface && needsView { return "stale_target" }
                     if backend.held.button != nil { buttonPressedOnce = true }
                     // A hover can open a popup between move and down. Check again until the
@@ -3354,7 +3470,8 @@ public final class ClientSession {
                     if backend.postedCount == postedBefore || (validatePatch && !buttonPressedOnce && backend.held.button == nil) {
                         // Discovery itself can outlive the original receiver.
                         if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
-                        if !patchIsCurrent() {
+                        let afterMove = movesBeforePress && backend.postedCount == postedBefore + 1
+                        if !patchIsCurrent(afterMove: afterMove) {
                             self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                             return "stale_target"
                         }
@@ -3461,16 +3578,16 @@ public final class ClientSession {
             }
             let surface = surfaceEpoch
             work.async { [weak self] in
-                guard let self, self.generation == ticket else { return }
+                guard let self, self.generation == ticket, !self.hasPendingTakeoverStop else { return }
                 let outcome: ExecOutcome
                 if let err = checkElementGate() {
                     outcome = ExecOutcome(ok: false, error: err, via: "none")
                 } else {
                     outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
-                        axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface && checkElementGate() == nil })
+                        axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && !self.hasPendingTakeoverStop && self.surfaceEpoch == surface && checkElementGate() == nil })
                 }
                 DispatchQueue.main.async {
-                    guard self.generation == ticket else { return }
+                    guard self.generation == ticket, !self.hasPendingTakeoverStop else { return }
                     if outcome.ok, command.isShow { self.show(command, mapping: mapping, outcome: outcome) }
                     self.finish(cmd, outcome)
                 }
@@ -3485,16 +3602,16 @@ public final class ClientSession {
         let mapping = latest
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
-            guard let self, self.generation == ticket else { return }
+            guard let self, self.generation == ticket, !self.hasPendingTakeoverStop else { return }
             let out: ExecOutcome
             if let err = checkElementGate() {
                 out = ExecOutcome(ok: false, error: err, via: "none")
             } else {
                 out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true, isCurrent: { self.generation == ticket && checkElementGate() == nil })
+                                             axOnly: cmd.ax_only == true, isCurrent: { self.generation == ticket && !self.hasPendingTakeoverStop && checkElementGate() == nil })
             }
             DispatchQueue.main.async {
-                guard self.generation == ticket else { return }
+                guard self.generation == ticket, !self.hasPendingTakeoverStop else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
                     self.runDraw(cmd, d, mapping: mapping, element: (entry.ref, area), ticket: ticket)
                     return
@@ -3565,9 +3682,16 @@ public final class ClientSession {
     var exemptReleaseCap: TimeInterval = 0.8
     /// Tests replace this to simulate whether a screen coordinate hits StarDive's own island window.
     var ownWindowCheck: ((Double, Double) -> Bool)?
-    /// Window number of StarDive's floating Agent Island panel, so Drive-mode
-    /// exemption allows clicking the island without exempting Settings/History windows.
+    /// Window number of StarDive's floating Agent Island panel (kept for compatibility).
     public var islandWindowNumber: (() -> Int?)?
+    /// Pure-memory cached Quartz-global rect of StarDive's floating Agent Island panel
+    /// (updated on main thread by `IslandPanel` on show/hide/move/resize) so `CGEventTap`
+    /// never performs synchronous WindowServer IPC (`NSWindow.windowNumber(at:...)`).
+    public var cachedIslandRect: () -> CGRect? = { OwnWindows.islandFrameSnapshot }
+    private let emergencyReleaseQueue = DispatchQueue(
+        label: "com.starixs.StarDive.emergency-release",
+        qos: .userInteractive
+    )
     private var pendingMuteModifierWork: DispatchWorkItem?
     private var exemptReleaseCapWork: DispatchWorkItem?
     private var exemptShortcutAwaitingModifierRelease = false
@@ -3577,13 +3701,11 @@ public final class ClientSession {
     var isExemptModifierHoldActive: Bool { muteModifierHoldActive }
 
     private func isOwnIslandWindowPoint(x: Double, y: Double) -> Bool {
-        if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
+        let pt = CGPoint(x: x, y: y)
+        if overlay?.model.pillRect?.contains(pt) == true { return true }
         if let ownWindowCheck { return ownWindowCheck(x, y) }
-        let location = CGPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
-        let number = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
-        guard number > 0 else { return false }
-        if let islandNum = islandWindowNumber?(), islandNum > 0, number == islandNum { return true }
-        if overlay?.windowNumbers.contains(number) == true { return true }
+        if let islandRect = cachedIslandRect(), islandRect.contains(pt) { return true }
+        if OwnWindows.snapshot().takingClicks.contains(where: { $0.contains(pt) }) { return true }
         return false
     }
 
@@ -3732,24 +3854,96 @@ public final class ClientSession {
         exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
         muteModifierSuppressedUntil = 0
-        // Synchronous pure-memory fence and executor cancellation before hopping
-        // to main so in-flight worker actions observe the takeover immediately.
-        var preReleased: [String] = []
+        // Synchronous pure-memory fence, generation invalidation, and executor
+        // cancellation before hopping off the `CGEventTap` callback thread so
+        // neither `pump()` nor an in-flight worker can dispatch or clear
+        // `executor.cancelled` during the async takeover/release window.
         let recorded = decision == .interrupt || decision == .killAll
+        let takeoverToken: UUID?
         if recorded {
             finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
-            executor.cancel()
-            if decision == .killAll {
-                preReleased = executor.releaseAll()
+            takeoverToken = generationLock.withLock {
+                let next = UUID()
+                _generation = next
+                _pendingTakeoverTokens.insert(next)
+                if decision == .killAll {
+                    _emergencyStopPending = true
+                }
+                return next
             }
+            executor.cancel()
+        } else {
+            takeoverToken = nil
         }
         if dispatchAsync {
-            DispatchQueue.main.async { [weak self] in
-                self?.userInput(decision, at: input.time, alreadyRecorded: recorded, preReleased: preReleased)
+            if decision == .killAll {
+                // Atomically take & clear held state in pure memory (<2us), post OS
+                // keyUp/mouseUp events off the tap thread, and IMMEDIATELY schedule
+                // main-thread stop/queue-clear without waiting for slow CGEventPost.
+                let releasePlan = executor.takeHeldForRelease()
+                let handle = EmergencyReleaseHandle(initialNames: releasePlan.names)
+                let exec = executor
+                emergencyReleaseQueue.async {
+                    exec.postRelease(releasePlan)
+                    let extra = exec.releaseAll()
+                    handle.complete(extra: extra)
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.completeTakeoverOnMain(
+                        decision,
+                        at: input.time,
+                        alreadyRecorded: recorded,
+                        takeoverToken: takeoverToken,
+                        releaseHandle: handle
+                    )
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.completeTakeoverOnMain(
+                        decision,
+                        at: input.time,
+                        alreadyRecorded: recorded,
+                        takeoverToken: takeoverToken,
+                        releaseHandle: nil
+                    )
+                }
             }
         } else {
-            userInput(decision, at: input.time, alreadyRecorded: recorded, preReleased: preReleased)
+            let preReleased = decision == .killAll ? executor.releaseAll() : []
+            completeTakeoverOnMain(
+                decision,
+                at: input.time,
+                alreadyRecorded: recorded,
+                takeoverToken: takeoverToken,
+                preReleased: preReleased,
+                releaseHandle: nil
+            )
         }
+    }
+
+    private func completeTakeoverOnMain(
+        _ decision: InputArbiter.Decision,
+        at eventTime: Double?,
+        alreadyRecorded: Bool,
+        takeoverToken: UUID?,
+        preReleased: [String] = [],
+        releaseHandle: EmergencyReleaseHandle?
+    ) {
+        defer {
+            if let takeoverToken {
+                generationLock.withLock { _ = _pendingTakeoverTokens.remove(takeoverToken) }
+            }
+        }
+        if decision == .killAll {
+            stopped = true
+        }
+        userInput(
+            decision,
+            at: eventTime,
+            alreadyRecorded: alreadyRecorded,
+            preReleased: preReleased,
+            releaseHandle: releaseHandle
+        )
     }
 
     /// Direct handler wired to `UserInputTap.onDecision` in `start()`.
@@ -3760,14 +3954,17 @@ public final class ClientSession {
     }
 
     func userInput(_ d: InputArbiter.Decision, at eventTime: Double? = nil,
-                   alreadyRecorded: Bool = false, preReleased: [String] = []) {
+                   alreadyRecorded: Bool = false, preReleased: [String] = [],
+                   releaseHandle: EmergencyReleaseHandle? = nil) {
         switch d {
         case .ignore: return
         case .interrupt:
-            halt(nack: .userInput, at: eventTime, alreadyRecorded: alreadyRecorded, preReleased: preReleased)
+            halt(nack: .userInput, at: eventTime, alreadyRecorded: alreadyRecorded,
+                 preReleased: preReleased, releaseHandle: releaseHandle)
         case .killAll:
-            halt(nack: .escape, at: eventTime, alreadyRecorded: alreadyRecorded, preReleased: preReleased)
             stopped = true
+            halt(nack: .escape, at: eventTime, alreadyRecorded: alreadyRecorded,
+                 preReleased: preReleased, releaseHandle: releaseHandle)
             showStoppedHint()
         }
     }
@@ -3790,7 +3987,8 @@ public final class ClientSession {
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
     func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil,
               alreadyRecorded: Bool = false, preReleased: [String] = [],
-              preservePendingConfirm: Bool = false) {
+              preservePendingConfirm: Bool = false,
+              releaseHandle: EmergencyReleaseHandle? = nil) {
         let fenceTs = interruptTs ?? clock.now()
         pendingMuteModifierWork?.cancel()
         pendingMuteModifierWork = nil
@@ -3845,23 +4043,32 @@ public final class ClientSession {
         screenDirectory = nil
         directoryHint = nil
         executor.cancel()
-        let sem = DispatchSemaphore(value: 0)
-        let releaseBox = ReleaseResultBox()
-        let exec = executor
-        work.async {
-            releaseBox.set(exec.releaseAll())
-            sem.signal()
-        }
-        let laterReleased: [String]
-        if sem.wait(timeout: .now() + .milliseconds(150)) == .success {
-            laterReleased = releaseBox.get()
+        let released: [String]
+        if let releaseHandle {
+            // `.killAll` already transferred held state to `emergencyReleaseQueue`,
+            // which posts OS release events and calls `executor.releaseAll()` off main.
+            // Wait only briefly so fast posters finish before `input.nack` without
+            // ever blocking the main thread on a slow `CGEventPost` / `postLock`.
+            released = preReleased + releaseHandle.waitBounded(timeoutMs: 50)
         } else {
-            // `work` is blocked on a slow external IPC: release held state immediately
-            // without freezing the main UI thread. `Executor.releaseAll()` clears held
-            // atomically so the queued release later becomes a safe no-op.
-            laterReleased = exec.releaseAll()
+            let sem = DispatchSemaphore(value: 0)
+            let releaseBox = ReleaseResultBox()
+            let exec = executor
+            work.async {
+                releaseBox.set(exec.releaseAll())
+                sem.signal()
+            }
+            let laterReleased: [String]
+            if sem.wait(timeout: .now() + .milliseconds(150)) == .success {
+                laterReleased = releaseBox.get()
+            } else {
+                // `work` is blocked on a slow external IPC: release held state immediately
+                // without freezing the main UI thread. `Executor.releaseAll()` clears held
+                // atomically so the queued release later becomes a safe no-op.
+                laterReleased = exec.releaseAll()
+            }
+            released = preReleased + laterReleased
         }
-        let released = preReleased + laterReleased
         guard let scope else { return }
         if skydiveSamplingActive, !stopped {
             // Force a fresh post-interrupt frame even on a static screen so subsequent
@@ -3893,6 +4100,27 @@ public final class ClientSession {
         private var value: [String] = []
         func set(_ v: [String]) { lock.withLock { value = v } }
         func get() -> [String] { lock.withLock { value } }
+    }
+
+    final class EmergencyReleaseHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private let done = DispatchSemaphore(value: 0)
+        private let initialNames: [String]
+        private var extraNames: [String] = []
+
+        init(initialNames: [String]) {
+            self.initialNames = initialNames
+        }
+
+        func complete(extra: [String]) {
+            lock.withLock { extraNames = extra }
+            done.signal()
+        }
+
+        func waitBounded(timeoutMs: Int) -> [String] {
+            _ = done.wait(timeout: .now() + .milliseconds(max(0, timeoutMs)))
+            return lock.withLock { initialNames + extraNames }
+        }
     }
 
     /// Release held keys and buttons if the process exits or receives a termination signal.
