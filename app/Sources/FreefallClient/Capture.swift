@@ -288,7 +288,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.sync {
             lastRegionCheck = startedAt
             snapshotFilter = filter
-            appliedSamplingFPS = startedFPS
             appliedSkydive = active
         }
         let published: Bool = stopLock.withLock {
@@ -756,7 +755,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.display = next
                     self.regionSince = applied
                     self.resetSurfaceDiffState()
-                    self.appliedSamplingFPS = configuredFPS
                     self.appliedSkydive = active
                 }
                 self.regionPending = false
