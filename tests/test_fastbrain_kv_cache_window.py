@@ -4,6 +4,8 @@ import asyncio
 import base64
 from unittest.mock import AsyncMock
 
+import pytest
+
 from freefall.app_notes import AppNotes
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.skydive.adapters import qwen_realtime
@@ -107,6 +109,45 @@ def test_voice_goal_outlives_first_image_and_reconnect(monkeypatch):
             assert _audio(fresh.sent) == _AUDIO
             assert "WS重连恢复" in "\n".join(_created(fresh))
             assert not peer.bad_deletes
+        finally:
+            await adapter.close()
+            ctx.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("steering_step", [10, 11])
+def test_spoken_correction_keeps_order_and_prefix_at_prune(monkeypatch, steering_step):
+    peer = _Peer()
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2, prune_high_water=10)
+        ctx = ContextManager("sys", policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
+        try:
+            await _step(adapter, ctx, 1, audio=True)
+            original = next(i for i in peer.live if i.startswith("aud_"))
+            for step in range(2, steering_step):
+                await _step(adapter, ctx, step)
+            before = len(peer.sent)
+            ctx.steering = True
+            frame = _frame(steering_step)
+            ctx.start_turn(user_text="", frame=frame)
+            correction = b"\x02\x00" * len(_AUDIO)
+            assert await adapter.push_live_audio(correction)
+            async for _ in adapter.stream_turn(
+                context=ctx, frame=frame, user_text="", audio_pcm=correction, required_prefix_bytes=len(correction)
+            ):
+                pass
+            ctx.steering = False
+            sent = peer.sent[before:]
+            assert _audio(sent) == correction
+            assert sum(e["type"] == "input_audio_buffer.commit" for e in sent) == 1
+            if steering_step == 10:
+                await _step(adapter, ctx, 11)
+            assert original in peer.live
+            await _step(adapter, ctx, 12, audio=True)
+            assert original in peer.deleted and not peer.bad_deletes
         finally:
             await adapter.close()
             ctx.store.close()
