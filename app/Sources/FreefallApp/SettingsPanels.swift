@@ -477,23 +477,30 @@ extension SettingsView {
     var appNotesSection: some View {
         PreferenceGroup(tr("单个应用的备注", "Notes for one app"), icon: "note.text") {
             if !appNotes.answer.enabled { PreferenceHint(tr("服务已停用备注", "Notes disabled by service")) }
+            let conflict = noteEdit.conflicts(with: appNotes.answer.apps)
+            if conflict {
+                PreferenceHint(tr("备注已变更。请复制草稿后重新编辑。", "Notes changed. Copy your draft before editing again."), color: P.danger)
+                PreferenceRow(tr("未保存的草稿", "Unsaved draft")) {
+                    Text(noteEdit.draft).font(T.callout).textSelection(.enabled)
+                    Button(tr("放弃草稿", "Discard draft")) { noteEdit = AppNoteEdit() }
+                }
+            }
             ForEach(appNotes.answer.appNames, id: \.self) { app in
                 let lines = appNotes.answer.apps[app] ?? []
                 PreferenceRow(app) {
                     VStack(alignment: .leading, spacing: 6) {
                         // Never key by the text. A duplicate-ID diagnostic would quote a private note.
                         ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                            if editingNoteApp == app && editingNoteIndex == idx {
+                            if !conflict && noteEdit.app == app && noteEdit.index == idx {
                                 HStack(spacing: 6) {
-                                    TextField(tr("修改备注", "Edit note"), text: $editingNoteDraft)
+                                    TextField(tr("修改备注", "Edit note"), text: $noteEdit.draft)
                                         .modifier(SeedField())
+                                        .disabled(appNotes.working)
                                         .onSubmit { commitNoteEdit(app: app, index: idx) }
                                     Button(tr("保存", "Save")) { commitNoteEdit(app: app, index: idx) }
-                                        .disabled(appNotes.working || editingNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                        .disabled(appNotes.working || noteEdit.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                     Button(tr("取消", "Cancel")) {
-                                        editingNoteApp = nil
-                                        editingNoteIndex = nil
-                                        editingNoteDraft = ""
+                                        noteEdit = AppNoteEdit()
                                     }
                                     .disabled(appNotes.working)
                                 }
@@ -502,23 +509,20 @@ extension SettingsView {
                                     Text(line).font(T.callout).lineLimit(2).textSelection(.enabled)
                                     Spacer(minLength: 4)
                                     Button {
-                                        editingNoteApp = app
-                                        editingNoteIndex = idx
-                                        editingNoteDraft = line
+                                        noteEdit = AppNoteEdit(app: app, index: idx,
+                                                               version: AppNotes.lineVersion(lines), draft: line)
                                     } label: {
                                         Image(systemName: "pencil").font(.system(size: 11, weight: .semibold))
                                     }
                                     .buttonStyle(SeedIconButton(size: 22))
-                                    .disabled(appNotes.working)
+                                    .disabled(appNotes.working || noteEdit.app != nil)
                                     .accessibilityLabel(tr("编辑这条备注", "Edit note"))
                                     .help(tr("编辑这条备注", "Edit note"))
                                     Button {
-                                        if editingNoteApp == app && editingNoteIndex == idx {
-                                            editingNoteApp = nil
-                                            editingNoteIndex = nil
-                                            editingNoteDraft = ""
+                                        let version = AppNotes.lineVersion(lines)
+                                        appNotes.removeLine(app: app, index: idx, ifVersion: version) { ok in
+                                            noteEdit.didRemove(app: app, index: idx, lines: lines, success: ok)
                                         }
-                                        appNotes.removeLine(app: app, index: idx)
                                     } label: {
                                         Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
                                     }
@@ -531,7 +535,9 @@ extension SettingsView {
                         }
                     }
                     if lines.count > 1 {
-                        Button(tr("清空", "Clear")) { removeNotesApp = app }.disabled(appNotes.working)
+                        Button(tr("清空", "Clear")) {
+                            pendingNoteRemoval = AppNoteRemoval(app: app, lines: lines)
+                        }.disabled(appNotes.working)
                     }
                 }
             }
@@ -557,16 +563,20 @@ extension SettingsView {
             if let why = appNotes.error { PreferenceHint(why, color: P.danger) }
         }
         .confirmationDialog(
-            tr("删除 \(removeNotesApp ?? "此应用") 的所有备注？", "Remove all notes for \(removeNotesApp ?? "this app")?"),
-            isPresented: Binding(get: { removeNotesApp != nil }, set: { if !$0 { removeNotesApp = nil } }),
-            titleVisibility: .visible
-        ) {
+            tr("删除 \(pendingNoteRemoval?.app ?? "此应用") 的所有备注？",
+               "Remove all notes for \(pendingNoteRemoval?.app ?? "this app")?"),
+            isPresented: Binding(get: { pendingNoteRemoval != nil }, set: { if !$0 { pendingNoteRemoval = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingNoteRemoval
+        ) { removal in
             Button(tr("删除所有备注", "Remove all notes"), role: .destructive) {
-                if let app = removeNotesApp { appNotes.remove(app: app) }
-                removeNotesApp = nil
+                appNotes.remove(removal) { ok in
+                    noteEdit.didClear(app: removal.app, success: ok)
+                }
+                pendingNoteRemoval = nil
             }
-            Button(tr("取消", "Cancel"), role: .cancel) { removeNotesApp = nil }
-        } message: {
+            Button(tr("取消", "Cancel"), role: .cancel) { pendingNoteRemoval = nil }
+        } message: { _ in
             Text(tr("删除后无法恢复。", "Every note for this app will be deleted. This cannot be undone."))
         }.onAppear {
             guard !preview else { return }
@@ -576,13 +586,13 @@ extension SettingsView {
     }
 
     private func commitNoteEdit(app: String, index: Int) {
-        let trimmed = editingNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appNotes.working, noteEdit.app == app, noteEdit.index == index,
+              let version = noteEdit.version, !noteEdit.conflicts(with: appNotes.answer.apps) else { return }
+        let trimmed = noteEdit.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        appNotes.update(app: app, index: index, note: trimmed) { ok in
+        appNotes.update(app: app, index: index, note: trimmed, ifVersion: version) { ok in
             if ok {
-                editingNoteApp = nil
-                editingNoteIndex = nil
-                editingNoteDraft = ""
+                noteEdit = AppNoteEdit()
             }
         }
     }
