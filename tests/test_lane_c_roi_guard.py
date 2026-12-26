@@ -107,6 +107,17 @@ def test_small_repaint_evidence_excludes_screen_edges(with_grid):
         frame.meta["tile_rgb_diff_ratio"] = 0.004
         assert detector.frame_change_ratio(first, frame) == 0.004
         assert (detector.frame_change_ratio(first, frame, interior_only=True) >= 0.001) is interior
+        assert detector.post_click_change(first, frame) == (False, interior)
+
+
+def test_post_click_ratio_shortcuts_do_not_need_images(monkeypatch):
+    detector = TileDiffDetector()
+    first = _make_frame(Image.new("RGB", (64, 64)), with_grid=False)
+    second = _make_frame(Image.new("RGB", (64, 64)), seq=2, with_grid=False)
+    monkeypatch.setattr(detector, "_rgb_grid", lambda _: pytest.fail("unnecessary image read"))
+    for ratio, expected in [(0.0, (False, False)), (detector.changed_tile_ratio, (True, False))]:
+        second.meta["tile_rgb_diff_ratio"] = ratio
+        assert detector.post_click_change(first, second) == expected
 
 
 def _base_app_screen(w: int = 1280, h: int = 800, *, dark: bool = False) -> Image.Image:

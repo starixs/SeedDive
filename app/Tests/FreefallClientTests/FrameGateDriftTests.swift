@@ -32,6 +32,29 @@ struct FrameGateDriftTests {
         #expect(rect == [60, 39, 40, 41])
     }
 
+    @Test func boundsUseRowExtremesAcrossAllColorPlanes() {
+        let cols = FrameGate.cols, rows = FrameGate.rows, cells = cols * rows
+        let base = [UInt8](repeating: 80, count: 3 * cells)
+        var gate = FrameGate(threshold: 6)
+        gate.commit(base)
+        var grid = base
+        grid[0] = 86
+        grid[2 * cells - 1] = 74
+        #expect(gate.diff(grid, width: 1280, height: 800) == nil)
+
+        // Both ends of the first changed row count, even with unchanged cells between them.
+        grid[8 * cols + 23] = 73
+        grid[8 * cols + 108] = 87
+        grid[cells + 15 * cols + 79] = 72
+        grid[2 * cells + 25 * cols + 57] = 90
+        #expect(gate.diff(grid, width: 1280, height: 800) == [115, 40, 430, 90])
+        #expect(gate.last == base)
+        grid[0] = 87
+        grid[3 * cells - 1] = 73
+        #expect(gate.feed(grid, width: 1280, height: 800) == [0, 0, 1280, 800])
+        #expect(gate.diff(grid, width: 1280, height: 800) == nil)
+    }
+
     @Test func reportsGradualChangesAgainstTheLastChangedFrame() {
         var gate = FrameGate(threshold: 6)
         var grid = [UInt8](repeating: 80, count: FrameGate.cols * FrameGate.rows)

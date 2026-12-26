@@ -4487,9 +4487,8 @@ class QwenDirectLiveAgent:
                 def click_change(candidate: Frame) -> tuple[bool, bool]:
                     if parsed.verb not in ("click", "double"):
                         return True, False
-                    # Zero-decode <0.1ms check: accept immediately if click ROI
-                    # changed or a meaningful fraction of screen tiles changed;
-                    # ignore tiny unrelated noise (e.g. menu-bar clock tick).
+                    # Prefer client grids when present. The JPEG fallback still
+                    # checks the click area before considering changes elsewhere.
                     roi = check_frame_roi_mutation(
                         raw_frame,
                         candidate,
@@ -4500,16 +4499,7 @@ class QwenDirectLiveAgent:
                     )
                     if roi.mutated:
                         return True, False
-                    ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
-                    if ratio >= self.diff_detector.changed_tile_ratio:
-                        return True, False
-                    # A small change elsewhere in a window (e.g. a result
-                    # digit) may merit observing, but a clock tick cannot.
-                    small = (
-                        ratio >= 0.001
-                        and self.diff_detector.frame_change_ratio(raw_frame, candidate, interior_only=True) >= 0.001
-                    )
-                    return False, small
+                    return self.diff_detector.post_click_change(raw_frame, candidate)
 
                 changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
                 # Fast-brain path: zero post-click transition settle delay.
