@@ -229,3 +229,68 @@ def test_shutdown_does_not_reenter_proxy_discovery_on_the_live_loop(tmp_path, mo
         assert password not in ctx.active_primary_goal_text and "[redacted]" in ctx.active_primary_goal_text
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_native_names_snapshot_handles_large_and_replaced_backings(monkeypatch, shared):
+    import weakref
+    from types import SimpleNamespace
+
+    import freefall.redact as redaction
+
+    # Model CPython's two views. Use a separate dict in the fallback
+    # case so reading a private map unconditionally would miss a key.
+    backing = {f"TEST_SETTING_{i}".encode(): b"unused" for i in range(1000)}
+    name = "TEST_ROOM_API_KEY"
+    backing[name.encode()] = b"first-test-value"
+    raw_iters = []
+
+    class Text:
+        _data = backing
+
+        def get(self, key, default):
+            return backing.get(key.encode(), default.encode()).decode()
+
+    class Binary:
+        _data = backing if shared else {}
+
+        def __iter__(self):
+            raw_iters.append(True)
+            yield from backing
+
+    env, binary = Text(), Binary()
+    monkeypatch.setattr(
+        redaction, "os", SimpleNamespace(environ=env, environb=binary, name="posix", fsdecode=bytes.decode)
+    )
+    monkeypatch.setattr(redaction, "_native_views", (weakref.ref(env), weakref.ref(binary)))
+
+    def scrub():
+        return redaction.batch_redactor(proxy_snapshot=())("first-test-value next-test-value later-test-value")
+
+    assert scrub() == "[redacted] next-test-value later-test-value"
+    backing[name.encode()] = b"next-test-value"
+    assert scrub() == "first-test-value [redacted] later-test-value"
+    del backing[name.encode()]
+    backing[b"DIFFERENT_TOKEN"] = b"later-test-value"
+    assert scrub() == "first-test-value next-test-value [redacted]"
+    assert len(raw_iters) == (0 if shared else 3)
+
+
+def test_uncredentialed_proxy_lists_do_not_need_url_parsing(monkeypatch):
+    import urllib.parse
+
+    import freefall.redact as redaction
+
+    calls = []
+    original = urllib.parse.urlsplit
+
+    def tracked(url):
+        calls.append(url)
+        return original(url)
+
+    monkeypatch.setattr(urllib.parse, "urlsplit", tracked)
+    bypass = ",".join(f"node-{i}.example.test" for i in range(500))
+    address = "proxy:synthetic%40credential@localhost:1080"
+    secrets = redaction._proxy_passwords_from([bypass, "http://localhost:9080", address])
+    assert secrets == {"synthetic@credential", "synthetic%40credential"}
+    assert calls == ["//" + address]

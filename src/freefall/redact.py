@@ -195,7 +195,11 @@ def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     # changes. Values still come from the current string environment.
     binary = getattr(os, "environb", None)
     if binary is not None and _native_views and _native_views[0]() is os.environ and _native_views[1]() is binary:
-        names = tuple(binary)
+        # CPython's native POSIX views share one dict. Snapshot its keys
+        # directly in C when available, avoiding a Python generator yield
+        # per variable per field group. No raw values enter the name cache.
+        data = getattr(binary, "_data", None)
+        names = tuple(data) if type(data) is dict and data is getattr(os.environ, "_data", None) else tuple(binary)
     else:
         names = tuple(os.environ)
     keys, proxies = _credential_names(names, frozenset(registered))
@@ -233,6 +237,10 @@ def _proxy_passwords_from(urls: Iterable[str]) -> set[str]:
 
     out: set[str] = set()
     for url in urls:
+        # Userinfo requires a literal @. Avoid parsing or caching a whole
+        # NO_PROXY list and ordinary hosts on each frame.
+        if "@" not in url:
+            continue
         try:
             password = urlsplit(url if "://" in url else f"//{url}").password
         except ValueError:
