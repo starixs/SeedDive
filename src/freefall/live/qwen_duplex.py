@@ -948,7 +948,9 @@ class QwenDuplex:
             )
             latest = a.s.ring.newest()
             outdated = not latest or a.s.frame_hold(latest) or frame.jpeg != latest.jpeg
-            if stale or epoch != self.wire_epoch or cancelled_since or outdated:
+            if not (stale or epoch != self.wire_epoch or cancelled_since or outdated):
+                c.preview_submitted = True
+            else:
                 # A finalized utterance must still be able to stream without a prediction.
                 if c.preview is asyncio.current_task():
                     c.preview = None
@@ -956,7 +958,6 @@ class QwenDuplex:
                 if active_preview is None or active_preview.done():
                     a.context.previewing = False
                 return outputs
-            c.preview_submitted = True
             await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
             return outputs
 
