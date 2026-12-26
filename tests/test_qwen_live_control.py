@@ -218,6 +218,65 @@ def test_unstarted_disk_close_failure_still_releases_the_adapter(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_retired_writer_reports_only_the_error_type_once_and_preserves_close(monkeypatch, typed, cancel):
+    from unittest.mock import AsyncMock, Mock
+
+    from freefall.live import qwen_direct
+
+    async def run():
+        session = Client("success").session
+        agent = QwenDirectLiveAgent(session, adapter=_StubAdapter([]), db_path=":memory:")
+        entered, release = asyncio.Event(), asyncio.Event()
+        failure = OSError("synthetic history detail /fixture/store")
+        warning = Mock()
+
+        async def finish():
+            entered.set()
+            await release.wait()
+            raise failure
+
+        monkeypatch.setattr(qwen_direct, "proxy_passwords", lambda: ())
+        monkeypatch.setattr(agent.context, "close_after_writes", finish)
+        monkeypatch.setattr(agent, "_try_live_strategy", AsyncMock(return_value=True))
+        if typed:
+            await agent.run_text_once("synthetic")
+        else:
+            await agent.start()
+        writer = agent._write_worker
+        assert writer is not None
+        monkeypatch.setattr(qwen_direct._log, "warning", warning)
+        try:
+            await agent.stop_stream(session._live_writes)
+            await agent.stop_stream(session._live_writes)
+            await asyncio.wait_for(entered.wait(), 5)
+            assert writer in session._live_writes and not writer.done()
+            if cancel:
+                writer.cancel()
+            release.set()
+            await asyncio.wait([writer])  # Let the callbacks run without retrieving the exception.
+            assert not session._live_writes
+            if cancel:
+                warning.assert_not_called()
+                with pytest.raises(asyncio.CancelledError):
+                    await agent.close()
+            else:
+                warning.assert_called_once_with("qwen_direct_writer_failed exc_type=%s", "OSError")
+                with pytest.raises(OSError) as observed:
+                    await agent.close()
+                assert observed.value is failure
+        finally:
+            release.set()
+            if not writer.done():
+                writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+            await session.close()
+            agent.context.store.close()
+
+    asyncio.run(run())
+
+
 def test_stop_acknowledges_before_locked_history_and_disconnect_drains(tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing

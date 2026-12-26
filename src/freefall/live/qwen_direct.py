@@ -1369,8 +1369,7 @@ class QwenDirectLiveAgent:
             caps=self._diag_caps(),
             model=self.spec or self.model,
         )
-        if self._write_worker is None or self._write_worker.done():
-            self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        self._ensure_write_worker()
         if self._worker is None:
             self._worker = asyncio.create_task(self._loop(), name="qwen-direct-live")
 
@@ -1502,6 +1501,19 @@ class QwenDirectLiveAgent:
     def _emit_diag_trace(self, **fields: Any) -> None:
         with suppress(Exception):
             emit_agent_trace(agent="skydive", sid=self._trace_sid, **fields)
+
+    def _ensure_write_worker(self) -> None:
+        if self._write_worker is not None and not self._write_worker.done():
+            return
+
+        def observe(writer: asyncio.Task[None]) -> None:
+            # A retired writer can finish before Session.close collects it.
+            # Reading the exception leaves it available to callers awaiting close().
+            if not writer.cancelled() and (exc := writer.exception()) is not None:
+                _log.warning("qwen_direct_writer_failed exc_type=%s", type(exc).__name__)
+
+        self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        self._write_worker.add_done_callback(observe)
 
     async def _drain_writes(self) -> None:
         """One store operation in flight per session, including during shutdown."""
@@ -2631,8 +2643,7 @@ class QwenDirectLiveAgent:
         cleaned = text.strip()
         if not cleaned or self._closed:
             return
-        if self._write_worker is None or self._write_worker.done():
-            self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        self._ensure_write_worker()
         authority = self._capture_authority()
         cursor = self._cursor_from_pointer(pointer)
         self._cancel_event.clear()
