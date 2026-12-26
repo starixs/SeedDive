@@ -36,9 +36,7 @@ def _validated_ws_url(base_url: str, model: str) -> str:
     elif scheme in ("http", "ws") and _is_loopback(host):
         ws_scheme = "ws"
     else:
-        raise ProviderError(
-            f"OpenAI Realtime base URL must use https:// or wss:// for non-loopback host {host!r}"
-        )
+        raise ProviderError(f"OpenAI Realtime base URL must use https:// or wss:// for non-loopback host {host!r}")
     path = parts.path.rstrip("/") + "/realtime"
     return urlunsplit((ws_scheme, parts.netloc, path, urlencode({"model": model}), ""))
 

@@ -57,6 +57,7 @@ def spawn_breakaway(args, *, base_flags=None, **kwargs):
             return sp.Popen(args, creationflags=base_flags, **kwargs)
         raise
 
+
 _EXCLUDED_STEMS = {"stardivedesktop", "stardive-windows", "applicationframehost", "windowsterminal"}
 _GENERIC_VERSION_NAMES = {
     "microsoft® windows® operating system",

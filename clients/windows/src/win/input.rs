@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetPhysicalCursorPos, WindowFromPh
 /// skips it and `release_all` lets go of it.
 #[derive(Default)]
 pub struct WinInput {
+    desktop: bool,
     held: Held,
     landing: landing::Probe,
     receiver: Option<super::receiver::Proof>,
@@ -763,6 +764,13 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
 }
 
 impl WinInput {
+    pub fn desktop() -> Self {
+        Self {
+            desktop: true,
+            ..Self::default()
+        }
+    }
+
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
@@ -948,11 +956,15 @@ impl Input for WinInput {
         Ok(via)
     }
 
+    fn supports_open_app(&self) -> bool {
+        self.desktop || std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1")
+    }
+
     fn open_app(&mut self, name: &str) -> Result<(), String> {
         self.posted_at = None;
         self.private_frames.reset();
         self.activated = None;
-        self.activated = super::launch::activate(name)?;
+        self.activated = super::launch::activate(name, self.supports_open_app())?;
         Ok(())
     }
 
