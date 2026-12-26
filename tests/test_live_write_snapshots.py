@@ -131,8 +131,10 @@ def test_memory_only_writer_never_calls_system_proxy_discovery(tmp_path, monkeyp
             assert all(password not in field for field in [ctx._live_notes, ctx.active_primary_goal_text])
             assert password not in str(ctx.store.list_history(prefix=ctx._prefix))
             assert not any(calls), f"{sum(calls)} OS proxy queries on the live thread"
+            assert ctx._disk_executor is None
         finally:
             await agent.close()
+        assert ctx._disk_executor is None
 
     asyncio.run(run())
 

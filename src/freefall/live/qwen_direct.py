@@ -15,6 +15,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -405,6 +406,7 @@ class _LiveContext(ContextManager):
         self._rev = 0
         self._revoke_rev = 0
         self._proxy_snapshot: tuple[str, ...] | None = None
+        self._disk_executor: ThreadPoolExecutor | None = None
         self._proxy_request = 0
         self._proxy_published = 0
         self._purge_on_exit_prefix: str | None = None
@@ -695,6 +697,37 @@ class _LiveContext(ContextManager):
             return None
         return replace(frame, seq=step_id) if frame is not None else None
 
+    def _submit_disk(self, operation: Callable[[], Any]) -> asyncio.Future[Any]:
+        # A blocked SQLite operation must not take the last shared worker
+        # needed to process an answer, or queue behind unrelated speech I/O.
+        # Only the serial queue consumer submits work. A RAM-only session
+        # never starts a thread, including when it is closed.
+        if self._disk_executor is None:
+            self._disk_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skydive-memory")
+        return asyncio.get_running_loop().run_in_executor(self._disk_executor, copy_context().run, operation)
+
+    async def close_after_writes(self) -> None:
+        try:
+            if self.store.path == ":memory:":
+                self.store.close()
+                return
+            # A cancelled await does not stop the SQLite call. Queue close
+            # behind it and keep the session's retirement task alive until
+            # the connection actually closes, even under repeated stops.
+            closing = self._submit_disk(self.store.close)
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                while not closing.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait([closing])
+                closing.result()
+                raise
+        finally:
+            executor, self._disk_executor = self._disk_executor, None
+            if executor is not None:
+                executor.shutdown(wait=False)
+
     async def persist(self, rev: int, step: int | None, write: Callable[[], int | None]) -> None:
         if rev != self._rev:
             return
@@ -706,7 +739,7 @@ class _LiveContext(ContextManager):
                 if target_store.path == ":memory:":
                     target_store.close()
                 else:
-                    await asyncio.to_thread(target_store.close)
+                    await self._submit_disk(target_store.close)
             except Exception:
                 pass
             return
@@ -724,7 +757,7 @@ class _LiveContext(ContextManager):
             if target_store.path == ":memory:":
                 persist_one()
                 return
-            result = await asyncio.to_thread(persist_one)
+            result = await self._submit_disk(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)
         finally:
@@ -1509,21 +1542,7 @@ class QwenDirectLiveAgent:
         finally:
             self._writer_closing_store = True
             self.context._proxy_snapshot = None
-            store = self.context.store
-            if store.path == ":memory:":
-                store.close()
-            else:
-                # SQLite close can wait for the writer lock or checkpoint the WAL.
-                # The session tracks this task until the connection is really closed.
-                closing = asyncio.get_running_loop().run_in_executor(None, store.close)
-                try:
-                    await asyncio.shield(closing)
-                except asyncio.CancelledError:
-                    while not closing.done():
-                        with suppress(asyncio.CancelledError):
-                            await asyncio.wait([closing])
-                    closing.result()
-                    raise
+            await self.context.close_after_writes()
 
     def spoken(self, text: str) -> None:
         return None

@@ -4,6 +4,8 @@ import asyncio
 import os
 import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from types import SimpleNamespace
 
 import pytest
@@ -328,6 +330,156 @@ def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, mo
             assert notes.index("first") < notes.index("second")
         finally:
             await agent.close()
+
+    asyncio.run(run())
+
+
+def test_blocked_disk_write_cannot_starve_confirmation_preparation(tmp_path, monkeypatch):
+    """Model the last available default worker on a busy host."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    calls = []
+
+    def settings():
+        calls.append(threading.get_ident())
+        return {}
+
+    monkeypatch.setattr(urllib.request, "getproxies", settings)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        entered = asyncio.Event()
+        release = threading.Event()
+        original = ctx.store.append_note
+
+        def slow_note(*args, **kwargs):
+            if not release.is_set():
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(8)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ctx.store, "append_note", slow_note)
+        try:
+            for i in range(25):
+                ctx.queue_note(f"queued note {i}")
+            async with asyncio.timeout(4):
+                await entered.wait()
+                calls.clear()
+                # A new answer prepares its current redactor before it can
+                # acknowledge even a cancellation. Do not skip that lookup.
+                await agent._prepare_memory_redaction()
+                assert len(calls) == 1 and calls[0] != threading.get_ident()
+                assert not release.is_set()
+            release.set()
+            await ctx.writes.join()
+            assert not agent.stats["write_failures"]
+            notes = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert notes.count("queued note") == 25
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_disk_queue_and_close_do_not_depend_on_the_default_executor(tmp_path, monkeypatch):
+    """One serial worker with a fresh context per job, retired after SQLite closes."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    context = ContextVar("writer_probe", default="missing")
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        agent = _agent(tmp_path)
+        context.set("session")
+        await agent.start()
+        ctx = agent.context
+        entered, release = asyncio.Event(), threading.Event()
+        seen = []
+        close = ctx.store.close
+
+        def occupy():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(8)
+
+        def record(name):
+            seen.append((name, context.get(), threading.current_thread()))
+            context.set("worker-local")
+
+        def finish():
+            record("close")
+            close()
+
+        monkeypatch.setattr(ctx.store, "close", finish)
+        busy = loop.run_in_executor(None, occupy)
+        try:
+            async with asyncio.timeout(4):
+                await entered.wait()
+                ctx._enqueue_write(None, lambda: record("one"))
+                ctx._enqueue_write(None, lambda: record("two"))
+                await ctx.writes.join()
+                await agent.close()
+                assert not busy.done()
+            assert [(n, value) for n, value, _ in seen] == [(n, "session") for n in ("one", "two", "close")]
+            worker = seen[0][2]
+            assert worker is not threading.current_thread() and all(t is worker for _, _, t in seen)
+            assert not agent.stats["write_failures"]
+        finally:
+            release.set()
+            await busy
+            if not agent._closed:
+                await agent.close()
+        await asyncio.to_thread(worker.join, 2)
+        assert not worker.is_alive()
+
+    asyncio.run(run())
+
+
+def test_disk_close_waits_for_an_inflight_job_even_if_its_await_is_cancelled(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        writer = agent._write_worker
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        events = []
+        close = ctx.store.close
+
+        def write():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(8)
+            events.append("committing")
+
+        def finish():
+            events.append("close")
+            close()
+
+        monkeypatch.setattr(ctx.store, "close", finish)
+        try:
+            ctx._enqueue_write(None, write)
+            async with asyncio.timeout(4):
+                await entered.wait()
+                writer.cancel()
+                await asyncio.sleep(0)
+                assert agent._writer_closing_store and not writer.done()
+                # A second cancellation must not detach the closing job.
+                writer.cancel()
+                await asyncio.sleep(0)
+                assert not events and not writer.done()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await writer
+            assert events == ["committing", "close"]
+            assert ctx._disk_executor is None
+        finally:
+            release.set()
+            await agent.stop_stream()
 
     asyncio.run(run())
 
