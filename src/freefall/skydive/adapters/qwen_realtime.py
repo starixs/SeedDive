@@ -53,6 +53,7 @@ _MAX_GOAL_PCM = 16000 * 2 * 20  # 20 s of mono PCM16
 @dataclass
 class _WsTurn:
     item_ids: list[str]
+    has_full_frame: bool
     snapshot_key: str = ""
     compactions: int = 0
     urgent_keys: frozenset[str] = frozenset()
@@ -406,6 +407,22 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._pinned_voice_pcm or self._pinned_audio_item_id or any(t.is_voice_source for t in self._ws_turn_items)
         )
 
+    def _eviction_count(self) -> int:
+        """Number of old turns that will leave the window before the next upload."""
+        keep = self.max_hot_ws_turns
+        if not keep or keep < 1:
+            return 0
+        count = len(self._ws_turn_items)
+        return count - keep if count >= (self.prune_high_water or keep + 1) else 0
+
+    @property
+    def crop_anchor(self) -> _WsTurn | None:
+        """Latest acknowledged full frame that survives the next upload."""
+        if self._ws is None:
+            return None
+        remaining = self._ws_turn_items[self._eviction_count() :]
+        return next((turn for turn in reversed(remaining) if turn.has_full_frame), None)
+
     def retire_active_goal(self) -> None:
         self._clear_voice_goal()
         for turn in self._ws_turn_items:
@@ -687,6 +704,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         recalled_frame: ScaledFrame | None = None,
         required_prefix_bytes: int | None = None,
     ) -> AsyncIterator[str]:
+        # LazyTransport may have opened a fresh socket after the image was
+        # prepared. A crop alone cannot establish its position on the screen.
+        if getattr(frame, "crop_box", None) is not None and self.crop_anchor is None:
+            raise ConnectionError("crop context retired")
         if required_prefix_bytes is not None:
             if self._ws is None or len(self._prestreamed) != required_prefix_bytes:
                 raise ConnectionError("audio prefix retired")
@@ -835,12 +856,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             assert self.max_hot_ws_turns is not None
             # Deleting the prefix invalidates the provider's KV cache. Callers
             # without a high water mark retain their strict history limit.
-            high = self.prune_high_water or self.max_hot_ws_turns + 1
-            pruning = len(self._ws_turn_items) >= high
-            evicted = []
+            count = self._eviction_count()
+            pruning = count > 0
+            evicted = self._ws_turn_items[:count]
             if pruning:
-                evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
-                del self._ws_turn_items[: -self.max_hot_ws_turns]
+                del self._ws_turn_items[:count]
             for old_turn in evicted:
                 voice_source = (
                     old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
@@ -1292,6 +1312,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._ws_turn_items.append(
                     _WsTurn(
                         item_ids=cur_item_ids,
+                        has_full_frame=bool(audio_item) and isinstance(frame, ScaledFrame) and frame.crop_box is None,
                         snapshot_key=sent_snapshot_key,
                         compactions=context.compactions,
                         urgent_keys=urgent_keys,

@@ -584,6 +584,112 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
         assert "上一轮整屏画面仍在会话上下文中" not in texts[1]
 
 
+@pytest.mark.parametrize(
+    "keep, high, prior, can_crop", [(2, None, 0, False), (3, None, 0, True), (2, 10, 6, True), (2, 10, 7, False)]
+)
+def test_resumed_click_needs_a_full_screen_after_upcoming_eviction(monkeypatch, keep, high, prior, can_crop):
+    from test_qwen_live_control import Client
+    from test_skydive_ws_window import _step
+
+    async def run():
+        client = Client("frozen")
+        s = client.session
+        adapter = _RecordingRealtimeAdapter(
+            monkeypatch, ["done ok"] * prior + ["inspect 500 500", "inspect 500 500", "click 500 500", "done ok"]
+        )
+        adapter.max_hot_ws_turns = keep
+        adapter.prune_high_water = high
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        await agent.start()
+        try:
+            # At the production high-water mark, the next upload drops all but the two crops.
+            for seq in range(1, prior + 1):
+                turn, reply = await _step(adapter, agent.context, seq, text="查看进度")
+                agent.context.finish_turn(turn, reply, "ok")
+            client.frame(prior + 1)
+            await agent._run_utterance(None, "点击中间按钮", text_input=True)
+            assert client.commands == ["click 320 200"]
+            assert agent.stats["last_error"] == "effect_unknown"
+            assert [frame.crop_box is not None for frame in adapter.frames[prior:]] == [False, True, True]
+            await agent._run_utterance(None, "继续", text_input=True)
+            assert len(adapter.frames) == prior + 4
+            assert (adapter.frames[-1].crop_box is not None) is can_crop
+            assert ("上一轮整屏画面仍在会话上下文中" in adapter.texts[-1]) is can_crop
+            assert client.commands == ["click 320 200"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_inspect_socket_retired_before_scaling_returns_uses_same_full_frame(monkeypatch):
+    from test_qwen_live_control import Client
+
+    async def run():
+        client = Client("frozen")
+        s = client.session
+        adapter = _RecordingRealtimeAdapter(monkeypatch, ["click 500 500", "done ok"], reconnect=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        await agent.start()
+        try:
+            client.frame(1)
+            await agent._run_utterance(None, "点击中间按钮", text_input=True)
+            run_vision = agent._run_vision
+            retired = []
+
+            async def retire_during_scale(fn, *args, **kwargs):
+                result = await run_vision(fn, *args, **kwargs)
+                if kwargs.get("crop_focus_norm") is not None:
+                    retired.append(result.seq)
+                    await adapter.disconnect_idle()
+                return result
+
+            monkeypatch.setattr(agent, "_run_vision", retire_during_scale)
+            await agent._run_utterance(None, "继续", text_input=True)
+            assert retired == [1] and adapter.frames[-1].seq == 1
+            assert adapter.frames[-1].crop_box is None
+            assert "上一轮整屏画面仍在会话上下文中" not in adapter.texts[-1]
+            assert client.commands == ["click 320 200"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_cropped_upload_rechecks_context_after_transport_open(monkeypatch, retired):
+    from dataclasses import replace
+
+    from test_skydive_ws_window import _frame, _Peer, _step, _Turn
+
+    from freefall.skydive.lazy_transport import LazyTransport
+
+    async def run():
+        ctx = ContextManager("sys")
+        old, fresh = _Peer([_Turn(reply="done ok")]), _Peer([_Turn(reply="done ok")])
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[old, fresh]))
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
+        transport = LazyTransport(adapter, ctx)
+        try:
+            turn, reply = await _step(adapter, ctx, 1, text="查看按钮")
+            ctx.finish_turn(turn, reply, "ok")
+            crop = replace(_frame(2), src_width=128, src_height=128, crop_box=(0, 0, 64, 64))
+            if retired:
+                # The idle connection can expire between scaling and the queued commit.
+                await adapter.disconnect_idle()
+                with pytest.raises(ConnectionError, match="crop"):
+                    await transport.commit(1, 1, frame=crop, user_text="继续")
+                assert not any(e["type"] in ("input_image_buffer.append", "response.create") for e in fresh.sent)
+            else:
+                await transport.commit(1, 1, frame=crop, user_text="继续")
+                images = [e["image"] for e in old.sent if e["type"] == "input_image_buffer.append"]
+                assert len(images) == 2 and images[-1] == crop.b64()
+        finally:
+            await transport.close()
+
+    asyncio.run(run())
+
+
 def test_oscillation_keeps_full_screen_for_another_route(monkeypatch):
     import brain_host
     from test_progress_driven_autonomy import _distinct_jpeg, _new_session, _SteppingWS
