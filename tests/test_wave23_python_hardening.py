@@ -17,7 +17,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 from websockets.exceptions import ConnectionClosedError
@@ -1122,27 +1121,34 @@ def test_structured_redacted_logging_across_core_modules(tmp_path, monkeypatch, 
     assert all("秘密文档" not in m for m in arb_msgs)
 
     # 6. speaker_lock.py: rejection emits structured log with reason & duration, no raw audio/text.
-    async def run_speaker():
-        caplog.clear()
-        owner_vec = np.zeros(DIM, dtype=np.float32)
-        owner_vec[0] = 1.0
-        other_vec = np.zeros(DIM, dtype=np.float32)
-        other_vec[1] = 1.0
-        profile = SpeakerProfileRecord(version=1, model_sha256=MODEL_SHA256, enabled=True, vector=owner_vec)
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
 
-        class StubEncoder:
-            def extract_16k(self, samples, *, minimum_s=None):
-                return other_vec
+    if np is not None:
 
-        lock = SpeakerExecutionLock("sid", profile, encoder=StubEncoder())
-        lock.begin_utterance(1, "42")
-        with caplog.at_level(logging.INFO, logger="freefall.live.speaker_lock"):
-            res = await lock.feed_16k(1, "42", b"\x10\x00" * 16000, voiced=True, final=True)
-        assert res == "cancel_to_closed"
-        spk_msgs = [r.getMessage() for r in caplog.records if r.name == "freefall.live.speaker_lock"]
-        assert any("speaker_lock_rejected" in m and "reason=mismatch" in m for m in spk_msgs)
+        async def run_speaker():
+            caplog.clear()
+            owner_vec = np.zeros(DIM, dtype=np.float32)
+            owner_vec[0] = 1.0
+            other_vec = np.zeros(DIM, dtype=np.float32)
+            other_vec[1] = 1.0
+            profile = SpeakerProfileRecord(version=1, model_sha256=MODEL_SHA256, enabled=True, vector=owner_vec)
 
-    asyncio.run(run_speaker())
+            class StubEncoder:
+                def extract_16k(self, samples, *, minimum_s=None):
+                    return other_vec
+
+            lock = SpeakerExecutionLock("sid", profile, encoder=StubEncoder())
+            lock.begin_utterance(1, "42")
+            with caplog.at_level(logging.INFO, logger="freefall.live.speaker_lock"):
+                res = await lock.feed_16k(1, "42", b"\x10\x00" * 16000, voiced=True, final=True)
+            assert res == "cancel_to_closed"
+            spk_msgs = [r.getMessage() for r in caplog.records if r.name == "freefall.live.speaker_lock"]
+            assert any("speaker_lock_rejected" in m and "reason=mismatch" in m for m in spk_msgs)
+
+        asyncio.run(run_speaker())
 
     # 7. lazy_transport.py: dial & cancel emit structured timing and reason logs.
     async def run_lt_logs():
