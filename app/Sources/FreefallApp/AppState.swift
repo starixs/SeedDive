@@ -2548,10 +2548,7 @@ final class AppState: ObservableObject {
             self.rememberedTaskIDs.removeAll()
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
-                let queued = self.pendingText
-                self.pendingText.removeAll()
-                queued.forEach { self.session?.sendText($0.text, replay: $0.replay,
-                                                        liveProvider: $0.replay ? nil : self.textLiveProvider) }
+                self.sendQueuedText(to: s)
             }
             if self.reconnectAttempt > 0 {  // back after a drop: say so
                 self.reconnectAttempt = 0
@@ -2611,10 +2608,7 @@ final class AppState: ObservableObject {
             self.arkCaptureIssue = nil
             guard self.disclosureAccepted else { return }
             self.resumeLiveStart()
-            let requests = self.pendingText
-            self.pendingText.removeAll()
-            requests.forEach { s.sendText($0.text, replay: $0.replay,
-                                          liveProvider: $0.replay ? nil : self.textLiveProvider) }
+            self.sendQueuedText(to: s)
         }
         s.events.willMoveCapture = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
@@ -2984,6 +2978,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func sendQueuedText(to client: ClientSession) {
+        let requests = pendingText
+        pendingText.removeAll()
+        for request in requests {
+            let sent = client.sendText(request.text, replay: request.replay,
+                                       liveProvider: request.replay ? nil : textLiveProvider)
+            if sent && !request.replay && !firstLook && demo != .running {
+                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
+            }
+        }
+    }
+
     /// `replay`: History replay. The title may have been written by the model
     /// or Live model, so the brain starts it as a model task (origin "model")
     /// and it never becomes a remembered task or preference.
@@ -3051,9 +3057,6 @@ final class AppState: ObservableObject {
                 editedWhilePending = false
             }
             pendingText.append(request)
-            if !replay && !firstLook && demo != .running {
-                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
-            }
             if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
         }
     }

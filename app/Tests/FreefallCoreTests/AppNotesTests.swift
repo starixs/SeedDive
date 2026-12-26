@@ -42,6 +42,18 @@ import Testing
         #expect(AppNotes.removeArguments(app: "-v").suffix(3) == ["remove", "--", "-v"])
     }
 
+    @Test func guardedNoteArgumentsMatchTheOrderedUTF8Snapshot() {
+        let lines = [" 中文 A ", "Café", "Cafe\u{301}", "重复", "重复"]
+        let version = AppNotes.lineVersion(lines)
+        #expect(version == "7500b2ac3172f4556199e1d42ad172b6d8fb41a34af2d7c0c8fe4b005a91a422")
+        #expect(version != AppNotes.lineVersion(Array(lines.reversed())))
+        #expect(AppNotes.lineVersion(["Café"]) != AppNotes.lineVersion(["Cafe\u{301}"]))
+        #expect(AppNotes.updateArguments(app: "-Mail", index: 1, note: "-v", ifVersion: version)
+            == AppNotes.module + ["update", "--if-version", version, "--", "-Mail", "1", "-v"])
+        #expect(AppNotes.removeLineArguments(app: "-Mail", index: 0, ifVersion: version)
+            == AppNotes.module + ["remove-line", "--if-version", version, "--", "-Mail", "0"])
+    }
+
     @Test func notesNameWhoGetsThemLikeTheDisclosure() {
         #expect(Disclosure.notesRecipient(provider: "OpenAI", model: nil, localBaseURL: nil) == "OpenAI")
         #expect(Disclosure.notesRecipient(provider: "OpenRouter", model: "google/gemini-3.1-flash-lite", localBaseURL: nil)

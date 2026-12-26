@@ -10,6 +10,7 @@ says so, and the gate, confirmations and modes do not read them at all.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -88,6 +89,10 @@ class AppNotesError(ValueError):
     """A note or app name the store refuses, or a file it will not overwrite."""
 
 
+class AppNotesConflict(AppNotesError):
+    """The displayed notes no longer identify the current list for this app."""
+
+
 def app_key(name: str) -> str:
     """How app names are compared: case, spaces and a trailing .app or .exe
     do not matter ("Mail", "mail.app"). Matching is exact otherwise, so notes
@@ -163,6 +168,24 @@ def _check_index(index: int) -> int:
     return index
 
 
+def notes_version(lines: list[str]) -> str:
+    """Fingerprint one app's displayed lines in order. Notes cannot contain line breaks."""
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _visible_rows(lines: list) -> list[tuple[int, str]]:
+    """Keep the physical offsets of the same rows the client sees."""
+    rows = []
+    for index, line in enumerate(lines):
+        try:
+            rows.append((index, _check_line(line)))
+        except AppNotesError:
+            continue
+        if len(rows) == MAX_LINES:
+            break
+    return rows
+
+
 def read_app_table(path: Path) -> dict:
     """Read the unfiltered table for the store and doctor. Use AppNotes.all() for notes."""
     try:
@@ -187,15 +210,18 @@ class AppNotes:
         return cls(Path(data_dir).expanduser() / FILE_NAME)
 
     # ------------------------------------------------------------------ read
-    def _read(self) -> dict[str, list[str]]:
-        """The stored notes; raises AppNotesError when the file is unreadable."""
+    def _table(self) -> dict:
         try:
-            apps = read_app_table(self.path)
+            return read_app_table(self.path)
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
             raise AppNotesError(f"cannot read {self.path}: {exc}") from exc
-        # The file can be edited by hand: keep only what the caps allow.
+
+    def _read(self, apps: dict | None = None) -> dict[str, list[str]]:
+        # A read never exposes a filtered row. A write preserves the original arrays.
+        if apps is None:
+            apps = self._table()
         out: dict[str, list[str]] = {}
         for name, lines in apps.items():
             if len(out) >= MAX_APPS or not isinstance(lines, list):
@@ -204,14 +230,8 @@ class AppNotes:
                 name = _check_app(name)
             except AppNotesError:
                 continue
-            kept = []
-            for line in lines:
-                try:
-                    kept.append(_check_line(line))
-                except AppNotesError:
-                    continue
-            if kept:
-                out[name] = kept[:MAX_LINES]
+            if kept := _visible_rows(lines):
+                out[name] = [line for _, line in kept]
         return out
 
     def all(self) -> dict[str, list[str]]:
@@ -259,16 +279,37 @@ class AppNotes:
         finally:
             os.close(fd)  # closing releases a flock
 
-    def _write(self, notes: dict[str, list[str]]) -> None:
+    def _edit(self, app: str, if_version: str | None = None) -> tuple[dict, dict[str, list[str]], str]:
+        """Resolve both the stored key and the visible version under the writer lock."""
+        apps = self._table()
+        notes = self._read(apps)
+        key = app_key(app)
+        matches = [name for name in apps if app_key(name) == key]
+        if len(matches) > 1:
+            raise AppNotesConflict("multiple stored names match this app")
+        raw = matches[0] if matches else app
+        if raw in apps and not isinstance(apps[raw], list):
+            raise AppNotesError("invalid stored notes for this app")
+        if if_version is not None:
+            if not isinstance(if_version, str) or not re.fullmatch(r"[0-9a-f]{64}", if_version):
+                raise AppNotesError("invalid notes version")
+            if raw.strip() not in notes or notes_version(notes[raw.strip()]) != if_version:
+                raise AppNotesConflict("notes changed since the last refresh")
+        return apps, notes, raw
+
+    def _write(self, apps: dict, notes: dict[str, list[str]]) -> None:
         """Replace the file atomically. Call with the lock held."""
-        if not notes:
+        # Removing a visible line must not silently promote a previously capped row.
+        if self._read(apps) != notes:
+            raise AppNotesConflict("the requested change would reveal additional notes")
+        if not apps:
             self._unlink()
             return
         # A unique temp name in the same folder: two writers never share one.
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:  # mkstemp makes it 0600
-                json.dump({"version": 1, "apps": notes}, fh, ensure_ascii=False, indent=2)
+                json.dump({"version": 1, "apps": apps}, fh, ensure_ascii=False, indent=2)
             _while_shared(lambda: os.replace(tmp, self.path))
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -285,12 +326,12 @@ class AppNotes:
         added, so "mail.app" adds to "Mail") and its notes."""
         app, line = _check_app(app), _check_line(line)
         with self._locked():
-            notes = self._read()
-            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
-            if stored is None:
+            apps, notes, raw = self._edit(app)
+            stored = raw.strip()
+            if stored not in notes:
                 if len(notes) >= MAX_APPS:
                     raise AppNotesError(f"notes are kept for at most {MAX_APPS} apps; remove one first")
-                stored, notes[app] = app, []
+                notes[stored] = []
             if line in notes[stored]:
                 # Exact text only (case counts). Two equal notes add nothing,
                 # and a list that names one note twice confuses the screen.
@@ -298,32 +339,35 @@ class AppNotes:
             if len(notes[stored]) >= MAX_LINES:
                 raise AppNotesError(f"{stored} already has {MAX_LINES} notes; remove some first")
             notes[stored].append(line)
-            self._write(notes)
+            apps.setdefault(raw, []).append(line)
+            self._write(apps, notes)
         return stored, notes[stored]
 
-    def update_line(self, app: str, index: int, line: str) -> tuple[str, list[str]]:
+    def update_line(self, app: str, index: int, line: str, *, if_version: str | None = None) -> tuple[str, list[str]]:
         """Replace one note line for `app` at 0-based `index`."""
         app, index, line = _check_app(app), _check_index(index), _check_line(line)
         with self._locked():
-            notes = self._read()
-            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
-            if stored is None:
+            apps, notes, raw = self._edit(app, if_version)
+            stored = raw.strip()
+            if stored not in notes:
                 raise AppNotesError(f"no notes for {app}")
             if index >= len(notes[stored]):
                 raise AppNotesError("note index out of range")
             if any(i != index and existing == line for i, existing in enumerate(notes[stored])):
                 raise AppNotesError(f"{stored} already has that note")
             notes[stored][index] = line
-            self._write(notes)
+            physical, _ = _visible_rows(apps[raw])[index]
+            apps[raw][physical] = line
+            self._write(apps, notes)
         return stored, notes[stored]
 
-    def remove_line(self, app: str, index: int) -> tuple[str, list[str]]:
+    def remove_line(self, app: str, index: int, *, if_version: str | None = None) -> tuple[str, list[str]]:
         """Remove one note line for `app` at 0-based `index`; removes the app when empty."""
         app, index = _check_app(app), _check_index(index)
         with self._locked():
-            notes = self._read()
-            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
-            if stored is None:
+            apps, notes, raw = self._edit(app, if_version)
+            stored = raw.strip()
+            if stored not in notes:
                 raise AppNotesError(f"no notes for {app}")
             if index >= len(notes[stored]):
                 raise AppNotesError("note index out of range")
@@ -331,21 +375,26 @@ class AppNotes:
             remaining = list(notes[stored])
             if not remaining:
                 del notes[stored]
-            self._write(notes)
+            physical, _ = _visible_rows(apps[raw])[index]
+            apps[raw].pop(physical)
+            if not apps[raw]:
+                del apps[raw]
+            self._write(apps, notes)
         return stored, remaining
 
-    def remove(self, app: str) -> str | None:
+    def remove(self, app: str, *, if_version: str | None = None) -> str | None:
         """Forget every note for `app`; returns its stored name, or None when
         it had none."""
         if not app_key(app):
             return None
         with self._locked():
-            notes = self._read()
-            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
-            if stored is None:
+            apps, notes, raw = self._edit(app, if_version)
+            if raw not in apps:
                 return None
-            del notes[stored]
-            self._write(notes)
+            stored = raw.strip()
+            del apps[raw]
+            notes.pop(stored, None)
+            self._write(apps, notes)
         return stored
 
     def clear(self) -> None:

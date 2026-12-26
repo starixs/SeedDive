@@ -29,13 +29,17 @@ final class AppNotesModel: ObservableObject {
     func add(app: String, note: String, done: @escaping (Bool) -> Void = { _ in }) {
         run(AppNotes.addArguments(app: app, note: note), done: done)
     }
-    func update(app: String, index: Int, note: String, done: @escaping (Bool) -> Void = { _ in }) {
-        run(AppNotes.updateArguments(app: app, index: index, note: note), done: done)
+    func update(app: String, index: Int, note: String, ifVersion: String,
+                done: @escaping (Bool) -> Void = { _ in }) {
+        run(AppNotes.updateArguments(app: app, index: index, note: note, ifVersion: ifVersion), done: done)
     }
-    func removeLine(app: String, index: Int, done: @escaping (Bool) -> Void = { _ in }) {
-        run(AppNotes.removeLineArguments(app: app, index: index), done: done)
+    func removeLine(app: String, index: Int, ifVersion: String,
+                    done: @escaping (Bool) -> Void = { _ in }) {
+        run(AppNotes.removeLineArguments(app: app, index: index, ifVersion: ifVersion), done: done)
     }
-    func remove(app: String) { run(AppNotes.removeArguments(app: app)) }
+    func remove(_ removal: AppNoteRemoval, done: @escaping (Bool) -> Void = { _ in }) {
+        run(removal.arguments, done: done)
+    }
 
     private func run(_ arguments: [String], done: @escaping (Bool) -> Void = { _ in }) {
         guard !working else { return }
@@ -63,5 +67,46 @@ final class AppNotesModel: ObservableObject {
                 done(got?.ok == true)
             }
         }
+    }
+}
+
+/// The draft stays on this Mac. Never reuse its index for a different list of notes.
+struct AppNoteEdit {
+    var app: String?
+    var index: Int?
+    var version: String?
+    var draft = ""
+
+    func conflicts(with apps: [String: [String]]) -> Bool {
+        guard let app else { return false }
+        return version != AppNotes.lineVersion(apps[app] ?? [])
+    }
+
+    mutating func didRemove(app: String, index: Int, lines: [String], success: Bool) {
+        guard success, self.app == app, let selected = self.index,
+              version == AppNotes.lineVersion(lines), lines.indices.contains(index) else { return }
+        guard selected != index else {
+            self = AppNoteEdit()
+            return
+        }
+        var remaining = lines
+        remaining.remove(at: index)
+        if index < selected { self.index = selected - 1 }
+        version = AppNotes.lineVersion(remaining)
+    }
+
+    mutating func didClear(app: String, success: Bool) {
+        if success && self.app == app { self = AppNoteEdit() }
+    }
+}
+
+/// Snapshot the displayed list when the user opens the confirmation dialog.
+struct AppNoteRemoval {
+    let app: String
+    let arguments: [String]
+
+    init(app: String, lines: [String]) {
+        self.app = app
+        arguments = AppNotes.removeArguments(app: app, ifVersion: AppNotes.lineVersion(lines))
     }
 }

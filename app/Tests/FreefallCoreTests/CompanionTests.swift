@@ -227,6 +227,21 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: m.url.path))
     }
 
+    @Test func failedPreferenceEditLeavesTheOriginalPreferencesInMemory() throws {
+        let dir = scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
+        let store = MemoryStore(directory: dir)
+        #expect(store.addPreference("First"))
+        #expect(store.addPreference("Second"))
+        let expected = store.contents
+        let edit = try #require(expected.preferences.first)
+        let oldDir = dir.deletingLastPathComponent().appendingPathComponent("saved")
+        try FileManager.default.moveItem(at: dir, to: oldDir)
+        try Data().write(to: dir)
+        #expect(!store.updatePreference(id: edit.id, text: "First"))
+        #expect(store.contents == expected)
+    }
+
     @Test func statedPreferences() {
         #expect(MemoryStore.statedPreference(in: "remember that my team is Platform") == "my team is Platform")
         #expect(MemoryStore.statedPreference(in: "I prefer dark mode") == "I prefer dark mode")
@@ -243,6 +258,24 @@ import Testing
         #expect(MemoryStore.statedPreference(in: "打开微信") == nil)
         #expect(MemoryStore.statedPreference(in: "不要点发送按钮") == nil)
         #expect(MemoryStore.statedPreference(in: "记住：") == nil)
+    }
+
+    @Test func memoryEditsUseTheSameIDsAfterSettingsReloads() throws {
+        let dir = scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
+        let store = MemoryStore(directory: dir)
+        let now = Date(timeIntervalSince1970: 1_800_000_000.375)
+        store.record(task: "Remember that I prefer short answers", at: now)
+        let shown = store.load()
+        let first = try #require(shown.preferences.first)
+        #expect(store.updatePreference(id: first.id, text: "Prefer full sentences", at: now.addingTimeInterval(1)))
+        let edited = try #require(store.load().preferences.first)
+        #expect(edited.text == "Prefer full sentences")
+        #expect(!store.updatePreference(id: first.id, text: "Stale edit"))
+        #expect(store.removePreference(id: edited.id))
+        let task = try #require(shown.tasks.first)
+        #expect(store.removeTask(id: task.id))
+        #expect(store.load().isEmpty)
     }
 
     @Test func chineseSecretsAndSingleItemEdits() throws {

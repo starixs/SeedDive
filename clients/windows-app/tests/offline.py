@@ -266,6 +266,38 @@ def test_source_surface():
         print("PASS source DPAPI and direct / local model probes without Raixis login")
 
 
+def test_note_versions():
+    from freefall.app_notes import AppNotes, notes_version
+
+    with (
+        tempfile.TemporaryDirectory() as home,
+        patch.object(Path, "home", return_value=Path(home)),
+        patch.object(bridge, "apps", return_value=[{"label": "Sample"}]),
+    ):
+        req = dict(op="notes", app="Sample")
+        other = AppNotes.in_data_dir(Path(home) / ".stardive")
+        bridge.run(dict(req, action="add", text="first"))
+        page = bridge.run(dict(req, action="add", text="second"))
+        version = page["versions"]["Sample"]
+        assert version == notes_version(["first", "second"])
+        other.remove_line("Sample", 0)
+        edit = dict(req, action="update", index=0, text="draft", ifVersion=version)
+        assert bridge.run(edit) == {"conflict": True}
+        assert other.all() == {"Sample": ["second"]}
+
+        version = bridge.run(dict(req, action="read"))["versions"]["Sample"]
+        other.add("Sample", "new")
+        delete = dict(req, action="remove_line", index=0, ifVersion=version)
+        assert bridge.run(delete) == {"conflict": True}
+        assert bridge.run(dict(req, action="remove", ifVersion=version)) == {"conflict": True}
+        assert other.all() == {"Sample": ["second", "new"]}
+
+        version = bridge.run(dict(req, action="read"))["versions"]["Sample"]
+        other.add("Other", "unrelated")
+        result = bridge.run(dict(delete, ifVersion=version))
+        assert result["notes"] == {"Sample": ["new"], "Other": ["unrelated"]}
+
+
 def test_terminal():
     done = "SD verified\nSD refused\nSD accepted\nSD terminal done\n"
     for msg in ("say: stopped: example", "log: capture stopped: guard", "c_1 ok=false", "say: ok=false"):
@@ -422,6 +454,7 @@ if __name__ == "__main__":
         sys.exit(fake_http(os.environ["FIXTURE_PORT"], provider))
     with tempfile.TemporaryDirectory() as home:
         os.environ.update(USERPROFILE=home, HOME=home, STARDIVE_DESKTOP_UI="1", RAIXIS_ACCESS_TOKEN="synthetic-only")
+        test_note_versions()
         test_terminal()
         test_denial()
         test_transport("raixis")

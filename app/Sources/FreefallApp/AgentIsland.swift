@@ -633,6 +633,7 @@ struct AgentIsland: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(!session.canRunStarter)
                 .help(item.prompt)
             }
             Spacer(minLength: 0)

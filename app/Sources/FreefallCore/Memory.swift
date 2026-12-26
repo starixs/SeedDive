@@ -9,7 +9,8 @@ public final class MemoryStore {
     public struct Entry: Codable, Equatable, Sendable, Identifiable {
         public var text: String
         public var at: Date
-        public var id: String { "\(at.timeIntervalSince1970)|\(text)" }
+        // Settings reloads these IDs from ISO 8601 dates stored with whole-second precision.
+        public var id: String { "\(at.timeIntervalSince1970.rounded(.down))|\(text)" }
         public init(text: String, at: Date) {
             self.text = text
             self.at = at
@@ -81,6 +82,7 @@ public final class MemoryStore {
         guard let idx = contents.preferences.firstIndex(where: { $0.id == id }) else { return false }
         let extracted = Self.statedPreference(in: text) ?? text
         guard let p = Self.clean(extracted) else { return false }
+        let previous = contents.preferences
         contents.preferences[idx] = Entry(text: p, at: now)
         var kept: [Entry] = []
         for (i, entry) in contents.preferences.enumerated() {
@@ -88,8 +90,13 @@ public final class MemoryStore {
             kept.append(entry)
         }
         contents.preferences = Array(kept.prefix(Self.maxPreferences))
-        try? save()
-        return true
+        do {
+            try save()
+            return true
+        } catch {
+            contents.preferences = previous
+            return false
+        }
     }
 
     /// Remove one stored preference by id. Deletes memory.json when nothing remains.

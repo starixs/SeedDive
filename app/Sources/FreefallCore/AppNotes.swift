@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Per-app notes (public issue #143): instructions the model follows in one
@@ -40,13 +41,25 @@ public enum AppNotes {
     // "--" ends the options: an app name or note that starts with "-" is
     // still read as the app or the note, never as an option.
     public static func addArguments(app: String, note: String) -> [String] { module + ["add", "--", app, note] }
-    public static func updateArguments(app: String, index: Int, note: String) -> [String] {
-        module + ["update", "--", app, String(index), note]
+
+    /// Match the CLI's version of this app's ordered lines, without a trailing newline.
+    public static func lineVersion(_ lines: [String]) -> String {
+        let bytes = Data(lines.joined(separator: "\n").utf8)
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
-    public static func removeLineArguments(app: String, index: Int) -> [String] {
-        module + ["remove-line", "--", app, String(index)]
+
+    public static func updateArguments(app: String, index: Int, note: String, ifVersion: String? = nil) -> [String] {
+        let expected = ifVersion.map { ["--if-version", $0] } ?? []
+        return module + ["update"] + expected + ["--", app, String(index), note]
     }
-    public static func removeArguments(app: String) -> [String] { module + ["remove", "--", app] }
+    public static func removeLineArguments(app: String, index: Int, ifVersion: String? = nil) -> [String] {
+        let expected = ifVersion.map { ["--if-version", $0] } ?? []
+        return module + ["remove-line"] + expected + ["--", app, String(index)]
+    }
+    public static func removeArguments(app: String, ifVersion: String? = nil) -> [String] {
+        let expected = ifVersion.map { ["--if-version", $0] } ?? []
+        return module + ["remove"] + expected + ["--", app]
+    }
 
     /// The apps Settings offers: the names of the running apps exactly as
     /// macOS reports them, which is also the name the client reports as the

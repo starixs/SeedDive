@@ -615,3 +615,110 @@ def test_cli_update_and_remove_line_plain_and_json(cli):
     code, out, _ = cli("--json", "remove-line", "--", "Mail", "0")
     got = json.loads(out)
     assert code == 0 and got["ok"] and got["apps"] == {}
+
+
+@pytest.mark.parametrize("operation", ["update", "remove-line", "remove"])
+@pytest.mark.parametrize("last", ["Third", "Second"])
+def test_notes_guard_refuses_a_shifted_list_even_with_duplicate_lines(store, cli, operation, last):
+    from freefall.app_notes import notes_version
+
+    lines = ["First", "Second", last]
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(json.dumps({"apps": {"Mail": lines}}), encoding="utf-8")
+    previous = notes_version(lines)
+    AppNotes(store.path).remove_line("mail.app", 0)
+    saved = store.path.read_bytes()
+    args = {"update": ("1", "Edited"), "remove-line": ("1",), "remove": ()}[operation]
+    code, out, _ = cli("--json", operation, "--if-version", previous, "--", "Mail", *args)
+    got = json.loads(out)
+    assert code == 1 and not got["ok"] and "changed" in got["error"]
+    assert got["apps"] == {"Mail": ["Second", last]}
+    assert store.path.read_bytes() == saved
+
+
+def test_notes_guard_uses_exact_ordered_utf8_for_one_app(store, cli):
+    import hashlib
+
+    from freefall.app_notes import notes_version
+
+    lines = ["Café", "邮件"]
+    for line in lines:
+        store.add("Mail", line)
+    initial = hashlib.sha256("Café\n邮件".encode("utf-8")).hexdigest()
+    assert notes_version(lines) == initial
+    store.add("Other", "Untouched")
+    assert cli("update", "--if-version", initial, "--", "mail.exe", "0", "Cafe\u0301")[0] == 0
+    assert cli("remove-line", "--if-version", initial, "--", "Mail", "0")[0] == 2
+    current = notes_version(["Cafe\u0301", "邮件"])
+    assert cli("remove-line", "--if-version", current, "--", "Mail", "0")[0] == 0
+    code, out, _ = cli("--json", "remove", "--if-version", notes_version(["邮件"]), "--", "Mail")
+    assert code == 0 and json.loads(out)["apps"] == {"Other": ["Untouched"]}
+
+
+@pytest.mark.parametrize("invalid", ["", "a" * 63, "b" * 65, "A" * 64, "g" * 64])
+def test_notes_guard_rejects_invalid_versions_without_echoing_them(store, cli, invalid):
+    store.add("Mail", "Example")
+    code, out, _ = cli("--json", "remove", "--if-version", invalid, "--", "Mail")
+    got = json.loads(out)
+    assert code == 1 and not got["ok"] and "invalid" in got["error"]
+    assert not invalid or invalid not in got["error"]
+    assert got["apps"] == {"Mail": ["Example"]}
+
+
+def test_notes_conflict_is_distinct_from_invalid_input(store):
+    from freefall.app_notes import AppNotesConflict, notes_version
+
+    store.add("Mail", "First")
+    previous = notes_version(["First"])
+    store.add("Mail", "Second")
+    before = store.path.read_bytes()
+    with pytest.raises(AppNotesConflict):
+        store.update_line("Mail", 0, "Changed", if_version=previous)
+    with pytest.raises(AppNotesConflict):
+        store.remove_line("Mail", 0, if_version=previous)
+    with pytest.raises(AppNotesConflict):
+        store.remove("Mail", if_version=previous)
+    with pytest.raises(AppNotesError) as invalid:
+        store.remove("Mail", if_version="invalid")
+    assert invalid.type is AppNotesError
+    assert store.path.read_bytes() == before
+
+
+def test_notes_preserve_filtered_rows_and_only_mutate_visible_targets(store, cli):
+    from freefall.app_notes import notes_version
+
+    hidden = "每周五下班之前请把本周的项目进展归档到2026年工作文件夹"
+    other = ["Other", hidden, "Unchanged"]
+    raw = {"Mail": [hidden, "First", hidden, "Second"], "Calendar": other}
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(json.dumps({"apps": raw}), encoding="utf-8")
+
+    def saved():
+        return json.loads(store.path.read_text(encoding="utf-8"))["apps"]
+
+    assert store.for_app("Mail") == ("Mail", ["First", "Second"])
+    version = notes_version(["First", "Second"])
+    code, out, _ = cli("--json", "update", "--if-version", version, "--", "mail.app", "1", "Revised")
+    assert code == 0 and hidden not in json.dumps(json.loads(out), ensure_ascii=False)
+    assert saved() == {"Mail": [hidden, "First", hidden, "Revised"], "Calendar": other}
+    assert store.remove_line("Mail", 0) == ("Mail", ["Revised"])
+    assert store.remove_line("Mail", 0) == ("Mail", [])
+    assert saved() == {"Mail": [hidden, hidden], "Calendar": other}
+    assert store.for_app("Mail") is None and store.all() == {"Calendar": ["Other", "Unchanged"]}
+    assert store.add("mail.exe", "Visible") == ("Mail", ["Visible"])
+    assert saved()["Mail"] == [hidden, hidden, "Visible"]
+    assert store.remove("Mail", if_version=notes_version(["Visible"])) == "Mail"
+    assert saved() == {"Calendar": other}
+
+
+def test_notes_refuse_ambiguous_names_and_uncovering_capped_rows(store):
+    from freefall.app_notes import AppNotesConflict, notes_version
+
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [str(i) for i in range(MAX_LINES + 1)]
+    for apps in ({"Mail": lines, "mail.app": lines}, {"Mail": lines}):
+        store.path.write_text(json.dumps({"apps": apps}), encoding="utf-8")
+        before = store.path.read_bytes()
+        with pytest.raises(AppNotesConflict):
+            store.remove_line("Mail", 0, if_version=notes_version(lines[:MAX_LINES]))
+        assert store.path.read_bytes() == before
