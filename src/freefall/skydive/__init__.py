@@ -33,12 +33,14 @@ from .vision import (
     ROI_CROP_FRACTION,
     ROI_CROP_TOKEN_BUDGET,
     ClickCalibration,
+    PixelDiffTracker,
     ScaledFrame,
     TileDiffDetector,
     check_roi_mutation,
     compute_roi_crop_box,
     decode_tile_grid_rgb,
     ensure_realtime_image_cap,
+    frame_diff_tiles,
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
     logical_to_norm,
@@ -47,6 +49,7 @@ from .vision import (
     remap_dsl_command_from_crop,
     rgb_grid_to_luma,
     scale_frame,
+    validate_diff_tiles,
 )
 
 __all__ = [
@@ -61,6 +64,7 @@ __all__ = [
     "FlywheelRecorder",
     "INSPECT_REALTIME_TOKEN_BUDGET",
     "INSPECT_TOKEN_BUDGET",
+    "PixelDiffTracker",
     "QwenRealtimeASR",
     "REALTIME_MAX_IMAGE_BYTES",
     "ROI_CROP_FRACTION",
@@ -77,6 +81,7 @@ __all__ = [
     "compute_roi_crop_box",
     "decode_tile_grid_rgb",
     "ensure_realtime_image_cap",
+    "frame_diff_tiles",
     "frame_tile_grid_luma",
     "frame_tile_grid_rgb",
     "is_filler_transcript",
@@ -92,4 +97,5 @@ __all__ = [
     "scale_frame",
     "seal_local_bytes",
     "synthesize_mandarin_pcm",
+    "validate_diff_tiles",
 ]

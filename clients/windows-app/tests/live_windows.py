@@ -25,7 +25,7 @@ class LiveTests(unittest.TestCase):
         t.record.assert_called_with("live_watchdog")
         result = t.finish("SD verified\nSD live_limit\nSD terminal done\n", 0)
         self.assertTrue(result["limit"])
-        self.assertIn("5 分钟", result["text"])
+        self.assertIn("设定时限", result["text"])
         with self.assertRaisesRegex(bridge.Failure, "拒绝"):
             t.finish("SD verified\nSD refused\nSD live_limit\nSD terminal done\n", 0)
         t.live_id = None

@@ -485,17 +485,22 @@ def check_custom_base_url(provider, raw_url):
     return url.rstrip("/")
 
 
-def _catalog_base_url(provider, custom_base_url=None):
+def _catalog_url(provider, custom_base_url=None):
     base = custom_base_url
     if not base:
         if provider == "bailian":
             base = BAILIAN_DEFAULT_BASE_URL
         else:
             base = DEFAULT_BASE_URLS.get(provider, "")
-    base = base.strip().rstrip("/")
-    if base.lower().endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
+    base = base.strip()
+    if not base:
+        return ""
+    # Only the path identifies the endpoint. Gateway query values can also end in slashes.
+    parts = urlsplit(base)
+    path = parts.path.rstrip("/")
+    if path.lower().endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")].rstrip("/")
+    return parts._replace(path=path + "/models").geturl()
 
 
 def _catalog_headers(provider, key):
@@ -546,14 +551,14 @@ def check_catalog(provider, key, *, model=None, base_url=None):
     else:
         key = None
     custom_url = check_custom_base_url(provider, base_url)
-    target_base = _catalog_base_url(provider, custom_url)
-    if not target_base:
+    catalog_url = _catalog_url(provider, custom_url)
+    if not catalog_url:
         raise Failure(f"请先填写 {label} 的接口地址。")
     target_model = (model or "").strip() or default_spec.split(":", 1)[1]
-    is_loopback = _is_loopback(urlsplit(target_base).hostname)
+    is_loopback = _is_loopback(urlsplit(catalog_url).hostname)
     try:
         with httpx.Client(trust_env=not is_loopback, follow_redirects=False, timeout=12) as client:
-            resp = client.get(target_base + "/models", headers=_catalog_headers(provider, key))
+            resp = client.get(catalog_url, headers=_catalog_headers(provider, key))
         status = resp.status_code
         if status != 200:
             code = ""
@@ -682,7 +687,9 @@ def problem(message, provider="raixis"):
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
-        if re.search(r"\bArk HTTP (403|404)\b", message):
+        if re.search(r"\bArk HTTP 404\b", message):
+            return "方舟请求失败（404）。请在「模型与语音」核对模型或推理接入点 ID、接口地址和账号权限。"
+        if re.search(r"\bArk HTTP 403\b", message):
             return "请检查方舟模型或推理接入点是否可用，以及账号的模型权限。"
         return "方舟请求未完成，请检查网络、接口地址和模型服务。"
     if provider in DIRECT:
@@ -1085,7 +1092,7 @@ class Task:
         state = "timeout" if expired else terminal(output, code)
         if self.live_id and "SD live_limit" in output.splitlines() and state == "done":
             self.record("live_limit")
-            return dict(text="本次通话已满 5 分钟，已停止共享。请核对最后一步。", limit=True)
+            return dict(text="本次通话已达到设定时限，已停止共享。请核对最后一步。", limit=True)
         if self.live_id and self.live_ended_cleanly and state in ("pipe", "done"):
             self.record("live_muted_done")
             return dict(text="\n".join(self.answers) or "已暂停聆听，停止语音和画面共享。", muted=True)
@@ -1826,7 +1833,6 @@ class Task:
             STARDIVE_SPEAKER="off",
             STARDIVE_GATEWAY_MIC="1" if self.live_id and self.provider == "raixis" else "0",
             STARDIVE_TIMELINE="1",
-            STARDIVE_FILTER_MIC="1" if self.live_id else "0",
             STARDIVE_SPEECH_LANGUAGE=speech_language(req),
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
@@ -1849,10 +1855,12 @@ class Task:
                 env[f"FREEFALL_{self.provider.upper().replace('-', '_')}_BASE_URL"] = base_url
                 env["FREEFALL_APP_BASE_URLS"] = self.provider
         if self.live_id and self.provider == "raixis":
+            from freefall.audio.speaker_profile import default_windows_profile_path
+
             speaker = req.get("speaker", "session")
             if speaker not in ("off", "session", "saved"):
                 raise Failure("请重新选择说话人校验模式。")
-            if speaker == "saved" and not (Path.home() / ".stardive" / "speaker-cam-v1.bin").is_file():
+            if speaker == "saved" and not default_windows_profile_path().is_file():
                 raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
             env["STARDIVE_SPEAKER"] = speaker
             if req.get("speech") == "local-live":
@@ -1968,11 +1976,14 @@ class Task:
                     expired.set()
                     self.client.kill()
 
-            timer = threading.Timer(345 if self.live_id else 220, expire)
+            # Continuous live sessions no longer impose a 5-minute total-duration cutoff;
+            # idle silence is handled by auto-pausing listening in the UI (matching macOS).
+            timer = None if self.live_id else threading.Timer(220, expire)
             startup = threading.Timer(25, self.expire_live_start) if self.live_id else None
             if startup:
                 startup.start()
-            timer.start()
+            if timer:
+                timer.start()
             try:
                 lines_out = []
                 for raw in self.client.stdout:
@@ -1986,7 +1997,8 @@ class Task:
             finally:
                 if startup:
                     startup.cancel()
-                timer.cancel()
+                if timer:
+                    timer.cancel()
             self.live_ready = False
             self.service.kill()
             reader.join(timeout=1)
@@ -2080,8 +2092,6 @@ def run(req, extra=b""):
         except OSError:
             raise Failure("模型文件读写失败，请检查磁盘空间和文件权限。") from None
     if op == "speaker":
-        from freefall.audio.windows_speaker import enroll, profile_path
-
         try:
             action = req.get("action")
             if action == "enroll":
@@ -2089,48 +2099,38 @@ def run(req, extra=b""):
                 if not isinstance(audio, str) or len(audio) > 960000:
                     raise ValueError
                 pcm_bytes = base64.b64decode(audio, validate=True)
-                enroll(pcm_bytes)
+                _enroll_voice_profile(pcm_bytes, enabled=True)
             elif action == "remove":
-                profile_path().unlink(missing_ok=True)
+                _delete_voice_profile()
             elif action != "read":
                 raise ValueError
-            return dict(saved=profile_path().is_file())
+            return dict(saved=_voice_profile_status()["enrolled"])
+        except Failure:
+            raise
         except (OSError, ValueError, RuntimeError):
-            raise Failure("声纹操作失败。录入时请单独连续说话至少 3 秒，并检查本机模型。") from None
+            raise Failure("声纹操作失败。录入时请单独连续说话至少 4 秒，并检查本机模型。") from None
     if op == "voice_profile":
-        from freefall.audio.windows_frontend import AudioError, profile
-        from freefall.audio.windows_speaker import enroll as speaker_enroll
-        from freefall.audio.windows_speaker import profile_path as speaker_profile_path
-
         try:
             action = req.get("action")
             raw = req.get("pcm", "")
             if not isinstance(raw, str) or len(raw) > 960000:
-                raise AudioError("声纹录音长度无效。")
+                raise Failure("声纹录音长度无效。")
             pcm_bytes = base64.b64decode(raw, validate=True) if raw else b""
+            if action == "status":
+                return _voice_profile_status()
+            if action == "prepare":
+                _ensure_windows_voice_models()
+                return _voice_profile_status()
             if action == "enroll":
-                # Unify 10-second enrollment across single-shot and continuous speech:
-                # always prepare local models on demand if needed, then write both templates.
-                try:
-                    profile("prepare")
-                except Exception:
-                    pass
-                result = profile("enroll", pcm_bytes, req.get("enabled"))
-                try:
-                    speaker_enroll(pcm_bytes)
-                except Exception:
-                    pass
-                if req.get("enabled") is True and result.get("enrolled"):
-                    result = profile("toggle", b"", True)
-                result["speakerSaved"] = speaker_profile_path().is_file()
-                return result
+                enabled = True if req.get("enabled") is None else bool(req.get("enabled"))
+                return _enroll_voice_profile(pcm_bytes, enabled=enabled)
+            if action == "toggle":
+                return _toggle_voice_profile(bool(req.get("enabled")))
             if action == "delete":
-                speaker_profile_path().unlink(missing_ok=True)
-            result = profile(action, pcm_bytes, req.get("enabled"))
-            result["speakerSaved"] = speaker_profile_path().is_file()
-            return result
-        except AudioError as exc:
-            raise Failure(str(exc)) from None
+                return _delete_voice_profile()
+            raise Failure("未知声纹操作。")
+        except Failure:
+            raise
         except Exception:
             raise Failure("无法准备本地声纹，请检查网络、模型及本机存储权限。") from None
     if op in KEY_OPS:
@@ -2673,7 +2673,7 @@ def validate_feedback_qr_url(raw):
     if port not in (None, 443):
         return None
     host_raw = parsed.hostname
-    netloc_host = (parsed.netloc.split(":", 1)[0] if parsed.netloc else "")
+    netloc_host = parsed.netloc.split(":", 1)[0] if parsed.netloc else ""
     if not host_raw or "%" in netloc_host:
         return None
     stripped = host_raw[:-1] if host_raw.endswith(".") else host_raw
@@ -2682,7 +2682,10 @@ def validate_feedback_qr_url(raw):
     host = stripped.lower()
     labels = host.split(".")
     if not labels or any(
-        not lb or lb.startswith("-") or lb.endswith("-") or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
+        not lb
+        or lb.startswith("-")
+        or lb.endswith("-")
+        or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
         for lb in labels
     ):
         return None
@@ -2791,6 +2794,104 @@ def fetch_feedback_qr(req, *, cache_path=None, fetcher=None):
     return dict(ok=True, source="bundled", dataUrl="")
 
 
+def _voice_profile_store():
+    from freefall.audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore
+
+    return SpeakerProfileStore(DpapiProfileBackend())
+
+
+def _voice_profile_status():
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import SpeakerProfileError, has_legacy_windows_profile
+
+    store = _voice_profile_store()
+    try:
+        record = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    except SpeakerProfileError:
+        return dict(enrolled=False, enabled=False, broken=True, migrated=False)
+    if record is not None:
+        return dict(enrolled=True, enabled=bool(record.enabled), broken=False, migrated=False)
+    return dict(enrolled=False, enabled=False, broken=False, migrated=has_legacy_windows_profile())
+
+
+def _ensure_windows_voice_models():
+    from freefall.audio import speaker_embedding as speaker
+
+    root = speaker.default_speaker_models_root()
+    if speaker.firered_dir(root) is not None:
+        names = (speaker.SPEAKER,)
+    else:
+        names = (speaker.SPEAKER, speaker.FIRERED, speaker.CMVN)
+    try:
+        speaker.prepare_models(root, names=names)
+    except speaker.SpeakerModelUnavailableError:
+        raise Failure("声纹模型下载或校验失败，请检查网络后重试。") from None
+    return root
+
+
+def _enroll_voice_profile(pcm_bytes: bytes, *, enabled: bool = True):
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import cleanup_legacy_windows_profiles
+    from freefall.live.base import resample_pcm16
+
+    if not 4 * 48000 <= len(pcm_bytes) <= 15 * 48000 or len(pcm_bytes) % 2:
+        raise Failure("声纹录音长度无效，请独自连续朗读 10 秒。")
+    root = _ensure_windows_voice_models()
+    pcm16k = resample_pcm16(pcm_bytes, 24000, 16000)
+    try:
+        vector = speaker.SpeakerEncoder(root).enroll_16k(pcm16k)
+    except ValueError:
+        raise Failure("未录到足够清晰的人声，请保持安静环境独自朗读 10 秒。") from None
+    except speaker.SpeakerModelUnavailableError:
+        raise Failure("本机声纹模型未就绪，请检查安装环境或重新准备模型。") from None
+    store = _voice_profile_store()
+    store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=bool(enabled))
+    cleanup_legacy_windows_profiles()
+    return _voice_profile_status()
+
+
+def _toggle_voice_profile(enabled: bool):
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import SpeakerProfileError
+
+    store = _voice_profile_store()
+    try:
+        store.set_enabled(bool(enabled), expected_model_sha256=speaker.MODEL_SHA256)
+    except SpeakerProfileError:
+        raise Failure("请先录制个人声纹后再开启过滤。") from None
+    return _voice_profile_status()
+
+
+def _delete_voice_profile():
+    from freefall.audio.speaker_profile import cleanup_legacy_windows_profiles
+
+    _voice_profile_store().delete()
+    cleanup_legacy_windows_profiles()
+    return _voice_profile_status()
+
+
+def filter_voice_pcm(pcm: bytes) -> bytes:
+    """Filter single-shot 24 kHz PCM16 audio with strict FireRedVAD + optional ERes2NetV2 owner check."""
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import SpeakerProfileError, WindowsVoiceFilter
+
+    store = _voice_profile_store()
+    try:
+        profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    except SpeakerProfileError:
+        raise Failure("本机声纹无法读取，请前往「设置 → 语音」删除并重新录制。") from None
+    encoder = None
+    if profile is not None and profile.enabled:
+        root = speaker.default_speaker_models_root()
+        if not speaker.models_ready(root):
+            raise Failure("本机个人声纹模型未就绪，请前往「设置 → 语音」修复或关闭个人声纹。")
+        encoder = speaker.SpeakerEncoder(root)
+    try:
+        return WindowsVoiceFilter(profile=profile, encoder=encoder).process(pcm)
+    except SpeakerProfileError as exc:
+        raise Failure(str(exc)) from None
+
+
 def speech_language(req):
     code = req.get("speechLanguage")
     return code if code in ("zh", "yue", "en", "ja", "ko") else ""
@@ -2804,12 +2905,12 @@ def transcribe_voice(req, timeline):
     pcm = base64.b64decode(req["pcm"], validate=True)
     if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
         raise Failure("录音太短或声音太轻，请重试。")
-    from freefall.audio.windows_frontend import Microphone
-
     try:
         timeline.add("filter_start")
-        pcm = Microphone().process(pcm)
+        pcm = filter_voice_pcm(pcm)
         timeline.add("filter_end")
+    except Failure:
+        raise
     except Exception:
         raise Failure("本机语音过滤不可用，请检查模型与声纹设置。") from None
     if not pcm:

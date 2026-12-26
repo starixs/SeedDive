@@ -5,4 +5,4 @@ The desktop agent uses the StarDive client and Python service. Select Doubao
 client, plugins and existing local configurations can keep using the same API.
 """
 
-__version__ = "0.0.24"
+__version__ = "0.0.25"

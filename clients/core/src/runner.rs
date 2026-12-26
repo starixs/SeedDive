@@ -268,6 +268,17 @@ impl RunHooks {
     }
 }
 
+fn parse_live_max_duration(raw: Option<&str>) -> Option<Duration> {
+    let secs = raw?.trim().parse::<u64>().ok()?;
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// Optional total limit for CLI and resident sessions. Idle pause is a separate UI setting.
+pub fn live_max_duration() -> Option<Duration> {
+    let raw = std::env::var("STARDIVE_LIVE_MAX_SECONDS").ok();
+    parse_live_max_duration(raw.as_deref())
+}
+
 /// Connect, send one request, answer the brain until the task ends or time is up.
 /// A timeout or a task the brain stopped is an error; its lines are dropped
 /// (the binaries use [`run_with_output`], which prints them first).
@@ -403,12 +414,13 @@ pub fn run_with_output(
         Some(text) if desktop && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") => {
             c.start_seed_live(text)?;
             let start = Instant::now();
+            let live_max = live_max_duration();
             let mut last = start;
             let mut pacer = FramePacer::default();
             pacer.note_sent(start, c.last_frame_captured_at());
             let mut action_armed_at: Option<Instant> = None;
             let mut last_sample = start;
-            while start.elapsed() < Duration::from_secs(300) {
+            while live_max.is_none_or(|limit| start.elapsed() < limit) {
                 c.poll_user()?;
                 if c.stopped() {
                     break;
@@ -531,7 +543,7 @@ pub fn run_with_output(
                     }
                 }
             }
-            if !c.stopped() && start.elapsed() >= Duration::from_secs(300) {
+            if !c.stopped() && live_max.is_some_and(|limit| start.elapsed() >= limit) {
                 println!("SD live_limit");
             }
             c.stop_seed_live()
@@ -1970,5 +1982,14 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn parse_live_max_duration_defaults_unlimited_and_accepts_explicit_override() {
+        assert_eq!(parse_live_max_duration(None), None);
+        assert_eq!(parse_live_max_duration(Some("")), None);
+        assert_eq!(parse_live_max_duration(Some("0")), None);
+        assert_eq!(parse_live_max_duration(Some("invalid")), None);
+        assert_eq!(parse_live_max_duration(Some("600")), Some(Duration::from_secs(600)));
     }
 }

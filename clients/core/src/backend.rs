@@ -258,6 +258,11 @@ pub trait Input {
         Err("stale_target".into())
     }
 
+    /// Can activate an installed display name and recheck its foreground window.
+    fn supports_open_app(&self) -> bool {
+        false
+    }
+
     /// Only called for an owner-authorized full-display Drive session.
     /// Success requires a verified foreground window, never just a launch receipt.
     fn open_app(&mut self, _name: &str) -> Result<(), String> {
@@ -324,6 +329,28 @@ pub trait Overlay {
     /// Render one validated annotation (`region` is `[x, y, w, h]` in display pixels,
     /// `frame` is `[w, h]` of the source screenshot if known).
     fn draw(&mut self, ink: &InkDraw, region: [f64; 4], frame: Option<[u32; 2]>);
+    /// Begin a native pointer / glass-cursor / click-dot motion animation
+    /// targeting `(x, y)` in `frame` coordinates mapped onto physical `region`.
+    /// When `live` is true (foreground Drive), the overlay tracks real OS cursor
+    /// motion rather than animating speculatively.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_pointer(
+        &mut self,
+        _serial: u64,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+        _x: f64,
+        _y: f64,
+        _verb: &str,
+        _live: bool,
+    ) {
+    }
+    /// Conclude an active pointer motion animation; displays a click arrival
+    /// ripple only when `ok` is true for click/double verbs and the landing check
+    /// passes.
+    fn finish_pointer(&mut self, _serial: u64, _ok: bool, _verb: &str) {}
+    /// Clear any active pointer indicator without waiting for fade-out.
+    fn clear_pointer(&mut self) {}
     /// Clear all active annotations (e.g. on interrupt or `shape == "clear"`).
     fn clear(&mut self);
 }

@@ -16,7 +16,23 @@
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::winlist;
+#[cfg(feature = "client-core")]
+use crate::winlist::exe_matches;
+
+#[cfg(not(feature = "client-core"))]
+fn exe_matches(image_path: &str, name: &str) -> bool {
+    let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+    let stem = file
+        .strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file);
+    let want = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    let want = want
+        .strip_suffix(".exe")
+        .or_else(|| want.strip_suffix(".EXE"))
+        .unwrap_or(want);
+    !want.is_empty() && stem.eq_ignore_ascii_case(want)
+}
 
 struct SingleFlightState<T> {
     cached: Option<(Instant, T)>,
@@ -267,7 +283,7 @@ pub fn classify_process(
     }
     // 1. Identity tier: process executable name/stem, package AUMID, PE version metadata,
     //    or system-level http\UserChoice default browser.
-    if winlist::exe_matches(image_path, query) {
+    if exe_matches(image_path, query) {
         return Some(MatchTier::Identity);
     }
     if package_app_id.is_some_and(|id| exact_eq(id, &q)) {
@@ -280,7 +296,7 @@ pub fn classify_process(
     }
     if is_default_browser_query(query)
         && let Some(browser) = default_browser
-        && (same_app_image(&browser.exe_path, image_path) || winlist::exe_matches(image_path, &browser.exe_stem))
+        && (same_app_image(&browser.exe_path, image_path) || exe_matches(image_path, &browser.exe_stem))
     {
         return Some(MatchTier::Identity);
     }
@@ -300,7 +316,7 @@ pub fn classify_process(
             return Some(MatchTier::Localized);
         }
         if let Some(stem) = &entry.exe_stem
-            && winlist::exe_matches(image_path, stem)
+            && exe_matches(image_path, stem)
         {
             return Some(MatchTier::Localized);
         }
@@ -385,6 +401,20 @@ fn unique_lookup(targets: Vec<ResolvedTarget>) -> CatalogLookup {
         1 => CatalogLookup::Found(unique.remove(0).1),
         _ => CatalogLookup::Ambiguous,
     }
+}
+
+/// Native foreground open accepts only the installed display label, never
+/// an executable stem, package id, or default-browser alias.
+#[cfg(any(windows, test))]
+pub(crate) fn lookup_display_name(query: &str, catalog: &[CatalogEntry]) -> CatalogLookup {
+    let q = normalize_exact(query);
+    unique_lookup(
+        catalog
+            .iter()
+            .filter(|entry| exact_eq(&entry.display_name, &q))
+            .filter_map(entry_target)
+            .collect(),
+    )
 }
 
 /// Resolve a query against the dynamic `shell:AppsFolder` catalog and system
@@ -516,6 +546,32 @@ mod tests {
                 aumid: Some("Example.SampleNotes_8wekyb3d8bbwe!App".into()),
             },
         ]
+    }
+
+    #[test]
+    fn native_open_requires_one_exact_installed_display_name() {
+        let mut entries = sample_catalog();
+        assert!(matches!(
+            lookup_display_name("样例聊天", &entries),
+            CatalogLookup::Found(ResolvedTarget::Desktop(_))
+        ));
+        assert!(matches!(
+            lookup_display_name("样例记事", &entries),
+            CatalogLookup::Found(ResolvedTarget::Packaged(_))
+        ));
+        for invalid in [
+            "SampleChat",
+            "SampleChat.exe",
+            "browser",
+            "Example.SampleNotes_8wekyb3d8bbwe!App",
+            "样例聊天 --flag",
+            r"C:\Apps\SampleChat\SampleChat.exe",
+            "https://example.org",
+        ] {
+            assert_eq!(lookup_display_name(invalid, &entries), CatalogLookup::NotFound);
+        }
+        entries[1].display_name = "样例聊天".into();
+        assert_eq!(lookup_display_name("样例聊天", &entries), CatalogLookup::Ambiguous);
     }
 
     fn sample_browser() -> DefaultBrowser {
