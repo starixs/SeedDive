@@ -230,7 +230,18 @@ def test_action_specific_reply_must_agree_with_the_prompt(reply):
 
 @pytest.mark.parametrize(
     "response",
-    ["click 200 300\nconfirm_deny", "click 200 300\nconfirm_allow", "confirm_deny\nconfirm_allow", "confirm_deny"],
+    [
+        "click 200 300\nconfirm_deny",
+        "click 200 300\nconfirm_allow",
+        "confirm_deny\nconfirm_allow",
+        "confirm_deny",
+        "confirm_allow extra\nclick 200 300",
+        ">confirm_deny\nclick 200 300",
+        "click 200 300\nCONFIRM_ALLOW!!!",
+        "confirm_deny now\nclick 200 300",
+        "confirm_allow.\nclick 200 300",
+        "confirm_allow\\nfoo\nclick 200 300",
+    ],
 )
 def test_no_line_in_a_mixed_confirmation_can_act(response):
     async def run():

@@ -323,6 +323,10 @@ def _ambiguous_confirmation(
 ) -> bool:
     decisions = [e.verb for e in events if e.kind == "ready" and e.verb in ("confirm_allow", "confirm_deny")]
     if not decisions:
+        # A malformed decision can be dropped by the DSL parser while
+        # adjacent commands still parse. Reject the entire mixed response.
+        if re.search(r"confirm[\s_-]*(?:allow|deny)", response, re.I):
+            return True
         # A clear answer to the displayed question never authorizes the
         # model to substitute an ordinary action. A genuinely new user
         # instruction still goes through ordinary review without a token.
