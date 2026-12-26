@@ -22,6 +22,7 @@ pub struct FakeCapture {
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
     pub pending: Rc<RefCell<bool>>,
+    pub stops: Rc<RefCell<u32>>,
 }
 
 impl FakeCapture {
@@ -38,6 +39,7 @@ impl FakeCapture {
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
             pending: Rc::new(RefCell::new(false)),
+            stops: Rc::new(RefCell::new(0)),
         }
     }
 }
@@ -78,6 +80,10 @@ impl Capture for FakeCapture {
     }
     fn has_pending_frame(&mut self) -> bool {
         *self.pending.borrow()
+    }
+    fn stop_capture(&mut self) {
+        *self.stops.borrow_mut() += 1;
+        *self.pending.borrow_mut() = false;
     }
 }
 
@@ -187,6 +193,7 @@ impl ProcessProbe for FakeProbe {
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
     pub pending: Rc<RefCell<bool>>,
+    pub stops: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -217,6 +224,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
         pending: capture.pending.clone(),
+        stops: capture.stops.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),

@@ -829,6 +829,12 @@ impl WinCapture {
         })
     }
 
+    /// Bind an embedded desktop session to the monitor selected by the user.
+    pub(super) fn bind_display(&mut self, spec: &str) -> Result<(), String> {
+        self.pinned = Some(pin_display(&self.monitors, spec)?);
+        Ok(())
+    }
+
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(err("interop"))
     }
@@ -1299,6 +1305,13 @@ impl Capture for WinCapture {
         self.sent_tiles = SentTiles::default();
     }
 
+    fn stop_capture(&mut self) {
+        self.streams.clear();
+        self.reset_sampling();
+        self.last_encoded_bgra = None;
+        self.roi_frames.clear();
+    }
+
     fn supports_tile_grid(&self) -> bool {
         true
     }
@@ -1308,6 +1321,33 @@ impl Capture for WinCapture {
         // Keep the existing local damage hint used by the planner's replan watch.
         wire.changed_rect = self.last_tile.as_ref()?.changed_rect;
         Some(wire)
+    }
+
+    fn review_stamp(&mut self, display: u32, point: Option<(i32, i32)>) -> Option<Vec<u8>> {
+        let (mut stamp, (x, y)) = super::review::focus(point)?;
+        let monitor = self.monitors.get(display.checked_sub(1)? as usize)?;
+        let stream = self.streams.get_mut(&-(display as isize))?;
+        stream.try_poll_fresh(&self.d3d, Instant::now()).ok()?;
+        let image = &stream.last.as_ref()?.image;
+        if !same_extent(monitor.rect, image.width, image.height) {
+            return None;
+        }
+        let [l, t, r, b] = monitor.rect;
+        if !(l..r).contains(&x) || !(t..b).contains(&y) {
+            return None;
+        }
+        let patch = frame::crop(image, [l as f64, t as f64], [x as f64 - 32., y as f64 - 32., 64., 64.]).ok()?;
+        stamp.extend(patch.data);
+        Some(stamp)
+    }
+
+    fn copy_region(&mut self, seq: u32, rect: [u32; 4]) -> Result<(), String> {
+        let (_, image) = self
+            .roi_frames
+            .iter()
+            .find(|(s, _)| *s == seq)
+            .ok_or("no_frame_mapping")?;
+        super::clipboard::copy(image, rect)
     }
 
     fn record_sent_frame(&mut self, seq: u32) {
@@ -1466,6 +1506,24 @@ mod tests {
         assert!(same_extent(bounds, 1920, 1080));
         assert!(!same_extent(bounds, 1536, 864));
         assert!(!same_extent([0, 0, -1920, 1080], 1920, 1080));
+    }
+
+    #[test]
+    fn desktop_selection_uses_capture_index_and_requires_matching_handle_and_bounds() {
+        let primary = Monitor {
+            handle: HMONITOR(65537usize as *mut _),
+            rect: [0, 0, 1920, 1080],
+        };
+        let secondary = Monitor {
+            handle: HMONITOR(65539usize as *mut _),
+            rect: [-1280, 0, 0, 720],
+        };
+        let monitors = [primary, secondary];
+        let key = "65539,-1280,0,0,720";
+        assert_eq!(pin_display(&monitors, key).unwrap().0, 2);
+        assert!(pin_display(&monitors, "65537,-1280,0,0,720").is_err());
+        assert!(pin_display(&monitors, "65539,-1280,0,0,800").is_err());
+        assert!(pin_display(&[primary], key).is_err());
     }
 
     #[test]

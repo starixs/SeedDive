@@ -14,6 +14,8 @@ private final class FakeAudioBackend: AudioInputBackend {
     var removeTapCount = 0
     var startError: Error?
     var onStop: (() -> Void)?
+    var onStart: (() -> Void)?
+    var onFormatRead: (() -> Void)?
     var onDiscardPendingCapture: (() -> Void)?
     var tapHandler: ((AVAudioPCMBuffer) -> Void)?
     var onConfigurationChange: (() -> Void)?
@@ -27,11 +29,15 @@ private final class FakeAudioBackend: AudioInputBackend {
     func requestAccess() {}
     func hasInputDevice(_ deviceID: UInt32?) -> Bool { hasDevice }
     func selectDevice(_ deviceID: UInt32?) { selectedDevices.append(deviceID) }
-    func tapFormat() -> AVAudioFormat { currentFormat }
+    func tapFormat() -> AVAudioFormat {
+        onFormatRead?()
+        return currentFormat
+    }
     func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
         tapHandler = handler
     }
     func start() throws {
+        onStart?()
         startCount += 1
         if let startError { throw startError }
     }
@@ -173,73 +179,46 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         mic.stop()
     }
 
-    @Test(arguments: [false, true])
-    func guardedRetryOutlivesItsTornDownListener(lateNotification: Bool) throws {
+    @Test(arguments: [false, true], [false, true])
+    func deferredDriftDoesNotRestartAReplacementOrCancelItsRecovery(rebuild: Bool, newerChange: Bool) throws {
         let backend = FakeAudioBackend()
         let mic = MicStreamer(backend: backend)
-        var work: [DispatchWorkItem] = []
-        mic.scheduleRecovery = { _, item in work.append(item) }
-        var failures = 0
-        mic.onFailure = { _ in failures += 1 }
-        try mic.start()
+        var scheduled: [DispatchWorkItem] = []
+        mic.scheduleRecovery = { _, work in scheduled.append(work) }
+        if rebuild { try mic.start() }
         defer { mic.stop() }
 
-        var current = true
-        backend.onStop = { current = false } // Removing the old HAL listeners invalidates their token.
-        backend.hasDevice = false
-        backend.onGuardedConfigurationChange?({ current })
-        try #require(work.count == 1)
-        work.removeFirst().perform()
-        #expect(!current && !mic.running && mic.wantRunning)
-        try #require(work.count == 1)
-        let retry = work.removeFirst()
-        if lateNotification {
-            backend.onGuardedConfigurationChange?({ current })
-            #expect(work.isEmpty && !retry.isCancelled)
+        let next = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        var replaceBeforeDebounce = false
+        backend.onStart = { [weak backend] in
+            guard let backend else { return }
+            backend.onStart = nil
+            backend.currentFormat = next
+            backend.onConfigurationChange?()
+            backend.onFormatRead = { replaceBeforeDebounce = true }
         }
-        backend.hasDevice = true
-        retry.perform()
-        #expect(mic.running && mic.wantRunning && backend.startCount == 2)
-        #expect(failures == 0)
-    }
+        // The pending route check has completed. Interleave a user's restart
+        // before the old follow-up can enter the debounce decision.
+        var replacements = 0
+        mic.clockNow = { [weak backend, weak mic] in
+            if replaceBeforeDebounce, let mic, let backend {
+                replaceBeforeDebounce = false
+                backend.onFormatRead = nil
+                mic.stop()
+                do { try mic.start() } catch { Issue.record("Replacement failed to start") }
+                replacements += 1
+                if newerChange { backend.onConfigurationChange?() }
+            }
+            return 100
+        }
+        if rebuild { mic.handleConfigurationChange() } else { try mic.start() }
 
-    @Test func guardedRouteFailureFinishesAtTheRetryLimit() throws {
-        let backend = FakeAudioBackend()
-        let mic = MicStreamer(backend: backend)
-        var work: [DispatchWorkItem] = []
-        mic.scheduleRecovery = { _, item in work.append(item) }
-        mic.maxRouteChangeRetries = 1
-        var failures: [MicStreamer.StartError] = []
-        mic.onFailure = { if let e = $0 as? MicStreamer.StartError { failures.append(e) } }
-        try mic.start()
-        defer { mic.stop() }
-
-        var current = true
-        backend.onStop = { current = false }
-        backend.hasDevice = false
-        backend.onGuardedConfigurationChange?({ current })
-        try #require(work.count == 1)
-        work.removeFirst().perform()
-        try #require(work.count == 1)
-        let retry = work.removeFirst()
-        retry.perform()
-        #expect(failures == [.noInputDevice] && work.isEmpty)
-        #expect(!mic.running && !mic.wantRunning && mic.lastFailure as? MicStreamer.StartError == .noInputDevice)
-    }
-
-    @Test func guardedListenerExpiringDuringDebounceLeavesRecordingIntact() throws {
-        let backend = FakeAudioBackend()
-        let mic = MicStreamer(backend: backend)
-        var pending: DispatchWorkItem?
-        mic.scheduleRecovery = { _, item in pending = item }
-        try mic.start()
-        defer { mic.stop() }
-        var current = true
-        backend.onGuardedConfigurationChange?({ current && mic.running })
-        current = false
-        let first = try #require(pending)
-        first.perform()
-        #expect(mic.running && backend.startCount == 1 && backend.stopCount == 0)
+        #expect(replacements == 1 && mic.running && mic.wantRunning)
+        #expect(scheduled.count == (newerChange ? 1 : 0))
+        #expect(!scheduled.contains { $0.isCancelled })
+        let before = backend.startCount
+        scheduled.forEach { $0.perform() }
+        #expect(backend.startCount == before + (newerChange ? 1 : 0))
     }
 
     @Test func selectionFailureWithDevicePresentReportsUnavailable() {
@@ -276,7 +255,6 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
 
         let oldFrames = [Float](repeating: 0.5, count: 480)
         let newFrames = [Float](repeating: -0.25, count: 480)
-        let oldEpoch = try #require(context.currentDiscardEpochNonBlocking())
         let gate = DispatchSemaphore(value: 0)
         let inQueue = DispatchSemaphore(value: 0)
         captureQueue.async {
@@ -291,17 +269,19 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         }
         #expect(enqueuedOld)
 
-        // Discard advances the epoch before waiting for the capture queue.
-        // Keep that queue blocked until the old slot is actually stale.
+        // Start discardPendingAudio() on another thread and wait until discardPending()
+        // advances the discard epoch before releasing captureQueue to drain stale slots.
+        let epochBefore = try #require(context.currentDiscardEpochNonBlocking())
         let discarded = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             mic.discardPendingAudio()
             discarded.signal()
         }
+        // A contended nonblocking read returns nil, not proof of invalidation.
         let deadline = DispatchTime.now() + 2
         var invalidated = false
         while DispatchTime.now() < deadline {
-            if let epoch = context.currentDiscardEpochNonBlocking(), epoch != oldEpoch {
+            if let epoch = context.currentDiscardEpochNonBlocking(), epoch != epochBefore {
                 invalidated = true
                 break
             }
