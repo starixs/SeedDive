@@ -579,6 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                       keyEquivalent: "")
                 back.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: nil)
                 back.target = u
+                back.isEnabled = u.menuEnabled
                 m.addItem(back)
             }
             m.addItem(.separator())
