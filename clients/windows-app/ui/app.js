@@ -1966,6 +1966,7 @@ function island(){
       box.replaceChildren?.();
     }
     pill.classList?.toggle("has-choices",false);
+    syncSurfaceVisibility();
   }
   function showChoices(options,{liveStream=""}={}){
     clearChoices();
@@ -2001,10 +2002,12 @@ function island(){
     clearTimeout(collapse);
     pill.dataset.reply="true";
     pill.classList?.toggle("has-choices",true);
+    syncSurfaceVisibility();
     return true;
   }
   let activeConfirmId="", confirmTick=null;
   const surfaceSlot=$("surfaceSlot");
+  const surfaceView=globalThis.StarDiveSurface?.createView(document);
   const islandSurfaceStore=globalThis.StarDiveSurface?globalThis.StarDiveSurface.createStore({
     onAction(payload){
       Promise.resolve(invoke("ui_action",{
@@ -2018,24 +2021,30 @@ function island(){
       Promise.resolve(invoke("answer_insert",{text})).catch(()=>{});
     },
     onChange(){renderIslandSurface();},
+    onTick:surfaceView.tick,
   }):null;
+  // A pending decision owns the second row. Keep the card in the store so
+  // dismissing the prompt restores its latest data and remaining time.
+  function syncSurfaceVisibility(){
+    if(!surfaceSlot||!islandSurfaceStore?.ephemeral)return;
+    const covered=!!activeConfirmId||choicesActive;
+    if(surfaceSlot.hidden!==covered)renderIslandSurface();
+  }
   function renderIslandSurface(){
     if(!surfaceSlot||!islandSurfaceStore)return;
+    surfaceView.reset();
     const entry=islandSurfaceStore.ephemeral;
     surfaceSlot.replaceChildren();
-    if(!entry){
+    if(!entry||activeConfirmId||choicesActive){
       surfaceSlot.hidden=true;
       pill.classList?.toggle("has-surface",false);
       Promise.resolve(invoke("island_resize",{height:82})).catch(()=>{});
       return;
     }
-    clearChoices();
-    surfaceSlot.appendChild(globalThis.StarDiveSurface.renderEntryDom(document,entry,islandSurfaceStore,{compact:false}));
+    surfaceSlot.appendChild(globalThis.StarDiveSurface.renderEntryDom(document,entry,islandSurfaceStore,{compact:false,view:surfaceView}));
     surfaceSlot.hidden=false;
-    clearTimeout(collapse);
-    pill.dataset.reply="true";
     pill.classList?.toggle("has-surface",true);
-    requestAnimationFrame?.(()=>{
+    surfaceView.layout(()=>{
       const h=Math.max(150,Math.min(350,Math.ceil(pill.scrollHeight)+14));
       Promise.resolve(invoke("island_resize",{height:h})).catch(()=>{});
     });
@@ -2047,6 +2056,7 @@ function island(){
     const bar=$("confirmBar");
     if(bar){bar.hidden=true;bar.replaceChildren?.();}
     pill.classList?.toggle("has-confirm",false);
+    syncSurfaceVisibility();
   }
   function showConfirm(m){
     const id=String(m?.confirmId||"").trim();
@@ -2088,6 +2098,7 @@ function island(){
     clearTimeout(collapse);
     pill.dataset.reply="true";
     pill.classList?.toggle("has-confirm",true);
+    syncSurfaceVisibility();
     say("确认敏感操作",summary);
     confirmTick=setInterval(()=>{
       left-=1;
@@ -2633,9 +2644,7 @@ function island(){
   });
   listen("confirm_request",({payload:m})=>showConfirm(m));
   listen("confirm_dismiss",({payload:m})=>clearConfirm(String(m?.confirmId||"")));
-  listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
-  listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
-  listen("ui_surface_escape",()=>{islandSurfaceStore?.handleEscapeStop();});
+  surfaceView?.connect(islandSurfaceStore,listen);
   listen("cancel",()=>{
     generation++;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     live?.close();
