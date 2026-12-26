@@ -1121,16 +1121,30 @@ function settings(){
     $("noteApp").disabled=$("noteText").disabled=true;
     noteButton();
   }
-  async function notesAction(action,app,text,index){
+  async function notesAction(action,app,text,index,version){
     const n=++noteVersion,chosen=$("noteApp").value;
     $("noteApp").disabled=$("noteText").disabled=true;
     noteButton();
     for(const b of $("noteList").querySelectorAll("button"))b.disabled=true;
     try{
       const payload={action,app,text};
-      if(typeof index==="number")payload.index=index;
-      const {choices,notes}=await request("notes",payload);
+      if(typeof index==="number"){
+        if(!version)throw Error("无法核对备注版本，请重新打开此页。");
+        payload.index=index;
+        payload.ifVersion=version;
+      }
+      const {choices,notes,versions,conflict}=await request("notes",payload);
       if(n!==noteVersion)return;
+      if(conflict){
+        const status=$("noteStatus"),reload=document.createElement("button");
+        status.textContent=$("noteList").querySelector(".inlineEdit")
+          ?"备注已在别处更改。刷新会丢弃列表中未保存的编辑，请先复制草稿，再刷新并重新选择。"
+          :"备注已在别处更改，请刷新并重新选择。";
+        reload.type="button";reload.className="regular";reload.textContent="刷新备注";
+        reload.onclick=()=>notesAction("read");
+        status.append(reload);
+        return;
+      }
       $("noteStatus").textContent="";
       $("noteApp").replaceChildren(new Option("选择正在运行的应用",""));
       for(const name of choices)$("noteApp").add(new Option(name,name));
@@ -1138,6 +1152,7 @@ function settings(){
       if(action==="add")$("noteText").value="";
       $("noteList").replaceChildren();
       for(const [name,lines] of Object.entries(notes)){
+        const version=versions?.[name];
         lines.forEach((line,idx)=>{
           const row=document.createElement("div"),label=document.createElement("strong"),
             body=document.createElement("span"),edit=document.createElement("button"),
@@ -1154,7 +1169,7 @@ function settings(){
             const save=document.createElement("button"),cancel=document.createElement("button");
             save.type="button";save.textContent="保存";
             cancel.type="button";cancel.textContent="取消";
-            const commit=()=>{const next=input.value.trim();if(next)notesAction("update",name,next,idx);};
+            const commit=()=>{const next=input.value.trim();if(next&&!save.disabled)notesAction("update",name,next,idx,version);};
             save.onclick=commit;
             cancel.onclick=()=>notesAction("read");
             input.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();commit();}else if(ev.key==="Escape")notesAction("read");};
@@ -1165,12 +1180,11 @@ function settings(){
           remove.textContent="删除";
           remove.setAttribute("aria-label","删除这条备注");
           remove.onclick=()=>{
-            if(lines.length===1){
-              if(remove.textContent==="确认移除全部")notesAction("remove",name);
-              else remove.textContent="确认移除全部";
-            }else{
-              notesAction("remove_line",name,undefined,idx);
+            if(lines.length===1&&remove.textContent==="删除"){
+              remove.textContent="确认删除这条";
+              return;
             }
+            notesAction("remove_line",name,undefined,idx,version);
           };
           remove.onblur=()=>{remove.textContent="删除";};
           row.append(label,body,edit,remove);
