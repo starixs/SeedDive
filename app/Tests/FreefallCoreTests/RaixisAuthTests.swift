@@ -295,6 +295,51 @@ import Testing
         #expect(!RaixisAccount.Status.failed("boom").isSignedIn)
         #expect(RaixisAccount.Status.signedIn(profile).isSignedIn)
     }
+
+    @Test func profileParsesTimedCreditsAndOnboardingUnlockSafely() throws {
+        let json = """
+        {
+          "ok": true,
+          "authenticated": true,
+          "email": "new@example.com",
+          "display_name": "NewUser",
+          "credits": 50,
+          "timed_credits": 30,
+          "timed_credits_expires_at": "2027-01-02T00:00:00Z",
+          "onboarding_unlock": {
+            "status": "active",
+            "total_unlockable": 70,
+            "unlocked_credits": 20,
+            "remaining_credits": 50,
+            "unlocked_stage": 1,
+            "total_stages": 4,
+            "active_days": 1,
+            "total_valid_calls": 2,
+            "next_stage": 2,
+            "next_reward_credits": 15,
+            "next_requirement": "再累计 1 个使用日",
+            "expires_at": "2027-01-09T00:00:00Z"
+          }
+        }
+        """
+        let profile = try #require(RaixisAccount.Profile.parse(Data(json.utf8)))
+        #expect(profile.timedCredits == 30)
+        #expect(profile.timedCreditsExpiresAt == "2027-01-02T00:00:00Z")
+        let unlock = try #require(profile.onboardingUnlock)
+        #expect(unlock.isActive)
+        #expect(unlock.totalUnlockable == 70)
+        #expect(unlock.unlockedCredits == 20)
+        #expect(unlock.remainingCredits == 50)
+        #expect(unlock.nextStage == 2)
+        #expect(unlock.nextRewardCredits == 15)
+
+        // Malformed optional unlock fields must never invalidate login.
+        let malformed = Data(#"{"ok":true,"authenticated":true,"credits":10,"timed_credits":"bad","onboarding_unlock":123}"#.utf8)
+        let parsed = try #require(RaixisAccount.Profile.parse(malformed))
+        #expect(parsed.credits == 10)
+        #expect(parsed.timedCredits == 0)
+        #expect(parsed.onboardingUnlock == nil)
+    }
 }
 
 @Test func hostedVoiceRequiresAnExplicitCapabilityAndSeparateConsent() {

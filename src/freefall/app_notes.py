@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 from contextlib import contextmanager
@@ -119,6 +120,30 @@ def _check_app(name: str) -> str:
     return name
 
 
+_SENSITIVE = re.compile(
+    r"password|passwd|passcode|api[\s_-]*key|secret|token|private[\s_-]*key|credential|"
+    r"密码|口令|验证码|密钥|令牌|私钥|助记词|银行卡号|身份证号",
+    re.I,
+)
+_SECRET_PREFIX = re.compile(r"(?:sk-|gh[pousr]_|github_pat_|akia|eyj)[a-z0-9_./+=-]{6,}", re.I)
+
+
+def looks_sensitive(line: str) -> bool:
+    """True when a note contains a password/key keyword or secret-like token."""
+    if _SENSITIVE.search(line) or _SECRET_PREFIX.search(line):
+        return True
+    for word in line.split():
+        core = word.strip(".,:;()[]{}'\"<>，。；：！“”")
+        if (
+            len(core) >= 20
+            and re.fullmatch(r"[\w./+=-]+", core)
+            and any(c.isalpha() for c in core)
+            and any(c.isdigit() for c in core)
+        ):
+            return True
+    return False
+
+
 def _check_line(line: str) -> str:
     if not isinstance(line, str) or not line.strip():
         raise AppNotesError("note is empty")
@@ -127,7 +152,15 @@ def _check_line(line: str) -> str:
         raise AppNotesError("a note is one line of plain text")
     if len(line) > MAX_CHARS:
         raise AppNotesError(f"a note is at most {MAX_CHARS} characters")
+    if looks_sensitive(line):
+        raise AppNotesError("note looks like a password, key, or secret; not saved")
     return line
+
+
+def _check_index(index: int) -> int:
+    if type(index) is not int or index < 0:
+        raise AppNotesError("note index must be a non-negative integer")
+    return index
 
 
 def read_app_table(path: Path) -> dict:
@@ -267,6 +300,39 @@ class AppNotes:
             notes[stored].append(line)
             self._write(notes)
         return stored, notes[stored]
+
+    def update_line(self, app: str, index: int, line: str) -> tuple[str, list[str]]:
+        """Replace one note line for `app` at 0-based `index`."""
+        app, index, line = _check_app(app), _check_index(index), _check_line(line)
+        with self._locked():
+            notes = self._read()
+            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
+            if stored is None:
+                raise AppNotesError(f"no notes for {app}")
+            if index >= len(notes[stored]):
+                raise AppNotesError("note index out of range")
+            if any(i != index and existing == line for i, existing in enumerate(notes[stored])):
+                raise AppNotesError(f"{stored} already has that note")
+            notes[stored][index] = line
+            self._write(notes)
+        return stored, notes[stored]
+
+    def remove_line(self, app: str, index: int) -> tuple[str, list[str]]:
+        """Remove one note line for `app` at 0-based `index`; removes the app when empty."""
+        app, index = _check_app(app), _check_index(index)
+        with self._locked():
+            notes = self._read()
+            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
+            if stored is None:
+                raise AppNotesError(f"no notes for {app}")
+            if index >= len(notes[stored]):
+                raise AppNotesError("note index out of range")
+            notes[stored].pop(index)
+            remaining = list(notes[stored])
+            if not remaining:
+                del notes[stored]
+            self._write(notes)
+        return stored, remaining
 
     def remove(self, app: str) -> str | None:
         """Forget every note for `app`; returns its stored name, or None when

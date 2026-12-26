@@ -141,6 +141,7 @@ def prepare_models(
     progress: Callable[[float], None] | None = None,
     *,
     names: tuple[str, ...] | None = None,
+    on_download: Callable[[str, int, int | None], None] | None = None,
 ) -> None:
     directory = model_dir(root)
     directory.mkdir(parents=True, exist_ok=True)
@@ -160,14 +161,17 @@ def prepare_models(
                     path = Path(tmp) / name
                     sha = hashlib.sha256()
                     with urlopen(url, timeout=30) as response, path.open("wb") as out:
+                        # HTTPResponse.length counts remaining bytes, so snapshot it before reading.
+                        size = getattr(response, "length", None)
                         while chunk := response.read(1 << 20):
                             if out.tell() + len(chunk) > 128 << 20:
                                 raise ValueError("Oversized model")
                             sha.update(chunk)
                             out.write(chunk)
-                            total = getattr(response, "length", None)
-                            if progress and total:
-                                fraction = out.tell() / (out.tell() + total)
+                            if on_download:
+                                on_download(name, out.tell(), size)
+                            if progress and size:
+                                fraction = min(out.tell() / size, 0.999)
                                 progress((index + fraction) / total_models)
                     if sha.hexdigest() == digest:
                         path.replace(directory / name)
