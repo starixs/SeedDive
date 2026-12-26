@@ -16,7 +16,7 @@ from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.redact import error_text, redact_provider_text
 from freefall.skydive.adapters.qwen_realtime import HostedError, QwenRealtimeAdapter, direct_error, hosted_error
 from freefall.skydive.arbiter import BargeInArbiter
-from freefall.skydive.audio_gate import AudioGate
+from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 from freefall.skydive.context import is_checkpoint_resume_phrase
 from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
 from freefall.skydive.lazy_transport import LazyTransport
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
 _DRAIN_WAIT_TIMEOUT_S = 1.5
+_DEFAULT_DUPLEX_MAX_PENDING_BYTES = 4 * 1024 * 1024  # 4 MiB OOM safety cap on LazyTransport backlog
 
 
 @dataclass
@@ -40,7 +41,9 @@ class Speech:
     busy: bool
     early_interrupt: Literal["barge_in", "stop"] | None = None
     blocked: str | None = None
-    eou: EOUController = field(default_factory=EOUController)
+    eou: EOUController = field(
+        default_factory=lambda: EOUController(max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS)
+    )
     released: tuple = ()
     sent: int = 0
     probe: asyncio.Task | None = None
@@ -55,6 +58,7 @@ class Speech:
     sample_end: int = 0
     metrics: dict = field(default_factory=dict)
     close_reason: str = "semantic"
+    awaiting_asr: bool = False
     evaluated: bool = False
     created_mono: float = field(default_factory=time.monotonic)
 
@@ -131,7 +135,7 @@ class QwenDuplex:
         # A custom stream_turn owns the complete request, including its audio.
         self.native_stream = type(agent.adapter).stream_turn is QwenRealtimeAdapter.stream_turn
         self.speaker = speaker
-        self.gate = gate or AudioGate()
+        self.gate = gate or AudioGate(max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS)
         self.calibrate = True
         self.recognizer = recognizer
         self.arbiter = BargeInArbiter()
@@ -145,6 +149,7 @@ class QwenDuplex:
         self.connected = False
         self.disconnect = None
         self.current: Speech | None = None
+        self.finishing: Speech | None = None
         self.active: Speech | None = None
         self.owner: Speech | None = None
         self.authority = None
@@ -153,6 +158,7 @@ class QwenDuplex:
             agent.context,
             hot_tail_s=min(30, max(15, agent.idle_disconnect_s or 30)),
             handshake_timeout_s=5.0,
+            max_pending_bytes=_DEFAULT_DUPLEX_MAX_PENDING_BYTES,
             allowed=self.allowed,
         )
         self.events = asyncio.Queue()
@@ -230,7 +236,7 @@ class QwenDuplex:
             with suppress(Exception):
                 self.gate.reset()
             self.calibrate = True
-            self.reset_candidate("audio_gate_error")
+            self.reset_candidate("audio_gate_error", include_finishing=False)
             a._trace("audio_gate_error", error=type(exc).__name__)
             now = time.monotonic()
             if not a._closed and now - self._last_gate_error_at >= _GATE_ERROR_EMIT_COOLDOWN_S:
@@ -253,23 +259,19 @@ class QwenDuplex:
                     self.calibrate = ts is None
                     if ts is not None:
                         self.gate.clock_offset_s = self.gate.clock() - ts
-                self.reset_candidate(event.kind)
+                self.reset_candidate(event.kind, include_finishing=False)
                 continue
             if event.kind == "open":
-                # A finished segment may still be awaiting local recognition. When personal
-                # speaker lock is active and still verifying the completed utterance, do not
-                # let an unverified short noise cancel it before final verification finishes.
-                if (
-                    self.current
-                    and self.current.eou.state == EOUState.COMMITTED
-                    and not (
-                        self.speaker.state.status in ("collecting", "verifying")
-                        and self.speaker.state.epoch == self.current.key[0]
-                        and self.speaker.state.utterance_id == self.current.key[1]
-                    )
-                ):
-                    self.reset_candidate("superseded")
-                busy = a._busy or not a._queue.empty() or not self.events.empty() or self.current is not None
+                # Do NOT call reset_candidate("superseded") on an already COMMITTED speech:
+                # finish() moves COMMITTED candidates into `self.finishing`, so ambient noise
+                # opening the gate while ASR/speaker-verify is in-flight can never swallow them.
+                busy = (
+                    a._busy
+                    or not a._queue.empty()
+                    or not self.events.empty()
+                    or self.current is not None
+                    or self.finishing is not None
+                )
                 speech = Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy)
                 if busy:
                     self._hold(speech)
@@ -289,19 +291,32 @@ class QwenDuplex:
             if event.kind == "close":
                 metrics = self.gate.last_utterance_metrics() if self.audio_eval else {}
                 self.put("close", (event.reason, metrics))
+                if (
+                    event.reason != "steady"
+                    and self.finishing is not None
+                    and self.finishing.busy
+                    and self.finishing.awaiting_asr
+                    and int(self.finishing.key[1]) != event.utterance_id
+                ):
+                    self._supersede_finishing("superseded")
             else:
                 self.put(event.kind, (event, seq))
         if self.audio_eval:
             self._packets += 1
             if self._packets >= 3000:
-                self._window()
+                self._window(via_events=True)
 
-    def _window(self):
+    def _window(self, *, via_events: bool = False):
         self._packets = 0
         if self.audio_eval:
             data = self.gate.drain_window_metrics()
             if data["frames_total"] or data["shadow_only_opens"] or data["calibrated_only_opens"]:
-                self.audio_eval.write("window", data)
+                if via_events:
+                    self.put("eval", ("window", data))
+                elif hasattr(self.audio_eval, "write_background"):
+                    self.audio_eval.write_background("window", data)
+                else:
+                    self.audio_eval.write("window", data)
 
     def _evaluate(self, c, outcome, reason):
         if not self.audio_eval or c.evaluated:
@@ -316,18 +331,19 @@ class QwenDuplex:
                 extra["speaker_reason"] = spk.reason
             if spk.similarity is not None:
                 extra["speaker_similarity"] = round(float(spk.similarity), 3)
-        self.audio_eval.write(
-            "utterance",
-            dict(
-                c.metrics,
-                utterance_id=int(c.key[1]),
-                duration_ms=len(c.eou.pcm_buf) // 32,
-                voiced_ms=c.eou.voiced_ms,
-                outcome=outcome,
-                close_reason=reason,
-                **extra,
-            ),
+        payload = dict(
+            c.metrics,
+            utterance_id=int(c.key[1]),
+            duration_ms=len(c.eou.pcm_buf) // 32,
+            voiced_ms=c.eou.voiced_ms,
+            outcome=outcome,
+            close_reason=reason,
+            **extra,
         )
+        if hasattr(self.audio_eval, "write_background"):
+            self.audio_eval.write_background("utterance", payload)
+        else:
+            self.audio_eval.write("utterance", payload)
 
     def put(self, kind, value):
         self.events.put_nowait((kind, value))
@@ -336,8 +352,38 @@ class QwenDuplex:
 
     def flush(self):
         if self.gate.state == "open":
+            closed_uid = self.gate.utterance_id
             self.gate.close_utterance()
             self.put("flush", ("flush", self.gate.last_utterance_metrics() if self.audio_eval else {}))
+            if (
+                self.finishing is not None
+                and self.finishing.busy
+                and self.finishing.awaiting_asr
+                and int(self.finishing.key[1]) != closed_uid
+            ):
+                self._supersede_finishing("superseded")
+
+    def _supersede_finishing(self, reason: str = "superseded") -> None:
+        """Retire a COMMITTED busy utterance still stuck in local ASR when a newer utterance finishes."""
+        f, self.finishing = self.finishing, None
+        if f is None:
+            return
+        self._evaluate(f, "discarded", "cancelled")
+        self.agent._skip_speech(f.replay_id, "superseded" if reason == "superseded" else "cancelled")
+        if f.probe and not f.probe.done():
+            f.probe.cancel()
+        if f.preview and not f.preview.done():
+            f.preview.cancel()
+        if f is self.owner:
+            self.retire(reason)
+        self.release(f)
+        if self.worker and not self.worker.done():
+            self.worker.cancel()
+            self.cleanup.add(self.worker)
+            self.worker.add_done_callback(self.cleanup.discard)
+            self.worker = None
+        if not self.events.empty():
+            self.worker = asyncio.create_task(self.process())
 
     def _hold(self, c, *, probe=None):
         uid = int(c.key[1])
@@ -437,7 +483,36 @@ class QwenDuplex:
         task.add_done_callback(self.cleanup.discard)
         return task
 
-    def reset_candidate(self, reason, *, preserve_goal: bool = True):
+    def reset_candidate(self, reason, *, preserve_goal: bool = True, include_finishing: bool = True):
+        if self.finishing is not None and not include_finishing:
+            # Preserve an already-COMMITTED utterance finishing ASR/speaker verify;
+            # only drop any queued events behind it and any unstarted current candidate.
+            while not self.events.empty():
+                kind, value = self.events.get_nowait()
+                self.events.task_done()
+                if kind == "begin":
+                    self.release(value)
+                    if self.audio_eval:
+                        self._evaluate(value, "discarded", "cancelled")
+                elif self.audio_eval and kind == "eval":
+                    ekind, edata = value
+                    if hasattr(self.audio_eval, "write_background"):
+                        self.audio_eval.write_background(ekind, edata)
+                    else:
+                        self.audio_eval.write(ekind, edata)
+            c, self.current = self.current, None
+            if c:
+                self._evaluate(c, "discarded", "cancelled")
+                self.agent._skip_speech(c.replay_id, "superseded" if reason == "superseded" else "cancelled")
+                if c.probe:
+                    c.probe.cancel()
+                if c.preview and not c.preview.done():
+                    c.preview.cancel()
+                if c is self.owner:
+                    self.retire(reason, preserve_goal=preserve_goal)
+                self.release(c)
+            self.release(None)
+            return
         if self.worker and not self.worker.done():
             self.worker.cancel()
             self.cleanup.add(self.worker)
@@ -450,15 +525,25 @@ class QwenDuplex:
                 self.events.task_done()
                 if kind == "begin":
                     self._evaluate(value, "discarded", "cancelled")
+                elif kind == "eval":
+                    ekind, edata = value
+                    if hasattr(self.audio_eval, "write_background"):
+                        self.audio_eval.write_background(ekind, edata)
+                    else:
+                        self.audio_eval.write(ekind, edata)
         self.events = asyncio.Queue()
         c, self.current = self.current, None
-        if c:
-            self._evaluate(c, "discarded", "cancelled")
-            self.agent._skip_speech(c.replay_id, "superseded" if reason == "superseded" else "cancelled")
-        if c and c.probe:
-            c.probe.cancel()
-        if c and c is self.owner:
-            self.retire(reason, preserve_goal=preserve_goal)
+        f, self.finishing = self.finishing, None
+        for cand in (c, f):
+            if cand:
+                self._evaluate(cand, "discarded", "cancelled")
+                self.agent._skip_speech(cand.replay_id, "superseded" if reason == "superseded" else "cancelled")
+                if cand.probe:
+                    cand.probe.cancel()
+                if cand.preview and not cand.preview.done():
+                    cand.preview.cancel()
+                if cand is self.owner:
+                    self.retire(reason, preserve_goal=preserve_goal)
         for owner in self.holds.values():
             owner.cancel()
         self.holds.clear()
@@ -468,7 +553,7 @@ class QwenDuplex:
         self.gate.reset()
         self.calibrate = True
         previous = self.wire_epoch
-        self.reset_candidate("reset", preserve_goal=preserve_goal)
+        self.reset_candidate("reset", preserve_goal=preserve_goal, include_finishing=True)
         self.epoch += 1
         self.rebind = takeover
         if not takeover:
@@ -479,19 +564,29 @@ class QwenDuplex:
     async def close(self):
         if self.audio_eval:
             self.gate.close_intervals()
-        self._window()
+        self._window(via_events=False)
         self.reset()
         await asyncio.gather(*self.cleanup, return_exceptions=True)
         await self.transport.close()
         if self.draining:
             await asyncio.gather(self.draining, return_exceptions=True)
+        if self.audio_eval and hasattr(self.audio_eval, "aclose"):
+            await self.audio_eval.aclose()
 
     async def process(self):
         queue = self.events
-        while queue is self.events and not queue.empty():
+        my_worker = asyncio.current_task()
+        while queue is self.events and self.worker is my_worker and not queue.empty():
             kind, value = queue.get_nowait()
             try:
-                if kind == "begin":
+                if kind == "eval":
+                    if self.audio_eval:
+                        ekind, edata = value
+                        if hasattr(self.audio_eval, "write_async"):
+                            await self.audio_eval.write_async(ekind, edata)
+                        else:
+                            self.audio_eval.write(ekind, edata)
+                elif kind == "begin":
                     if value.early_interrupt:
                         # A prior segment can have queued its turn since feed().
                         self.agent._discard_queued_turns("superseded")
@@ -540,8 +635,9 @@ class QwenDuplex:
                     err=type(exc).__name__,
                     **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
                 )
-                if self.current:
-                    await self.discard(self.current, "audio_error")
+                target = self.current or self.finishing
+                if target is not None:
+                    await self.discard(target, "audio_error")
                 message = hosted_error(exc) if self.agent._hosted else direct_error(exc)
                 await self.agent._emit_reply(message, text_input=False)
                 self.report_dial_failure(exc)
@@ -574,15 +670,20 @@ class QwenDuplex:
                 speaker_reason=spk_reason,
                 **({"speaker_similarity": spk_sim} if spk_sim is not None else {}),
             )
-        if self.current is not c:
+        if self.current is not c and self.finishing is not c:
             return
         skip_reason = reason if reason in ("frame_held", "sharing_disabled", "scope_changed") else "cancelled"
         self.agent._skip_speech(c.replay_id, skip_reason)
         if c.probe:
             c.probe.cancel()
+        if c.preview and not c.preview.done():
+            c.preview.cancel()
         if self.gate.utterance_id == int(c.key[1]):
             self.gate.close_utterance()
-        self.current = None
+        if self.current is c:
+            self.current = None
+        if self.finishing is c:
+            self.finishing = None
         self.release(c)
         if self.owner is c or (not c.busy and self.owner is None):
             await self.retire(reason)
@@ -728,14 +829,6 @@ class QwenDuplex:
         ):
             return
         c.frame = frame
-        scaled = scale_frame(
-            frame.jpeg,
-            frame_ts=frame.t,
-            seq=frame.seq,
-            tier="cruise",
-            budget_tokens=a.cruise_budget,
-            max_bytes=REALTIME_MAX_IMAGE_BYTES,
-        )
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
@@ -745,6 +838,15 @@ class QwenDuplex:
                 outputs.append(delta)
 
         async def predict():
+            scaled = await a._run_vision(
+                scale_frame,
+                frame.jpeg,
+                frame_ts=frame.t,
+                seq=frame.seq,
+                tier="cruise",
+                budget_tokens=a.cruise_budget,
+                max_bytes=REALTIME_MAX_IMAGE_BYTES,
+            )
             await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
             return outputs
 
@@ -757,96 +859,113 @@ class QwenDuplex:
             self.gate.close_utterance()
         if c.eou.state != EOUState.COMMITTED:
             c.released = c.eou.commit().released_actions
-        pcm = bytes(c.eou.pcm_buf)
-        self.record_voice(c, pcm)
-        paused_resume_eligible = bool(
-            a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
-        )
-        if c.probe:
-            wait_s = (
-                ARBITER_PROBE_WAIT_S
-                if (c.busy or self.rebind or paused_resume_eligible or self.speaker.state.status == "collecting")
-                else IDLE_PROBE_WAIT_S
-            )
-            c.transcript = await _await_probe_bounded(c.probe, wait_s)
-        elif (
-            c.busy
-            or self.rebind
-            or self.speaker.state.status == "collecting"
-            or (paused_resume_eligible and (self.recognizer is not None or self.has_bundled_speech()))
-        ):
-            c.transcript = await self.transcribe(pcm, timeout_s=ARBITER_PROBE_WAIT_S)
-        if self.current is not c:  # A cancelled recognizer may still return text.
-            return
-        text = c.transcript or ""
-        fast = self.speaker.check_fast_stop(*c.key, text, duration_s=c.eou.voiced_ms / 1000) == "fast_stop"
-        if not fast:
-            if await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True) == "cancel_to_closed":
-                await self.discard(c, "speaker_rejected")
-                return
-            if self.current is not c:
-                return
-            # Snapshot the immutable verdict, retaining profile revocation checks
-            # even when begin_utterance replaces the candidate on the live lock.
-            c.permit = copy(self.speaker)
-            if not c.authorized():
-                await self.discard(c, "speaker_rejected")
-                return
-            if reason := a._authority_block_reason(c.authority) or c.blocked:
-                await self.discard(c, reason)
-                if (not c.busy or c.early_interrupt) and reason != "cancelled":
-                    await a._reject_blocked(reason)
-                return
-        self._evaluate(c, "finished", c.close_reason)
-        decision = self._decide(c, text)
-        if fast or decision.clear_mailbox:
-            had_pending_confirm = a._pending_confirm is not None
-            a._skip_speech(c.replay_id, "cancelled")
-            self.current = None
-            self.epoch += 1
-            self.mailbox.clear_stale(self.epoch)
-            if c.early_interrupt != "stop":
-                a._interrupt_for_voice(stop=True)
-            if had_pending_confirm:
-                await a._emit_reply("已取消该操作。", text_input=False)
-            await a.s.label("Listening")
-            await self.retire("abort", preserve_goal=False)
-        elif c.transcript is not None and decision.branch == "absorb":
-            a._skip_speech(c.replay_id, "filler")
-            self.current = None
-            if c.sent:
-                await self.retire("absorb")
-            if decision.observer_reply_hint:
-                self.release(c)
-                await self.observer.progress(a.stats["commands_dispatched"])
-        else:
-            resume_phrase = is_checkpoint_resume_phrase(text)
-            resume = self.rebind and resume_phrase
-            resume_paused = paused_resume_eligible and resume_phrase
-            if self.rebind:
-                if resume:
-                    self.mailbox.rebind_after_nack(self.frame_ts(), self.epoch)
-                else:
-                    self.mailbox.clear_stale(self.epoch)
-                self.rebind = False
-            # Unknown speech needs upstream ASR. Cancel before releasing the
-            # dispatch hold, but only after the speaker and scope checks above.
-            c.steering = decision.force_steering or resume or resume_paused
-            if not c.early_interrupt and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
-                self.keep_live_connection = c.steering and decision.keep_live_connection
-                a._interrupt_for_voice()
-            if decision.enqueue_mailbox:
-                self.mailbox.enqueue(
-                    PendingSpeech(decision.anchor, text, pcm, decision.slot_key, "follow_up", speech=c)
-                )
-                a._queue.put_nowait(("mailbox", None))
-            else:
-                a._queue.put_nowait(("duplex", c))
-            if resume or (c.steering and decision.cancel_inflight_step):
-                a._queue.put_nowait(("mailbox", None))
+        # Move COMMITTED speech out of `self.current` into the dedicated finalizing slot
+        # so an ambient-noise "open" cannot overwrite or cancel it while ASR/speaker-verify runs.
         if self.current is c:
             self.current = None
-        self.release(c)
+        self.finishing = c
+        try:
+            pcm = bytes(c.eou.pcm_buf)
+            self.record_voice(c, pcm)
+            paused_resume_eligible = bool(
+                a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
+            )
+            if c.probe:
+                wait_s = (
+                    ARBITER_PROBE_WAIT_S
+                    if (c.busy or self.rebind or paused_resume_eligible or self.speaker.state.status == "collecting")
+                    else IDLE_PROBE_WAIT_S
+                )
+                c.awaiting_asr = True
+                try:
+                    c.transcript = await _await_probe_bounded(c.probe, wait_s)
+                finally:
+                    c.awaiting_asr = False
+            elif (
+                c.busy
+                or self.rebind
+                or self.speaker.state.status == "collecting"
+                or (paused_resume_eligible and (self.recognizer is not None or self.has_bundled_speech()))
+            ):
+                c.awaiting_asr = True
+                try:
+                    c.transcript = await self.transcribe(pcm, timeout_s=ARBITER_PROBE_WAIT_S)
+                finally:
+                    c.awaiting_asr = False
+            if self.finishing is not c:  # Cancelled during recognition.
+                return
+            text = c.transcript or ""
+            fast = self.speaker.check_fast_stop(*c.key, text, duration_s=c.eou.voiced_ms / 1000) == "fast_stop"
+            if not fast:
+                if await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True) == "cancel_to_closed":
+                    await self.discard(c, "speaker_rejected")
+                    return
+                if self.finishing is not c:
+                    return
+                # Snapshot the immutable verdict, retaining profile revocation checks
+                # even when begin_utterance replaces the candidate on the live lock.
+                c.permit = copy(self.speaker)
+                if not c.authorized():
+                    await self.discard(c, "speaker_rejected")
+                    return
+                if reason := a._authority_block_reason(c.authority) or c.blocked:
+                    await self.discard(c, reason)
+                    if (not c.busy or c.early_interrupt) and reason != "cancelled":
+                        await a._reject_blocked(reason)
+                    return
+            self._evaluate(c, "finished", c.close_reason)
+            decision = self._decide(c, text)
+            if fast or decision.clear_mailbox:
+                had_pending_confirm = a._pending_confirm is not None
+                a._skip_speech(c.replay_id, "cancelled")
+                self.finishing = None
+                self.epoch += 1
+                self.mailbox.clear_stale(self.epoch)
+                if c.early_interrupt != "stop":
+                    a._interrupt_for_voice(stop=True)
+                if had_pending_confirm:
+                    await a._emit_reply("已取消该操作。", text_input=False)
+                await a.s.label("Listening")
+                await self.retire("abort", preserve_goal=False)
+            elif c.transcript is not None and decision.branch == "absorb":
+                a._skip_speech(c.replay_id, "filler")
+                self.finishing = None
+                if c.sent:
+                    await self.retire("absorb")
+                if decision.observer_reply_hint:
+                    self.release(c)
+                    await self.observer.progress(a.stats["commands_dispatched"])
+            else:
+                resume_phrase = is_checkpoint_resume_phrase(text)
+                resume = self.rebind and resume_phrase
+                resume_paused = paused_resume_eligible and resume_phrase
+                if self.rebind:
+                    if resume:
+                        self.mailbox.rebind_after_nack(self.frame_ts(), self.epoch)
+                    else:
+                        self.mailbox.clear_stale(self.epoch)
+                    self.rebind = False
+                # Unknown speech needs upstream ASR. Cancel before releasing the
+                # dispatch hold, but only after the speaker and scope checks above.
+                c.steering = decision.force_steering or resume or resume_paused
+                if not c.early_interrupt and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
+                    self.keep_live_connection = c.steering and decision.keep_live_connection
+                    a._interrupt_for_voice()
+                if decision.enqueue_mailbox:
+                    self.mailbox.enqueue(
+                        PendingSpeech(decision.anchor, text, pcm, decision.slot_key, "follow_up", speech=c)
+                    )
+                    a._queue.put_nowait(("mailbox", None))
+                else:
+                    a._queue.put_nowait(("duplex", c))
+                if resume or (c.steering and decision.cancel_inflight_step):
+                    a._queue.put_nowait(("mailbox", None))
+        finally:
+            if self.finishing is c:
+                self.finishing = None
+            if self.current is c:
+                self.current = None
+            self.release(c)
 
     async def prepare_preview(self):
         # Resolve speculation before binding the execution step to its frame.
@@ -929,7 +1048,16 @@ class QwenDuplex:
         epoch = self.wire_epoch
         uid = int(c.key[1]) if c else 0
         if pcm and not (c and c.sent):
-            await self.transport.send(epoch, uid, 0, pcm)
+            chunk_size = 65_536  # 64 KiB (~2s @ 16kHz PCM16), even-aligned for streaming backpressure
+            try:
+                for off in range(0, len(pcm), chunk_size):
+                    part = pcm[off : off + chunk_size]
+                    if off > 0:
+                        await self.transport.wait_capacity(epoch, uid, len(part))
+                    await self.transport.send(epoch, uid, off // 2, part)
+            except BufferError:
+                await self.retire("audio_backlog")
+                raise
         queue: asyncio.Queue[str | None] = asyncio.Queue()
 
         def deliver(delta):

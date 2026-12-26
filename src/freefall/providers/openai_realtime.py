@@ -7,14 +7,40 @@ import os
 import re
 import ssl
 from dataclasses import asdict
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import certifi
-from websockets.asyncio.client import connect
 
-from ..config import ws_proxy
-from .base import ProviderError, StreamTiming
-from .openai_responses import image_part
+from freefall.config import _is_loopback, ws_proxy
+from freefall.providers._http import WS_SEND_TIMEOUT_S, no_redirect_ws_connect as connect, ws_send_bounded
+from freefall.providers.base import ProviderError, StreamTiming
+from freefall.providers.openai_responses import image_part
+
+
+def _validated_ws_url(base_url: str, model: str) -> str:
+    try:
+        parts = urlsplit(base_url)
+        host = parts.hostname
+        _ = parts.port
+    except ValueError:
+        raise ProviderError("OpenAI Realtime base URL is not a valid URL") from None
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ProviderError("OpenAI Realtime base URL must not contain credentials")
+    if not host:
+        raise ProviderError("OpenAI Realtime base URL must include a hostname")
+    if parts.query or parts.fragment:
+        raise ProviderError("OpenAI Realtime base URL must not contain query or fragment")
+    scheme = parts.scheme.lower()
+    if scheme in ("https", "wss"):
+        ws_scheme = "wss"
+    elif scheme in ("http", "ws") and _is_loopback(host):
+        ws_scheme = "ws"
+    else:
+        raise ProviderError(
+            f"OpenAI Realtime base URL must use https:// or wss:// for non-loopback host {host!r}"
+        )
+    path = parts.path.rstrip("/") + "/realtime"
+    return urlunsplit((ws_scheme, parts.netloc, path, urlencode({"model": model}), ""))
 
 
 class OpenAIRealtime:
@@ -39,17 +65,18 @@ class OpenAIRealtime:
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
         if not isinstance(key, str) or not key.strip():
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
-        url = self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
+        url = _validated_ws_url(self.base_url, self.model)
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
         async with connect(
             url,
-            ssl=ssl.create_default_context(cafile=certifi.where()),
+            ssl=ssl_ctx,
             additional_headers={"Authorization": f"Bearer {key}"},
             proxy=ws_proxy(url),
         ) as ws:
             self.timing.mark_headers()
 
             async def send(kind, **fields):
-                await ws.send(json.dumps({"type": kind, **fields}))
+                await ws_send_bounded(ws, json.dumps({"type": kind, **fields}), timeout_s=WS_SEND_TIMEOUT_S)
 
             session = {
                 "type": "realtime",

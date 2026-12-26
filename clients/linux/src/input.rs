@@ -78,6 +78,36 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
     Ok(out)
 }
 
+/// Private-mode Drive boundary check (aligned with Windows `keys::require_on_target`):
+/// pointer targets must hit the bound target window, and key/text input requires
+/// the bound target window to have keyboard focus. Standalone releases stay allowed.
+pub fn require_on_target(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    on_target: &dyn Fn(f64, f64) -> bool,
+    keys_on_target: bool,
+) -> Result<(), String> {
+    let mut at = cursor;
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => {
+                at = (*x, *y);
+                if !on_target(*x, *y) {
+                    return Err("off_target_window".into());
+                }
+            }
+            PlannedEvent::MouseDown { .. } | PlannedEvent::Scroll { .. } if !on_target(at.0, at.1) => {
+                return Err("off_target_window".into());
+            }
+            PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } if !keys_on_target => {
+                return Err("off_target_window: the target app is not in front".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); pointer and keys need drive mode";
 
 /// Background input on Linux: acts on elements only via AT-SPI. Drive mode gets a real backend.
@@ -190,5 +220,77 @@ mod tests {
         let r = i.post(&[PlannedEvent::MouseMove { x: 1.0, y: 1.0 }], Mode::Background, None);
         assert_eq!(r, Err(BACKGROUND_REFUSAL.into()));
         assert!(i.post(&[], Mode::Drive, None).is_err());
+    }
+
+    #[test]
+    fn require_on_target_blocks_off_target_clicks_scrolls_and_unfocused_keys() {
+        let inside = |x: f64, y: f64| (10.0..=100.0).contains(&x) && (10.0..=100.0).contains(&y);
+        // In-target click succeeds even if focus was elsewhere (click will focus target).
+        let click_in = [
+            PlannedEvent::MouseMove { x: 50.0, y: 50.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert!(require_on_target(&click_in, (0.0, 0.0), &inside, false).is_ok());
+
+        // Occluded or off-target click/move is refused.
+        let click_out = [
+            PlannedEvent::MouseMove { x: 200.0, y: 50.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert_eq!(
+            require_on_target(&click_out, (50.0, 50.0), &inside, true),
+            Err("off_target_window".into())
+        );
+
+        // Scroll without preceding move uses current cursor.
+        assert_eq!(
+            require_on_target(&[PlannedEvent::Scroll { dx: 0, dy: -3 }], (200.0, 50.0), &inside, true),
+            Err("off_target_window".into())
+        );
+
+        // Keys / Unicode require focused target window.
+        assert!(
+            require_on_target(
+                &[PlannedEvent::KeyDown { key: "a".into() }],
+                (50.0, 50.0),
+                &inside,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            require_on_target(
+                &[PlannedEvent::Unicode { text: "hi".into() }],
+                (50.0, 50.0),
+                &inside,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            require_on_target(
+                &[PlannedEvent::Unicode { text: "hi".into() }],
+                (50.0, 50.0),
+                &inside,
+                true
+            )
+            .is_ok()
+        );
+
+        // Releases are never blocked so held keys/buttons can always be let go.
+        assert!(
+            require_on_target(
+                &[
+                    PlannedEvent::MouseUp { button: Button::Left },
+                    PlannedEvent::KeyUp { key: "ctrl".into() },
+                ],
+                (200.0, 200.0),
+                &inside,
+                false
+            )
+            .is_ok()
+        );
     }
 }

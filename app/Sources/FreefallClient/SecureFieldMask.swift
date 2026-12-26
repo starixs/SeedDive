@@ -664,20 +664,60 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
+    /// Bounded LRU cache for remembered web-page AX elements so capacity pressure
+    /// evicts only the single oldest entry instead of wiping all active pages.
+    struct PageLRU<Value> {
+        let capacity: Int
+        private var storage: [Int: Value] = [:]
+        private var order: [Int] = []  // oldest at index 0, most recently used at end
+
+        init(capacity: Int = 16) {
+            self.capacity = max(1, capacity)
+        }
+
+        var count: Int { storage.count }
+
+        mutating func put(_ id: Int, value: Value) {
+            if storage[id] != nil {
+                storage[id] = value
+                touch(id)
+                return
+            }
+            if storage.count >= capacity, let oldest = order.first {
+                order.removeFirst()
+                storage.removeValue(forKey: oldest)
+            }
+            storage[id] = value
+            order.append(id)
+        }
+
+        mutating func get(_ id: Int) -> Value? {
+            guard let value = storage[id] else { return nil }
+            touch(id)
+            return value
+        }
+
+        private mutating func touch(_ id: Int) {
+            if let idx = order.firstIndex(of: id) {
+                order.remove(at: idx)
+            }
+            order.append(id)
+        }
+    }
+
     // The pages the probe could not see into, for `checkPage` by identity.
     private static let pagesLock = NSLock()
-    nonisolated(unsafe) private static var pages: [Int: AXUIElement] = [:]
+    nonisolated(unsafe) private static var pages = PageLRU<AXUIElement>(capacity: 16)
 
     static func rememberPage(_ page: AXUIElement) {
         pagesLock.lock()
         defer { pagesLock.unlock() }
-        if pages.count >= 16 { pages.removeAll() }
-        pages[identity(page)] = page
+        pages.put(identity(page), value: page)
     }
 
     static func checkRememberedPage(_ id: Int) -> PageCheck {
         pagesLock.lock()
-        let page = pages[id]
+        let page = pages.get(id)
         pagesLock.unlock()
         guard let page else { return .failed }
         return checkPage(page, liveAX)

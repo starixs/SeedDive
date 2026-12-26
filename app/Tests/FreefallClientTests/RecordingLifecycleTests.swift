@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -273,37 +274,167 @@ import Testing
         #expect(caught?.userInfo["NSExceptionName"] as? String == "com.apple.coreaudio.avfaudio")
     }
 
-    @Test func engineBackendResetsOnStopAndRestoresSystemDefaultDevice() {
-        var events: [String] = []
+    @Test func coreAudioBackendResolvesDevicesFiltersRouteChangesAndBuildsFormats() throws {
         var channelsByDevice: [UInt32: Int] = [49: 1, 75: 2]
-        let backend = AVAudioEngineInputBackend(
+        var aliveByDevice: [UInt32: Bool] = [49: true, 75: true]
+        var rateByDevice: [UInt32: Double] = [49: 16_000, 75: 48_000]
+        var defaultDevice: UInt32? = 49
+
+        // Explicit microphone pins to that device and ignores unrelated default changes.
+        let explicit = CoreAudioInputBackend.resolveDevice(
+            preferred: 75,
             inputChannels: { channelsByDevice[$0] ?? 0 },
-            defaultDeviceID: { 49 },
-            applyDevice: { events.append("apply:\($0)") },
-            stopEngine: { events.append("stop") },
-            resetEngine: { events.append("reset") }
+            defaultDeviceID: { defaultDevice }
         )
+        #expect(explicit == .resolved(deviceID: 75, followingDefault: false))
 
-        // Select an explicit microphone.
-        backend.selectDevice(75)
-        #expect(events == ["reset", "apply:75"])
-        events.removeAll()
+        defaultDevice = 99
+        #expect(!CoreAudioInputBackend.shouldRebuild(
+            change: .defaultInputChanged,
+            boundDeviceID: 75, followingDefault: false,
+            boundSampleRate: 48_000, boundChannels: 2,
+            isAlive: { aliveByDevice[$0] ?? false },
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            nominalSampleRate: { rateByDevice[$0] },
+            defaultDeviceID: { defaultDevice }
+        ))
 
-        // Stopping must reset the engine after stopping so stale AUHAL state is cleared.
-        backend.stop()
-        #expect(events == ["stop", "reset"])
-        events.removeAll()
+        // Sample rate change or unplug on the pinned device triggers a rebuild.
+        rateByDevice[75] = 44_100
+        #expect(CoreAudioInputBackend.shouldRebuild(
+            change: .sampleRateChanged,
+            boundDeviceID: 75, followingDefault: false,
+            boundSampleRate: 48_000, boundChannels: 2,
+            isAlive: { aliveByDevice[$0] ?? false },
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            nominalSampleRate: { rateByDevice[$0] },
+            defaultDeviceID: { defaultDevice }
+        ))
 
-        // Switching back to system default (nil) resets and explicitly restores device 49.
-        backend.selectDevice(nil)
-        #expect(events == ["reset", "apply:49"])
-        events.removeAll()
+        aliveByDevice[75] = false
+        #expect(CoreAudioInputBackend.shouldRebuild(
+            change: .deviceAliveChanged,
+            boundDeviceID: 75, followingDefault: false,
+            boundSampleRate: 48_000, boundChannels: 2,
+            isAlive: { aliveByDevice[$0] ?? false },
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            nominalSampleRate: { rateByDevice[$0] },
+            defaultDeviceID: { defaultDevice }
+        ))
 
-        // A vanished explicit device also restores the system default.
-        backend.selectDevice(75)
-        events.removeAll()
+        // System default (nil) and vanished explicit devices fall back to the default input.
+        defaultDevice = 49
+        #expect(CoreAudioInputBackend.resolveDevice(
+            preferred: nil,
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            defaultDeviceID: { defaultDevice }
+        ) == .resolved(deviceID: 49, followingDefault: true))
+
         channelsByDevice[75] = 0
-        backend.selectDevice(75)
-        #expect(events == ["reset", "apply:49"])
+        #expect(CoreAudioInputBackend.resolveDevice(
+            preferred: 75,
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            defaultDeviceID: { defaultDevice }
+        ) == .resolved(deviceID: 49, followingDefault: true))
+
+        // Following default rebuilds only when the system default input actually changes.
+        #expect(!CoreAudioInputBackend.shouldRebuild(
+            change: .defaultInputChanged,
+            boundDeviceID: 49, followingDefault: true,
+            boundSampleRate: 16_000, boundChannels: 1,
+            isAlive: { aliveByDevice[$0] ?? false },
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            nominalSampleRate: { rateByDevice[$0] },
+            defaultDeviceID: { defaultDevice }
+        ))
+        defaultDevice = 88
+        #expect(CoreAudioInputBackend.shouldRebuild(
+            change: .defaultInputChanged,
+            boundDeviceID: 49, followingDefault: true,
+            boundSampleRate: 16_000, boundChannels: 1,
+            isAlive: { aliveByDevice[$0] ?? false },
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            nominalSampleRate: { rateByDevice[$0] },
+            defaultDeviceID: { defaultDevice }
+        ))
+
+        // Multi-channel inputs (>2 ch) receive a discrete channel layout so PCMConverter produces audio.
+        let quad = try #require(CoreAudioInputBackend.makeClientFormat(sampleRate: 48_000, channels: 4, preferredLayout: nil))
+        #expect(quad.channelCount == 4 && quad.sampleRate == 48_000)
+        #expect(PCMConverter(from: quad) != nil)
+
+        let stereo = try #require(CoreAudioInputBackend.makeClientFormat(sampleRate: 48_000, channels: 2, preferredLayout: nil))
+        #expect(stereo.channelCount == 2 && stereo.sampleRate == 48_000)
+        #expect(PCMConverter(from: stereo) != nil)
+    }
+
+    @Test func halPropertyListenerUnregistersCleanlyAndReleasesBackendAndQueue() {
+        weak var weakBackend: CoreAudioInputBackend?
+        weak var weakQueue: DispatchQueue?
+        autoreleasepool {
+            let queue = DispatchQueue(label: "test.hal.listener.release")
+            let backend = CoreAudioInputBackend(listenerQueue: queue)
+            weakQueue = queue
+            weakBackend = backend
+            let registered = backend.registerHALListener(
+                objectID: AudioObjectID(kAudioObjectSystemObject),
+                address: AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                ),
+                change: .defaultInputChanged,
+                token: 0
+            )
+            #expect(registered)
+            backend.removeRouteListeners()
+        }
+        #expect(weakBackend == nil)
+        #expect(weakQueue == nil)
+    }
+
+    @Test func halListenerRemovalFailureRetainsContextAndRetriesOnNextRemoval() {
+        var registeredRefCons: [UnsafeMutableRawPointer] = []
+        var removeAttempts = 0
+        var failFirstRemove = true
+        weak var weakBackend: CoreAudioInputBackend?
+        weak var weakQueue: DispatchQueue?
+
+        autoreleasepool {
+            let queue = DispatchQueue(label: "test.hal.listener.retry")
+            let backend = CoreAudioInputBackend(
+                addPropertyListener: { _, _, _, refCon in
+                    if let refCon { registeredRefCons.append(refCon) }
+                    return noErr
+                },
+                removePropertyListener: { _, _, _, refCon in
+                    removeAttempts += 1
+                    if failFirstRemove {
+                        failFirstRemove = false
+                        return kAudioHardwareUnspecifiedError
+                    }
+                    if let refCon { registeredRefCons.removeAll { $0 == refCon } }
+                    return noErr
+                },
+                listenerQueue: queue
+            )
+            weakBackend = backend
+            weakQueue = queue
+            let addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            #expect(backend.registerHALListener(objectID: AudioObjectID(kAudioObjectSystemObject),
+                                                address: addr, change: .defaultInputChanged, token: 0))
+            // First removal fails: box must stay retained and queued for retry.
+            backend.removeRouteListeners()
+            #expect(removeAttempts == 1 && registeredRefCons.count == 1)
+            // Retry succeeds: HAL registration clears and context releases cleanly.
+            backend.removeRouteListeners()
+            #expect(removeAttempts == 2 && registeredRefCons.isEmpty)
+        }
+        #expect(weakBackend == nil)
+        #expect(weakQueue == nil)
     }
 }

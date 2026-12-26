@@ -140,6 +140,10 @@ final class LinkedDisplayCapture {
         sources.removeAll()
     }
 
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
     func reset(stop: Bool = false, duringHold: Bool = false) {
         if !duringHold || stop { endQuestion() }
         requestID = UUID()
