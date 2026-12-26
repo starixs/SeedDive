@@ -392,4 +392,49 @@ import Testing
         #expect(weakBackend == nil)
         #expect(weakQueue == nil)
     }
+
+    @Test func halListenerRemovalFailureRetainsContextAndRetriesOnNextRemoval() {
+        var registeredRefCons: [UnsafeMutableRawPointer] = []
+        var removeAttempts = 0
+        var failFirstRemove = true
+        weak var weakBackend: CoreAudioInputBackend?
+        weak var weakQueue: DispatchQueue?
+
+        autoreleasepool {
+            let queue = DispatchQueue(label: "test.hal.listener.retry")
+            let backend = CoreAudioInputBackend(
+                addPropertyListener: { _, _, _, refCon in
+                    if let refCon { registeredRefCons.append(refCon) }
+                    return noErr
+                },
+                removePropertyListener: { _, _, _, refCon in
+                    removeAttempts += 1
+                    if failFirstRemove {
+                        failFirstRemove = false
+                        return kAudioHardwareUnspecifiedError
+                    }
+                    if let refCon { registeredRefCons.removeAll { $0 == refCon } }
+                    return noErr
+                },
+                listenerQueue: queue
+            )
+            weakBackend = backend
+            weakQueue = queue
+            let addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            #expect(backend.registerHALListener(objectID: AudioObjectID(kAudioObjectSystemObject),
+                                                address: addr, change: .defaultInputChanged, token: 0))
+            // First removal fails: box must stay retained and queued for retry.
+            backend.removeRouteListeners()
+            #expect(removeAttempts == 1 && registeredRefCons.count == 1)
+            // Retry succeeds: HAL registration clears and context releases cleanly.
+            backend.removeRouteListeners()
+            #expect(removeAttempts == 2 && registeredRefCons.isEmpty)
+        }
+        #expect(weakBackend == nil)
+        #expect(weakQueue == nil)
+    }
 }

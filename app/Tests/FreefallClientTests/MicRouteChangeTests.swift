@@ -234,7 +234,58 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
             context.enqueue(channels: [UnsafeMutablePointer(mutating: buf.baseAddress!)], frames: 480)
         }
         #expect(enqueuedNew)
-        captureQueue.sync {}
+        context.stopAndDrain()
+        mic.stop()
+
+        let chunks = lock.withLock { received }
+        #expect(chunks.map(\.count) == [960])
+        let firstSample = chunks.first?.withUnsafeBytes {
+            Int16(littleEndian: $0.loadUnaligned(as: Int16.self))
+        }
+        #expect(firstSample == -8_192)
+    }
+
+    @Test func inFlightRenderBeforeDiscardIsRejectedAfterDiscardCompletes() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        let captureQueue = DispatchQueue(label: "test.capture.inflight")
+        let backend = FakeAudioBackend(rate: 24_000)
+        let mic = MicStreamer(backend: backend)
+        let lock = NSLock()
+        var received: [Data] = []
+        mic.onChunk = { chunk in lock.withLock { received.append(chunk) } }
+
+        try mic.start()
+        let tap = try #require(backend.tapHandler)
+        let context = CoreAudioRenderContext(
+            unit: nil,
+            format: format,
+            maxFrames: 4096,
+            captureQueue: captureQueue,
+            handler: tap
+        )
+        backend.onDiscardPendingCapture = { context.discardPending() }
+
+        let oldFrames = [Float](repeating: 0.5, count: 480)
+        let newFrames = [Float](repeating: -0.25, count: 480)
+
+        // Capture renderEpoch before AudioUnitRender, then run discardPendingAudio()
+        // to completion before enqueue() executes with the rendered old frames.
+        let staleEpoch = try #require(context.currentDiscardEpochNonBlocking())
+        mic.discardPendingAudio()
+
+        let acceptedOld = oldFrames.withUnsafeBufferPointer { buf in
+            context.enqueue(channels: [UnsafeMutablePointer(mutating: buf.baseAddress!)],
+                            frames: 480, expectedEpoch: staleEpoch)
+        }
+        #expect(!acceptedOld)
+
+        let freshEpoch = try #require(context.currentDiscardEpochNonBlocking())
+        let acceptedNew = newFrames.withUnsafeBufferPointer { buf in
+            context.enqueue(channels: [UnsafeMutablePointer(mutating: buf.baseAddress!)],
+                            frames: 480, expectedEpoch: freshEpoch)
+        }
+        #expect(acceptedNew)
+        context.stopAndDrain()
         mic.stop()
 
         let chunks = lock.withLock { received }
@@ -284,7 +335,7 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         }
 
         gate.signal()
-        captureQueue.sync {}
+        context.stopAndDrain()
         let (finalDelivered, finalFailures) = lock.withLock { (delivered, renderFailures) }
         #expect(finalDelivered == 4)
         #expect(finalFailures == [kAudioUnitErr_TooManyFramesToProcess])

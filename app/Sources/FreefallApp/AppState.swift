@@ -1499,6 +1499,8 @@ final class AppState: ObservableObject {
     private let audioWatchLock = NSLock()
     private var stopAudioWatch: (() -> Void)?
     private var audioGeneration = 0
+    private var audioFailedGeneration: Int?
+    private var audioFailureError: Error?
     private var streamGeneration = 0
     private var voiceRetry: DispatchWorkItem?
     private var voiceRetryCount = 0
@@ -3063,6 +3065,8 @@ final class AppState: ObservableObject {
         audioWatchLock.lock()
         audioGeneration &+= 1
         let gen = audioGeneration
+        audioFailedGeneration = nil
+        audioFailureError = nil
         doubaoAudioSession = nil
         audioTarget = isSeedPTT ? session : nil
         qwenOpeningAudio = waitForQwen ? Data() : nil
@@ -3130,8 +3134,15 @@ final class AppState: ObservableObject {
             self.noteAudio(gen, at: self.audioClock())
         }
         mic.onFailure = { [weak self] error in
+            guard let self else { return }
+            let recorded: Bool = self.audioWatchLock.withLock {
+                guard self.audioGeneration == gen else { return false }
+                self.audioFailedGeneration = gen
+                self.audioFailureError = error
+                return true
+            }
+            guard recorded else { return }
             DispatchQueue.main.async {
-                guard let self else { return }
                 let current = self.audioWatchLock.withLock { self.audioGeneration }
                 guard current == gen else { return }
                 Self.audioLog.error("microphone stream failed: \(String(describing: error), privacy: .public)")
@@ -3159,6 +3170,8 @@ final class AppState: ObservableObject {
         mic.onFailure = nil
         audioWatchLock.lock()
         audioGeneration &+= 1
+        audioFailedGeneration = nil
+        audioFailureError = nil
         doubaoAudioSession = nil
         audioTarget = nil
         qwenOpeningAudio = nil
@@ -3732,6 +3745,17 @@ final class AppState: ObservableObject {
 
     func stopListening() {
         guard listening, !live else { return }
+        let failure: Error? = audioWatchLock.withLock {
+            guard audioFailedGeneration == audioGeneration else { return nil }
+            return audioFailureError ?? MicStreamer.StartError.unavailable
+        }
+        if let failure {
+            Self.audioLog.error("push-to-talk released after microphone failure; discarding audio: \(String(describing: failure), privacy: .public)")
+            discardListening()
+            problemPane = Self.microphoneFailurePane(failure)
+            overlay.model.showError(microphoneFailureMessage(failure))
+            return
+        }
         mic.stop()
         endAudioCapture()
         overlay.model.setMicLevel(0)

@@ -248,8 +248,8 @@ private func coreAudioInputRenderCallback(
 }
 
 /// Bounded preallocated ring bridge from CoreAudio's RT IO thread to a serial
-/// capture queue. RT callbacks never allocate or block; overflow drops newest
-/// frames, and `discardPending()` drops queued frames across an epoch boundary.
+/// capture queue. RT callbacks never allocate or block: frames copy into fixed
+/// slots and wake the consumer via a preallocated DispatchSourceUserDataAdd.
 final class CoreAudioRenderContext {
     static let defaultSlotCount = 32
     static let renderErrorThreshold = 10
@@ -282,6 +282,7 @@ final class CoreAudioRenderContext {
     private let scratchChannels: [UnsafeMutablePointer<Float>]
     private let bufferListStorage: UnsafeMutableAudioBufferListPointer
     private let slots: [Slot]
+    private let wakeSource: DispatchSourceUserDataAdd
     private var ringLock = os_unfair_lock_s()
     private var readIndex = 0
     private var writeIndex = 0
@@ -289,6 +290,8 @@ final class CoreAudioRenderContext {
     private var discardEpoch: UInt64 = 0
     private var consecutiveRenderErrors = 0
     private var reportedRenderFailure = false
+    private var pendingRenderFailureStatus: OSStatus?
+    private var sourceCancelled = false
 
     init(unit: AudioComponentInstance?, format: AVAudioFormat, maxFrames: UInt32,
          slotCount: Int = CoreAudioRenderContext.defaultSlotCount,
@@ -320,11 +323,27 @@ final class CoreAudioRenderContext {
         }
         self.bufferListStorage = storage
         self.slots = (0..<ringSlots).map { _ in Slot(channelCount: channels, capacity: Int(capacity)) }
+        let source = DispatchSource.makeUserDataAddSource(queue: captureQueue)
+        self.wakeSource = source
+        source.setEventHandler { [weak self] in
+            self?.drainAvailable()
+        }
+        source.resume()
     }
 
     deinit {
+        if !sourceCancelled {
+            wakeSource.cancel()
+        }
         for ptr in scratchChannels { ptr.deallocate() }
         free(bufferListStorage.unsafeMutablePointer)
+    }
+
+    func currentDiscardEpochNonBlocking() -> UInt64? {
+        guard os_unfair_lock_trylock(&ringLock) else { return nil }
+        let epoch = discardEpoch
+        os_unfair_lock_unlock(&ringLock)
+        return epoch
     }
 
     func render(
@@ -338,6 +357,7 @@ final class CoreAudioRenderContext {
             recordRenderError(kAudioUnitErr_TooManyFramesToProcess)
             return kAudioUnitErr_TooManyFramesToProcess
         }
+        guard let renderEpoch = currentDiscardEpochNonBlocking() else { return noErr }
         let frames = Int(inNumberFrames)
         let bytesPerChannel = frames * MemoryLayout<Float>.size
         for ch in 0..<channelCount {
@@ -355,16 +375,21 @@ final class CoreAudioRenderContext {
         let renderedFrames = renderedBytes / MemoryLayout<Float>.size
         guard renderedFrames > 0 else { return noErr }
         consecutiveRenderErrors = 0
-        enqueue(channels: scratchChannels, frames: renderedFrames)
+        enqueue(channels: scratchChannels, frames: renderedFrames, expectedEpoch: renderEpoch)
         return noErr
     }
 
     /// Testable entry point for pushing already-rendered non-interleaved Float32 frames.
+    /// When `expectedEpoch` is supplied, frames captured before a discard boundary are dropped.
     @discardableResult
-    func enqueue(channels: [UnsafeMutablePointer<Float>], frames: Int) -> Bool {
+    func enqueue(channels: [UnsafeMutablePointer<Float>], frames: Int, expectedEpoch: UInt64? = nil) -> Bool {
         guard frames > 0, frames <= Int(maxFrames), channels.count == channelCount else { return false }
         let bytesPerChannel = frames * MemoryLayout<Float>.size
         guard os_unfair_lock_trylock(&ringLock) else { return false }
+        if let expectedEpoch, expectedEpoch != discardEpoch {
+            os_unfair_lock_unlock(&ringLock)
+            return false
+        }
         if queuedCount >= slotCount {
             os_unfair_lock_unlock(&ringLock)
             return false
@@ -379,34 +404,55 @@ final class CoreAudioRenderContext {
         queuedCount += 1
         os_unfair_lock_unlock(&ringLock)
 
-        captureQueue.async { [weak self] in
-            self?.drainOne()
-        }
+        wakeSource.add(data: 1)
         return true
     }
 
     func recordRenderError(_ status: OSStatus) {
         consecutiveRenderErrors += 1
         guard !reportedRenderFailure, consecutiveRenderErrors >= Self.renderErrorThreshold else { return }
+        guard os_unfair_lock_trylock(&ringLock) else { return }
         reportedRenderFailure = true
-        guard let onRenderFailure else { return }
-        captureQueue.async {
-            onRenderFailure(status)
-        }
+        pendingRenderFailureStatus = status
+        os_unfair_lock_unlock(&ringLock)
+        wakeSource.add(data: 1)
     }
 
     func discardPending() {
         os_unfair_lock_lock(&ringLock)
         discardEpoch &+= 1
         os_unfair_lock_unlock(&ringLock)
-        captureQueue.sync {}
+        captureQueue.sync {
+            self.drainAvailable()
+        }
     }
 
-    private func drainOne() {
+    func stopAndDrain() {
+        captureQueue.sync {
+            self.drainAvailable()
+        }
+        if !sourceCancelled {
+            sourceCancelled = true
+            wakeSource.cancel()
+        }
+    }
+
+    private func drainAvailable() {
+        while drainOne() {}
+        os_unfair_lock_lock(&ringLock)
+        let failureStatus = pendingRenderFailureStatus
+        pendingRenderFailureStatus = nil
+        os_unfair_lock_unlock(&ringLock)
+        if let failureStatus {
+            onRenderFailure?(failureStatus)
+        }
+    }
+
+    private func drainOne() -> Bool {
         os_unfair_lock_lock(&ringLock)
         guard queuedCount > 0 else {
             os_unfair_lock_unlock(&ringLock)
-            return
+            return false
         }
         let idx = readIndex
         let slot = slots[idx]
@@ -416,7 +462,7 @@ final class CoreAudioRenderContext {
             readIndex = (readIndex + 1) % slotCount
             queuedCount -= 1
             os_unfair_lock_unlock(&ringLock)
-            return
+            return true
         }
         os_unfair_lock_unlock(&ringLock)
 
@@ -438,6 +484,7 @@ final class CoreAudioRenderContext {
         if stillValid, let pcm {
             handler(pcm)
         }
+        return true
     }
 }
 
@@ -507,10 +554,19 @@ final class CoreAudioInputBackend: AudioInputBackend {
         let refCon: UnsafeMutableRawPointer
     }
 
+    typealias HALListenerRegister = (
+        AudioObjectID,
+        UnsafePointer<AudioObjectPropertyAddress>,
+        AudioObjectPropertyListenerProc,
+        UnsafeMutableRawPointer?
+    ) -> OSStatus
+
     private let inputChannels: (UInt32) -> Int
     private let defaultDeviceID: () -> UInt32?
     private let isDeviceAlive: (UInt32) -> Bool
     private let nominalSampleRate: (UInt32) -> Double?
+    private let addPropertyListener: HALListenerRegister
+    private let removePropertyListener: HALListenerRegister
     let listenerQueue: DispatchQueue
     private let listenerLock = NSLock()
     private var listenerGeneration: UInt64 = 0
@@ -537,12 +593,16 @@ final class CoreAudioInputBackend: AudioInputBackend {
         defaultDeviceID: @escaping () -> UInt32? = CoreAudioInputs.defaultInputDeviceID,
         isDeviceAlive: @escaping (UInt32) -> Bool = CoreAudioInputs.isDeviceAlive,
         nominalSampleRate: @escaping (UInt32) -> Double? = CoreAudioInputs.nominalSampleRate,
+        addPropertyListener: @escaping HALListenerRegister = AudioObjectAddPropertyListener,
+        removePropertyListener: @escaping HALListenerRegister = AudioObjectRemovePropertyListener,
         listenerQueue: DispatchQueue = DispatchQueue(label: "com.starixs.StarDive.mic-route", qos: .userInitiated)
     ) {
         self.inputChannels = inputChannels
         self.defaultDeviceID = defaultDeviceID
         self.isDeviceAlive = isDeviceAlive
         self.nominalSampleRate = nominalSampleRate
+        self.addPropertyListener = addPropertyListener
+        self.removePropertyListener = removePropertyListener
         self.listenerQueue = listenerQueue
     }
 
@@ -754,6 +814,14 @@ final class CoreAudioInputBackend: AudioInputBackend {
             listenerGeneration &+= 1
             pendingRebuildWork?.cancel()
             pendingRebuildWork = nil
+            // Bind route metadata before AudioOutputUnitStart so early render
+            // failures arriving before start() returns are never dropped.
+            routeSnapshot = RouteSnapshot(
+                deviceID: staged.deviceID,
+                followingDefault: staged.followingDefault,
+                sampleRate: staged.format.sampleRate,
+                inputChannels: staged.inputChannels
+            )
             return listenerGeneration
         }
         let captureQueue = DispatchQueue(label: "com.starixs.StarDive.mic-capture", qos: .userInteractive)
@@ -821,6 +889,13 @@ final class CoreAudioInputBackend: AudioInputBackend {
         listenerLock.withLock { listenerGeneration == token }
     }
 
+    static func listenerRemovedOrGone(_ status: OSStatus) -> Bool {
+        status == noErr
+            || status == kAudioHardwareBadObjectError
+            || status == kAudioHardwareBadDeviceError
+            || status == kAudioHardwareUnknownPropertyError
+    }
+
     /// Registers a CoreAudio HAL property listener using the C callback API so
     /// removal matches the exact registered `(proc, refCon)` identity without
     /// Swift-to-ObjC block bridging leaks.
@@ -841,20 +916,26 @@ final class CoreAudioInputBackend: AudioInputBackend {
         )
         let refCon = Unmanaged.passRetained(box).toOpaque()
         var mutableAddress = address
-        let status = AudioObjectAddPropertyListener(objectID, &mutableAddress, coreAudioHALPropertyListenerCallback, refCon)
+        let status = addPropertyListener(objectID, &mutableAddress, coreAudioHALPropertyListenerCallback, refCon)
         guard status == noErr else {
             Unmanaged<HALPropertyListenerBox>.fromOpaque(refCon).release()
             return false
         }
+        let listener = InstalledListener(objectID: objectID, address: mutableAddress, refCon: refCon)
         let stale: Bool = listenerLock.withLock {
             guard listenerGeneration == token else { return true }
-            installedListeners.append(InstalledListener(objectID: objectID, address: mutableAddress, refCon: refCon))
+            installedListeners.append(listener)
             return false
         }
         if stale {
             var addr = mutableAddress
-            _ = AudioObjectRemovePropertyListener(objectID, &addr, coreAudioHALPropertyListenerCallback, refCon)
-            Unmanaged<HALPropertyListenerBox>.fromOpaque(refCon).release()
+            let removeStatus = removePropertyListener(objectID, &addr, coreAudioHALPropertyListenerCallback, refCon)
+            if Self.listenerRemovedOrGone(removeStatus) {
+                Unmanaged<HALPropertyListenerBox>.fromOpaque(refCon).release()
+            } else {
+                Self.log.error("HAL listener rollback removal failed (status=\(removeStatus)); keeping context retained for retry")
+                listenerLock.withLock { installedListeners.append(listener) }
+            }
             return false
         }
         return true
@@ -862,12 +943,14 @@ final class CoreAudioInputBackend: AudioInputBackend {
 
     private func installRouteListeners(for unit: StagedUnit) {
         let token: UInt64 = listenerLock.withLock {
-            routeSnapshot = RouteSnapshot(
-                deviceID: unit.deviceID,
-                followingDefault: unit.followingDefault,
-                sampleRate: unit.format.sampleRate,
-                inputChannels: unit.inputChannels
-            )
+            if routeSnapshot == nil {
+                routeSnapshot = RouteSnapshot(
+                    deviceID: unit.deviceID,
+                    followingDefault: unit.followingDefault,
+                    sampleRate: unit.format.sampleRate,
+                    inputChannels: unit.inputChannels
+                )
+            }
             return listenerGeneration
         }
 
@@ -960,7 +1043,7 @@ final class CoreAudioInputBackend: AudioInputBackend {
         }
     }
 
-    private func handleRenderFailure(status: OSStatus, token: UInt64) {
+    func handleRenderFailure(status: OSStatus, token: UInt64) {
         let deviceID: UInt32? = listenerLock.withLock {
             guard listenerGeneration == token else { return nil }
             return routeSnapshot?.deviceID
@@ -985,10 +1068,21 @@ final class CoreAudioInputBackend: AudioInputBackend {
             defer { installedListeners.removeAll() }
             return installedListeners
         }
+        var retainedForRetry: [InstalledListener] = []
         for var listener in listeners {
-            _ = AudioObjectRemovePropertyListener(listener.objectID, &listener.address,
-                                                  coreAudioHALPropertyListenerCallback, listener.refCon)
-            Unmanaged<HALPropertyListenerBox>.fromOpaque(listener.refCon).release()
+            let status = removePropertyListener(listener.objectID, &listener.address,
+                                                coreAudioHALPropertyListenerCallback, listener.refCon)
+            if Self.listenerRemovedOrGone(status) {
+                Unmanaged<HALPropertyListenerBox>.fromOpaque(listener.refCon).release()
+            } else {
+                Self.log.error("HAL listener removal failed (status=\(status)); retaining context for retry")
+                retainedForRetry.append(listener)
+            }
+        }
+        if !retainedForRetry.isEmpty {
+            listenerLock.withLock {
+                installedListeners.append(contentsOf: retainedForRetry)
+            }
         }
     }
 
@@ -1009,11 +1103,14 @@ final class CoreAudioInputBackend: AudioInputBackend {
             unitRunning = false
             initialized = false
         }
-        if let queue = activeCaptureQueue {
+        if let context = renderContext {
+            renderContext = nil
+            activeCaptureQueue = nil
+            context.stopAndDrain()
+        } else if let queue = activeCaptureQueue {
             activeCaptureQueue = nil
             queue.sync {}
         }
-        renderContext = nil
     }
 }
 
