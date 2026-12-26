@@ -116,8 +116,12 @@ public struct SessionEvents {
     public var error: (ErrorEvent) -> Void = { _ in }
     /// Local capture only. A remote error message is never permission evidence.
     public var captureInterrupted: (ScreenCaptureInterruption) -> Void = { _ in }
-    // Local overlay only. Policy replies never represent a user decision.
+    /// Local overlay only. Policy replies never represent a user decision.
     public var confirmationShown: (ConfirmRequest) -> Void = { _ in }
+    /// Declarative micro-surface created/updated by the brain (`ui.surface`).
+    public var uiSurface: (UISurface) -> Void = { _ in }
+    /// Explicit micro-surface close signal (`ui.surface.close`).
+    public var uiSurfaceClose: (UISurfaceClose) -> Void = { _ in }
     public var confirmationAnswered: (String, Bool) -> Void = { _, _ in }
     public var commandBegan: (WireCommand) -> Void = { _ in }
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
@@ -550,6 +554,8 @@ public final class ClientSession {
         if overlay != nil {
             c.append("draw")
             c.append("ink.norm1000")
+            c.append("ui.surface.v1")
+            c.append("ui.pinned.v1")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
         return c
@@ -909,7 +915,7 @@ public final class ClientSession {
                 self?.events.log(e)
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
-                    self?.overlay?.model.showError("Allow Accessibility to share the screen")
+                    self?.overlay?.model.showError(CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short)
                     self?.events.error(ErrorEvent(code: "accessibility", message: e))
                 }
             }
@@ -1519,6 +1525,12 @@ public final class ClientSession {
         insertPending = true
         send(EventType.answerInsert, ["text": t])
         return true
+    }
+
+    /// Forward a structured user action or timer callback from a declarative micro-surface.
+    public func sendUIAction(_ action: UIAction) {
+        resumeManualInput()
+        send(EventType.uiAction, action)
     }
 
     /// Set while an Insert waits for its `type` line (the brain refuses an
@@ -2203,6 +2215,16 @@ public final class ClientSession {
             guard !liveBlocked else { return }
             if let s = try? env.payload(SayEvent.self) {
                 say(s.text, question: s.kind == "question", options: s.options ?? [])
+            }
+        case EventType.uiSurface:
+            readingAnswerID = nil
+            guard !liveBlocked else { return }
+            if let surface = try? env.payload(UISurface.self) {
+                DispatchQueue.main.async { [weak self] in self?.events.uiSurface(surface) }
+            }
+        case EventType.uiSurfaceClose:
+            if let close = try? env.payload(UISurfaceClose.self) {
+                DispatchQueue.main.async { [weak self] in self?.events.uiSurfaceClose(close) }
             }
         case EventType.taskUpdated:
             readingAnswerID = nil

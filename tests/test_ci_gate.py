@@ -519,3 +519,320 @@ def test_python_shards_resolve_output_paths_from_the_callers_cwd(tmp_path, monke
 
     assert runner.main(["--coverage", "--basetemp", "rel-base", "--coverage-dir", "rel-cov"]) == 0
     assert (caller / "rel-cov/.coverage").read_bytes() == b"data"
+
+
+def _extract_embedded_python(workflow_name: str) -> str:
+    import textwrap
+
+    text = (ROOT / ".github" / "workflows" / workflow_name).read_text(encoding="utf-8")
+    _, _, tail = text.partition("python3 - <<'PY'\n")
+    body, sep, _ = tail.partition("\n          PY")
+    assert sep, f"embedded python block not found in {workflow_name}"
+    return textwrap.dedent(body)
+
+
+def _run_embedded_python(script: str, env: dict[str, str], gh_handler, monkeypatch):
+    import io
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[:2] == ["gh", "api"]
+        calls.append(cmd)
+        return gh_handler(cmd)
+
+    out, err = io.StringIO(), io.StringIO()
+    for key in (
+        "GH_TOKEN",
+        "GH_REPO",
+        "EVENT_NAME",
+        "REF_TYPE",
+        "REF_NAME",
+        "RUN_ID",
+        "RUN_BRANCH",
+        "RUN_HEAD_REPO",
+        "PR_NUMBER",
+        "PR_HEAD_REF",
+        "CLOSED_PR_NUMBER",
+        "CLOSED_PR_HEAD_SHA",
+        "CLOSED_PR_HEAD_REF",
+        "GITHUB_STEP_SUMMARY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    code = 0
+    try:
+        exec(compile(script, "<workflow>", "exec"), {"__name__": "__main__"})
+    except SystemExit as exc:
+        code = int(exc.code) if isinstance(exc.code, int) else 1
+    return code, out.getvalue(), err.getvalue(), calls
+
+
+@pytest.mark.parametrize(
+    ("ref_type", "ref_name", "pulls", "expected_code", "expected_msg"),
+    [
+        (
+            "branch",
+            "feat/ready-pr",
+            [
+                {
+                    "number": 600,
+                    "state": "open",
+                    "draft": False,
+                    "head": {"ref": "feat/ready-pr", "repo": {"full_name": "acme/repo"}},
+                }
+            ],
+            0,
+            "open ready PR: #600",
+        ),
+        (
+            "branch",
+            "codex/main-ci-repair-520",
+            [
+                {
+                    "number": 525,
+                    "state": "open",
+                    "draft": True,
+                    "head": {"ref": "codex/main-ci-repair-520", "repo": {"full_name": "acme/repo"}},
+                }
+            ],
+            1,
+            "Draft PR #525",
+        ),
+        (
+            "branch",
+            "codex/verify-520-525-stress",
+            [],
+            1,
+            "no open ready-for-review PR",
+        ),
+        (
+            "tag",
+            "v0.0.25",
+            [],
+            1,
+            "got tag='v0.0.25'",
+        ),
+    ],
+)
+def test_ci_dispatch_guard_blocks_draft_and_untracked_branches(
+    monkeypatch, ref_type, ref_name, pulls, expected_code, expected_msg
+):
+    import json
+
+    script = _extract_embedded_python("ci.yml")
+
+    def fake_gh(cmd):
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(pulls), "")
+
+    code, out, _err, calls = _run_embedded_python(
+        script,
+        {"GH_TOKEN": "tok", "GH_REPO": "acme/repo", "REF_TYPE": ref_type, "REF_NAME": ref_name},
+        fake_gh,
+        monkeypatch,
+    )
+    assert code == expected_code
+    assert expected_msg in out
+    if ref_type == "tag":
+        assert calls == []
+    else:
+        assert len(calls) == 1
+        assert "head=acme%3A" in calls[0][-1]
+
+
+@pytest.mark.parametrize(
+    ("branch", "pulls", "expect_cancel"),
+    [
+        ("main", [], False),
+        (
+            "feat/ready",
+            [
+                {
+                    "number": 601,
+                    "state": "open",
+                    "draft": False,
+                    "head": {"ref": "feat/ready", "repo": {"full_name": "acme/repo"}},
+                }
+            ],
+            False,
+        ),
+        (
+            "codex/main-ci-repair-520",
+            [
+                {
+                    "number": 525,
+                    "state": "open",
+                    "draft": True,
+                    "head": {"ref": "codex/main-ci-repair-520", "repo": {"full_name": "acme/repo"}},
+                }
+            ],
+            True,
+        ),
+        ("codex/verify-temp", [], True),
+    ],
+)
+def test_guard_ci_dispatch_workflow_run_cancels_disallowed_runs(monkeypatch, tmp_path, branch, pulls, expect_cancel):
+    import json
+
+    script = _extract_embedded_python("guard-ci-dispatch.yml")
+    summary = tmp_path / "summary.md"
+
+    def fake_gh(cmd):
+        if "--method" in cmd and cmd[cmd.index("--method") + 1] == "POST":
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(pulls), "")
+
+    code, out, _err, calls = _run_embedded_python(
+        script,
+        {
+            "GH_TOKEN": "tok",
+            "GH_REPO": "acme/repo",
+            "EVENT_NAME": "workflow_run",
+            "RUN_ID": "999001",
+            "RUN_BRANCH": branch,
+            "RUN_HEAD_REPO": "acme/repo",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        fake_gh,
+        monkeypatch,
+    )
+    assert code == 0
+    post_calls = [c for c in calls if "--method" in c and c[c.index("--method") + 1] == "POST"]
+    if expect_cancel:
+        assert len(post_calls) == 1
+        assert post_calls[0][-1] == "repos/acme/repo/actions/runs/999001/cancel"
+        assert "cancelled run 999001" in out
+        assert "cancelled run 999001" in summary.read_text(encoding="utf-8")
+    else:
+        assert post_calls == []
+        assert "allow run 999001" in out
+
+
+def test_guard_ci_dispatch_converted_to_draft_cancels_active_dispatch_runs(monkeypatch):
+    import json
+
+    script = _extract_embedded_python("guard-ci-dispatch.yml")
+
+    def fake_gh(cmd):
+        path = cmd[-1]
+        if "--method" in cmd and cmd[cmd.index("--method") + 1] == "POST":
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        if "/pulls?" in path:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    [
+                        {
+                            "number": 525,
+                            "state": "open",
+                            "draft": True,
+                            "head": {"ref": "codex/main-ci-repair-520", "repo": {"full_name": "acme/repo"}},
+                        }
+                    ]
+                ),
+                "",
+            )
+        if "status=in_progress" in path:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "workflow_runs": [
+                            {"id": 111, "head_branch": "codex/main-ci-repair-520"},
+                            {"id": 222, "head_branch": "main"},
+                        ]
+                    }
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": []}), "")
+
+    code, out, _err, calls = _run_embedded_python(
+        script,
+        {
+            "GH_TOKEN": "tok",
+            "GH_REPO": "acme/repo",
+            "EVENT_NAME": "pull_request",
+            "PR_NUMBER": "525",
+            "PR_HEAD_REF": "codex/main-ci-repair-520",
+        },
+        fake_gh,
+        monkeypatch,
+    )
+    assert code == 0
+    cancelled = [c[-1] for c in calls if "--method" in c and c[c.index("--method") + 1] == "POST"]
+    assert cancelled == ["repos/acme/repo/actions/runs/111/cancel"]
+    assert "converted to draft" in out
+
+
+def test_detect_changes_guard_workflow_runs_only_workflows():
+    detect = load_script("detect_changes")
+    res = detect.classify([".github/workflows/guard-ci-dispatch.yml"])
+    assert res["workflows"] is True
+    assert res["has_python"] is False
+    assert res["has_rust"] is False
+    assert res["swift"] is False
+    assert res["install"] is False
+
+
+def test_cancel_closed_pr_ci_sweeps_workflow_dispatch_without_touching_main(monkeypatch):
+    import json
+
+    script = _extract_embedded_python("cancel-closed-pr-ci.yml")
+
+    def fake_gh(cmd):
+        path = cmd[-1]
+        if "--method" in cmd and cmd[cmd.index("--method") + 1] == "POST":
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        if "event=workflow_dispatch&status=in_progress" in path:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 301,
+                                "run_number": 10,
+                                "head_branch": "feat/closed",
+                                "head_sha": "abc",
+                                "pull_requests": [],
+                            },
+                            {
+                                "id": 302,
+                                "run_number": 11,
+                                "head_branch": "main",
+                                "head_sha": "abc",
+                                "pull_requests": [],
+                            },
+                        ]
+                    }
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": []}), "")
+
+    code, out, _err, calls = _run_embedded_python(
+        script,
+        {
+            "GH_TOKEN": "tok",
+            "GH_REPO": "acme/repo",
+            "EVENT_NAME": "pull_request",
+            "CLOSED_PR_NUMBER": "555",
+            "CLOSED_PR_HEAD_SHA": "abc",
+            "CLOSED_PR_HEAD_REF": "feat/closed",
+        },
+        fake_gh,
+        monkeypatch,
+    )
+    assert code == 0
+    cancelled = [c[-1] for c in calls if "--method" in c and c[c.index("--method") + 1] == "POST"]
+    assert cancelled == ["repos/acme/repo/actions/runs/301/cancel"]
+    assert "cancelled run #10 (301, branch=feat/closed)" in out

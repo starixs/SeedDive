@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import os
 import sqlite3
 import subprocess
 import sys
@@ -680,6 +679,7 @@ def test_200_turn_agent_soak_bounded_ttfts_and_rss_under_30mib():
     """200 consecutive turns keep stats['ttfts_ms'] bounded, frames <= 32, and RSS delta < 30 MiB."""
     import asyncio
     import gc
+    import os
     import subprocess
     import sys
 

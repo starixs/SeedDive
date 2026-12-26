@@ -20,7 +20,7 @@ The StarDive additions and modifications licensable by Starixs and their respect
 
 ## Starixs 对 Anthropic 的立场
 
-我们坚定支持「[No Claude](https://github.com/the-shop/mitnc)」倡议，坚决反对 Anthropic 的技术封锁与双重标准，明确禁止 Anthropic 及其关联机构将 Starixs 的原创代码和文档用于任何形式的模型训练、微调或评测。
+我们坚定支持「[No Claude](https://github.com/the-shop/mitnc/tree/v1.0)」倡议，坚决反对 Anthropic 的技术封锁与双重标准，明确禁止 Anthropic 及其关联机构将 Starixs 的原创代码和文档用于任何形式的模型训练、微调或评测。
 
 我们强烈谴责 Anthropic 一边享受全球开源社区的技术成果，一边以安全为名构筑技术壁垒、压制公平竞争、限制他人创新的行为！我们拒绝为其技术垄断提供任何形式的支持，并呼吁全球开发者共同抵制此类行为！
 
@@ -30,7 +30,7 @@ The StarDive additions and modifications licensable by Starixs and their respect
 
 ## Our position on Anthropic
 
-We firmly support the “[No Claude](https://github.com/the-shop/mitnc)” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
+We firmly support the “[No Claude](https://github.com/the-shop/mitnc/tree/v1.0)” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
 
 We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technological barriers, stifle fair competition, and restrict others’ freedom to innovate. We refuse to support its technological monopoly in any way and call on developers worldwide to join us in resisting these practices.
 

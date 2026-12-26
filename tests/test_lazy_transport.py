@@ -398,3 +398,33 @@ def test_revoke_mid_burst_stops_before_next_chunk(monkeypatch):
             context.store.close()
 
     asyncio.run(run())
+
+
+def test_failed_prewarm_releases_ownership_without_logging_provider_text(setup, monkeypatch, caplog):
+    transport, _, _, _ = setup
+    private_reason = "synthetic line belonging only to the speaker"
+
+    class Denied(Exception):
+        status_code = 403
+
+    async def failed(*args, **kwargs):
+        raise Denied(private_reason)
+
+    monkeypatch.setattr(wire, "ws_connect", failed)
+
+    async def run():
+        try:
+            for epoch in (1, 2):
+                transport.prewarm(epoch, 1)
+                warmup = transport._warmup
+                assert warmup and not transport.can_prewarm
+                with pytest.raises(Denied):
+                    await warmup.task
+                assert transport._warmup is None and transport.can_prewarm
+        finally:
+            await transport.close()
+
+    asyncio.run(run())
+    assert caplog.text.count("lazy_transport_prewarm_failed") == 2
+    assert caplog.text.count("exc_type=Denied code=403") == 2
+    assert private_reason not in caplog.text

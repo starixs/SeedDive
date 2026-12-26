@@ -237,9 +237,12 @@ def test_a_log_that_cannot_be_closed_warns_once_and_then_does_nothing(tmp_path, 
     [("done", 0, "result: done after 1 turn(s)"), ("model error", 1, "HTTP 401 from api.example.com: invalid key")],
 )
 def test_the_cli_keeps_its_exit_code_when_the_log_cannot_close(monkeypatch, tmp_path, capsys, outcome, code, result):
+    from freefall.act.quartz import RecordingBackend
+
     model = FakeProvider(script='done "opened"\n') if outcome == "done" else FailedModel(script="")
     _fake_capture(monkeypatch)
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: model)
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
     cfg = cli.Config(
         provider="ollama:scripted", decider="fake", data_dir=str(tmp_path), runs_dir=str(tmp_path / "runs")
     )

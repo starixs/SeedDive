@@ -129,3 +129,16 @@ software under these terms.
 
 **Use** means anything you do with the software requiring one
 of your licenses.
+
+---
+
+# No Claude - Starixs project statement
+
+Starixs supports the No Claude initiative. We firmly oppose any
+use of our original StarDive code or documentation by Anthropic
+or its affiliates for model training, fine-tuning, or evaluation.
+We grant no additional permission for these uses.
+
+This statement is separate from the license terms above. It adds
+no conditions to the PolyForm Noncommercial 1.0.0 or MIT licenses.
+See NOTICE.md for the full statement in Chinese and English.

@@ -119,21 +119,43 @@ pub(super) fn read_live_snapshot(target: TargetBinding, ink: Option<BoundInk>) -
         return None;
     }
     let monitor = input::selected_monitor(root, None)?;
-    // Only the geometry proof omits our two indicator surfaces. Keep live hit testing
-    // and all capture, privacy and target selection rules unchanged.
-    if let Some(ink) = ink.filter(|ink| ink.hwnd != hwnd) {
+    // Only the geometry proof omits our own indicator surfaces:
+    // 1. Same-process native DirectComposition overlay identified by PID +
+    //    OVERLAY_CLASS + zero-focus ex-style + active process-level indicator.
+    // 2. Legacy external `STARDIVE_INK_WINDOW` binding for standalone processes.
+    // Keep live hit testing and all capture, privacy and target selection rules unchanged.
+    let self_pid = std::process::id();
+    let active_indicator = overlay::active_overlay_indicator();
+    let legacy_ink = ink.filter(|ink| ink.hwnd != hwnd);
+    if active_indicator.is_some() || legacy_ink.is_some() {
         raws.retain(|w| {
-            if w.pid != ink.owner.pid || w.hwnd == hwnd {
+            if w.hwnd == hwnd {
+                return true;
+            }
+            let is_self_candidate = active_indicator.is_some() && w.pid == self_pid;
+            let is_legacy_candidate = legacy_ink.is_some_and(|ink| w.pid == ink.owner.pid);
+            if !is_self_candidate && !is_legacy_candidate {
                 return true;
             }
             let handle = probe::hwnd(w.hwnd);
             // SAFETY: read-only queries on an enumerated top-level window.
             let style = unsafe { GetWindowLongPtrW(handle, GWL_EXSTYLE) };
-            if w.hwnd == ink.hwnd {
-                return !ink.matches(w, start(w.pid), style as u32);
+            if is_self_candidate {
+                let tag = unsafe { GetWindowLongPtrW(handle, GWLP_USERDATA) };
+                if winlist::is_same_process_native_ink(self_pid, active_indicator, w, tag, style) {
+                    return false;
+                }
             }
-            let tag = unsafe { GetWindowLongPtrW(handle, GWLP_USERDATA) };
-            !native_ink(ink, w, start(w.pid), tag, style)
+            if let Some(ink) = legacy_ink
+                && w.pid == ink.owner.pid
+            {
+                if w.hwnd == ink.hwnd {
+                    return !ink.matches(w, start(w.pid), style as u32);
+                }
+                let tag = unsafe { GetWindowLongPtrW(handle, GWLP_USERDATA) };
+                return !native_ink(ink, w, start(w.pid), tag, style);
+            }
+            true
         });
     }
     let occluders = winlist::occluder_rects(&raws, hwnd, bounds)?;
@@ -299,5 +321,40 @@ mod tests {
         popup.tool = true;
         popup.class = "Other".into();
         assert!(!check(&popup, Some(23), 301, flags));
+    }
+
+    #[test]
+    fn same_process_active_dcomp_overlay_is_excluded_without_env_var() {
+        let indicator = overlay::allocate_overlay_indicator();
+        let pid = std::process::id();
+        let popup = winlist::RawWindow {
+            hwnd: 909,
+            pid,
+            tool: true,
+            class: overlay::OVERLAY_CLASS.into(),
+            ..Default::default()
+        };
+        let flags = overlay::OVERLAY_EX_STYLE_BITS as isize;
+        assert!(winlist::is_same_process_native_ink(
+            pid,
+            Some(indicator),
+            &popup,
+            indicator.get(),
+            flags
+        ));
+        assert!(!winlist::is_same_process_native_ink(
+            pid,
+            Some(indicator),
+            &popup,
+            0,
+            flags
+        ));
+        assert!(!winlist::is_same_process_native_ink(
+            pid,
+            None,
+            &popup,
+            indicator.get(),
+            flags
+        ));
     }
 }
