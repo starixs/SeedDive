@@ -31,6 +31,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod uia;
+pub mod voice_shortcut;
 pub mod winlist;
 
 #[cfg(windows)]

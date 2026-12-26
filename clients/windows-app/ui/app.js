@@ -531,6 +531,12 @@ function voiceProfile(hooks={}){
     $("vwScroll").scrollTop=0;
     $("vwHeading").focus();
   }
+  async function setEnabled(enabled){
+    if(pending||active)return null;
+    if(enabled&&!status.enrolled)return null;
+    if(status.loaded&&Boolean(enabled)===isEnabled())return status;
+    return change("toggle",{enabled:Boolean(enabled)});
+  }
   modal.oncancel=e=>{e.preventDefault();wizardCtx?.cancel();};
   $("voiceRetry").onclick=()=>change("status");
   toggle.onchange=async()=>{
@@ -560,6 +566,8 @@ function voiceProfile(hooks={}){
   return {
     refresh:selected=>{reset();if(selected)return change("status");},
     openWizard,
+    setEnabled,
+    isEnabled,
     hasSpeaker:isEnrolled,
     stop:reset,
   };
@@ -634,7 +642,7 @@ function settings(){
   const voiceCtrl=voiceProfile({
     onEnrolled:()=>{p.speaker="saved";save(p);render();},
     onEnabled:()=>{if(p.speaker!=="saved"){p.speaker="saved";save(p);}render();},
-    onDisabled:()=>{p.speaker="off";save(p);render();},
+    onDisabled:()=>{if(p.speaker==="saved"){p.speaker="off";save(p);}render();},
     onStatus:st=>{
       profileState=st;
       renderSpeakerHint();
@@ -1028,16 +1036,29 @@ function settings(){
   };
   for (const id of ["pace","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
-    el[key]=p[id]; el.onchange=()=>{
+    el[key]=p[id]; el.onchange=async()=>{
       voiceCtrl.stop();
       p[id]=id==="pace"?Number(el.value):el[key];
       if(id==="micDevice")listInputs();
       if(id==="read")stopPreview();
-      if(id==="speaker"&&p.speaker==="saved"&&!voiceCtrl.hasSpeaker()){
-        p.speaker=prefs().speaker;
-        render();
-        voiceCtrl.openWizard({repair:needsRepair()});
-        return;
+      if(id==="speaker"){
+        if(p.speaker==="saved"){
+          if(!voiceCtrl.hasSpeaker()){
+            p.speaker=prefs().speaker;
+            render();
+            voiceCtrl.openWizard({repair:needsRepair()});
+            return;
+          }else if(!voiceCtrl.isEnabled()){
+            save(p);render();
+            const res=await voiceCtrl.setEnabled(true);
+            if(p.speaker==="saved"&&!res?.enabled){p.speaker="off";save(p);render();}
+            return;
+          }
+        }else if(voiceCtrl.isEnabled()){
+          save(p);render();
+          await voiceCtrl.setEnabled(false);
+          return;
+        }
       }
       save(p);render();
     };

@@ -847,7 +847,7 @@ public final class ClientSession {
                 self?.events.log(e)
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
-                    self?.overlay?.model.showError("Allow Accessibility to share the screen")
+                    self?.overlay?.model.showError(CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short)
                     self?.events.error(ErrorEvent(code: "accessibility", message: e))
                 }
             }

@@ -2530,7 +2530,8 @@ class QwenDirectLiveAgent:
         if delay_s <= 0:
             return not (self._cancel_event.is_set() or self._closed or self._memory_revoked)
         try:
-            await asyncio.wait_for(self._cancel_event.wait(), timeout=delay_s)
+            async with asyncio.timeout(delay_s):
+                await self._cancel_event.wait()
             return False
         except TimeoutError:
             return not (self._cancel_event.is_set() or self._closed or self._memory_revoked)
@@ -5218,7 +5219,7 @@ class QwenDirectLiveAgent:
                     obs_deadline = full_obs_deadline
                     min_post_seq = raw_frame.seq
 
-                    def click_change(candidate: Frame) -> tuple[bool, bool]:
+                    async def click_change(candidate: Frame) -> tuple[bool, bool]:
                         nonlocal verified_local_pixel_diff, strong_click_evidence
                         if parsed.verb == "open":
                             return True, False
@@ -5239,13 +5240,26 @@ class QwenDirectLiveAgent:
                         ):
                             post_frames.append(candidate)
                         is_click = parsed.verb in ("click", "double")
-                        classified = self.pixel_diff.classify_change(
-                            post_frames,
-                            now=self.s.clock.now(),
-                            click_norm=(cmd.args["x"], cmd.args["y"]) if is_click else None,
-                            pointer_before_norm=pointer_before if is_click else None,
-                            raw_frame=raw_frame,
-                        )
+                        now_ts = self.s.clock.now()
+                        click_pt = (cmd.args["x"], cmd.args["y"]) if is_click else None
+                        ptr_before = pointer_before if is_click else None
+                        if self.pixel_diff.may_decode_jpeg(post_frames, raw_frame):
+                            classified = await self._run_vision(
+                                self.pixel_diff.classify_change,
+                                post_frames,
+                                now=now_ts,
+                                click_norm=click_pt,
+                                pointer_before_norm=ptr_before,
+                                raw_frame=raw_frame,
+                            )
+                        else:
+                            classified = self.pixel_diff.classify_change(
+                                post_frames,
+                                now=now_ts,
+                                click_norm=click_pt,
+                                pointer_before_norm=ptr_before,
+                                raw_frame=raw_frame,
+                            )
                         if classified is not None:
                             meaningful_pd, strong_pd = classified
                             if meaningful_pd:
@@ -5336,7 +5350,7 @@ class QwenDirectLiveAgent:
                                 ):
                                     candidate = latest
                                     seq = latest.seq
-                            meaningful, small = click_change(candidate)
+                            meaningful, small = await click_change(candidate)
                             if meaningful:
                                 changed = candidate
                                 break

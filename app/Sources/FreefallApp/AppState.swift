@@ -735,6 +735,16 @@ final class AppState: ObservableObject {
         answerIsProblem && problemPane == .privacy && answer == ScreenCapturer.needsAccessibility
     }
 
+    static func isAccessibilityHoldOverlayLabel(_ text: String) -> Bool {
+        let candidates: Set<String> = [
+            CompanionNotice.fit(CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short),
+            CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText),
+            CompanionNotice.fit("辅助功能不可用，已暂停共享"),
+            CompanionNotice.fit("Sharing needs Accessibility access."),
+        ]
+        return candidates.contains(text)
+    }
+
     var problemDescription: String? {
         if showingAccessibilityHold {
             let access = ControlPermission.displayName()
@@ -2542,14 +2552,16 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             // A grant can precede working AX reads. Wait for an actual frame
             // from this session, even after the first frame or outside Ark.
-            if self.showingAccessibilityHold, s.config.captureEnabled, s.lastScreenFrameAt != nil {
-                self.answer = nil
-                self.answerIsProblem = false
-                self.problemPane = nil
-                if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
+            if s.config.captureEnabled, s.lastScreenFrameAt != nil {
+                if self.showingAccessibilityHold {
+                    self.answer = nil
+                    self.answerIsProblem = false
+                    self.problemPane = nil
+                    if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
+                }
                 let model = self.overlay.model
                 if model.state == .error, model.confirm == nil,
-                   model.labelText == CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText) {
+                   Self.isAccessibilityHoldOverlayLabel(model.labelText) {
                     model.set(state: self.live ? .listening : .idle)
                 }
             }
