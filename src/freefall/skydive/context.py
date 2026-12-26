@@ -644,8 +644,9 @@ Operating rules:
    - Count individual contacts only (ignore group chats/messages/files): 1 same-pinyin match -> select; 2 or more -> `ask QUESTION | Option 1 | Option 2` with differentiators; 1 near-homophone -> open/view ok (name actual contact in `done`), ask before sending; 0 -> `ask` to confirm spelling.
 5. Use one `click X Y` to click or select an item, including a file. Use `double_click X Y` only for an explicit double-click or to open a file in a list that requires it. Before `type`, click the target input unless visibly focused.
 6. Never emit `done` in the same response as an unverified UI action (`click`, `double_click`, `type`, `key`). Execute the action first, inspect the next frame to visually confirm every requested effect (opened content/viewer, dropdown selection, typed text, save confirmation), and only then output `done REASON`.
-7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If dense small text or small controls are hard to read or click in a cruise frame, output `inspect` (full high-res) or `inspect X Y` (zoom around X,Y) first.
-8. When asked to point out a control, do not click. Use `draw_circle X Y R LABEL` with the same center X Y you would click, and a radius R that excludes adjacent controls. For an explicit box use `draw_box X Y W H LABEL` (top-left and size on the 0-1000 grid). Use `draw_label X Y TEXT` for text and `clear` to erase. End with `done`.
+7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space.
+8. A cruise frame is a low-resolution preview. On step 1 or 2, proactively output `inspect` (full-screen high resolution) for small text lists, dense toolbars, tables or menus, tiny icons or buttons, board or game cells, or any uncertain click position. If you already know the area, use `inspect X Y` for a local zoom. Locate the target before clicking. Never guess repeatedly on the preview.
+9. When asked to point out a control, do not click. Use `draw_circle X Y R LABEL` with the same center X Y you would click, and a radius R that excludes adjacent controls. For an explicit box use `draw_box X Y W H LABEL` (top-left and size on the 0-1000 grid). Use `draw_label X Y TEXT` for text and `clear` to erase. End with `done`.
 """
 
 

@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import json
 from io import BytesIO
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,7 +25,7 @@ from PIL import Image, ImageDraw
 
 import brain_host
 from freefall.brain.prompt import build_context
-from freefall.config import LIVE_DEFAULT_MAX_STEPS, RAIXIS_SKYDIVE, Config
+from freefall.config import LIVE_DEFAULT_MAX_STEPS, Config
 from freefall.decide.fake import FakeDecider
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.providers.raixis import RaixisProvider
@@ -37,13 +36,11 @@ from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
 from freefall.skydive.dsl import ActionCommand
 from freefall.skydive.progress import TaskProgress
 from freefall.skydive.runtime import ExecReceipt, SkydiveRuntime
-from freefall.skydive.vision import ScaledFrame, rgb_grid_to_luma
+from freefall.skydive.vision import ScaledFrame
 from freefall.strategies.merge import MERGE
 from freefall.types import Frame
 from test_brain import _live
 from test_merge_board import sample as sample_2048
-from test_qwen_direct_session import _jpeg
-from test_qwen_live_control import Client
 from test_routines import App
 from test_skydive_wire_observer import CREATED, UPDATED, Socket
 
@@ -298,8 +295,8 @@ def test_empty_ab_oscillation_keeps_watchdog_full_screen_then_halts_early(monkey
             assert agent.stats["watchdog_fires"] >= 1
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in txt and "震荡" in txt for txt in adapter.seen_texts)
-            assert adapter.seen_tiers[2] == "cruise"
-            assert agent.stats["auto_inspect_steps"] == 0
+            assert adapter.seen_tiers[2] == "inspect"
+            assert agent.stats["auto_inspect_steps"] == 1
             say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
             assert len(say_msgs) == 1
             assert "停滞" in say_msgs[0]["text"] and "循环" in say_msgs[0]["text"]
@@ -327,8 +324,9 @@ def test_anti_pseudo_progress_monotonic_scroll_decay_halts_infinite_feed(monkeyp
         await agent.start()
         try:
             await agent._run_utterance(None, "往下找目标条目", text_input=True)
-            # 6 productive scrolls allowed, then 5 decay steps -> halts at 11 steps (not 25 or 64!)
-            assert 10 <= len(adapter.seen_texts) <= 12
+            # 12 productive scrolls plus 5 stalled steps. The watchdog gets a full view before pausing.
+            assert len(adapter.seen_texts) == 17
+            assert adapter.seen_tiers[15] == "inspect"
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in t and "连续滚动" in t for t in adapter.seen_texts)
             say_msgs = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
@@ -356,7 +354,7 @@ def test_anti_pseudo_progress_duplicate_and_pure_internal_note_loop_halts():
     assert v3.progressed is False and v3.stall_score == pytest.approx(3.0)
     assert "[Watchdog]" in v3.watchdog_hint and "笔记" in v3.watchdog_hint
 
-    v4 = progress.evaluate_step(verbs=["note"], novel_note_written=False)
+    progress.evaluate_step(verbs=["note"], novel_note_written=False)
     v5 = progress.evaluate_step(verbs=["note"], novel_note_written=False)
     assert v5.should_halt is True and v5.halt_reason == "internal_loop"
 

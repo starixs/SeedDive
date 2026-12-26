@@ -217,7 +217,8 @@ def test_progress_cross_step_clicks_and_stale_recovery_do_not_false_stall():
         failed=False,
         after_jpeg=img_b,
     )
-    assert progress.should_block_click(click_1, frame_jpeg=img_b, frame_w=1920, frame_h=1080) is None
+    progress.observe_click(click_1, frame_jpeg=img_b, frame_w=1920, frame_h=1080, receipt="ok", failed=False)
+    assert progress.next_hint(img_b) == "" and progress.consume_inspect_flag() is None
 
 
 def test_scale_frame_hosted_max_bytes_caps_inspect_below_gateway_limit():

@@ -34,12 +34,12 @@ def test_click_receipt_requires_same_capture_generation(scope_changed, monkeypat
             if scope_changed:
                 assert client.commands == ["click 320 200"]
                 assert agent._unconfirmed == "click->effect_unknown"
-                assert agent._unknown_lines == {"click 320 200"}
+                assert agent.stats["last_error"] == "effect_unknown"
                 assert len(adapter.turn_texts) == 1
             else:
                 assert client.commands == ["click 320 200", 'type "next"']
                 assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「checked」"]
-                assert agent._unknown_lines == {'type "next"'}
+                assert not agent._unknown_lines
         finally:
             await agent.close()
 

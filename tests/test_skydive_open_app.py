@@ -198,8 +198,9 @@ def test_open_wire(case, monkeypatch):
             if case in ("correct", "retry"):
                 peer.answers = iter(["open Other" if case == "correct" else "open QUARTZ FINCH", "done checked"])
                 await agent._run_utterance(_pcm24k_tone(), interrupted=True)
-                if case == "correct":
-                    expected.append('open "Other"')
+                expected.append('open "Other"' if case == "correct" else 'open "QUARTZ FINCH"')
+                if case == "retry":
+                    assert agent.stats["last_error"] == "effect_unknown"
                 assert commands == expected
                 assert sum(m["type"] == "response.create" for m in peer.sent) == (3 if case == "correct" else 2)
         finally:
@@ -482,7 +483,7 @@ def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
     asyncio.run(run())
 
 
-def test_windows_roi_mutation_reobserves_and_resets_counter_after_success(monkeypatch):
+def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
     import brain_host
     from freefall.server import windows_click, windows_ui
 
@@ -536,7 +537,7 @@ def test_windows_roi_mutation_reobserves_and_resets_counter_after_success(monkey
                 await agent.turn
             assert agent.stats["roi_blocks"] == 1
             assert commands == ["click 320 200"]
-            assert agent._stale_observe_count == 0
+            assert step_calls == 2
             replies = [
                 m["data"]["text"]
                 for m in app.messages
