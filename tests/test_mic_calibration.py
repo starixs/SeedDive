@@ -136,18 +136,27 @@ def assert_private(path, mode):
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     check = """
         $ErrorActionPreference = 'Stop'
-        $acl = Get-Acl -LiteralPath $env:TEST_MIC_FILE
+        # Do not depend on module autoloading in a child of a different
+        # PowerShell version. Read the same DACL through .NET Framework.
+        $path = $env:TEST_MIC_FILE
+        if ([System.IO.Directory]::Exists($path)) {
+            $acl = [System.IO.Directory]::GetAccessControl($path)
+        } else {
+            $acl = [System.IO.File]::GetAccessControl($path)
+        }
         $sid = [System.Security.Principal.SecurityIdentifier]
         $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $owner = $acl.GetOwner($sid).Value
         # Current account, SYSTEM, built-in administrators and OWNER RIGHTS.
         $private = @($current, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
         if ($owner -notin $private) { throw 'unexpected file owner' }
-        $grants = @($acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.AccessControlType -eq 'Allow' })
-        if (-not $grants.Count) { throw 'missing access rules' }
-        foreach ($rule in $grants) {
+        $grants = 0
+        foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+            if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+            $grants += 1
             if ($rule.IdentityReference.Value -notin $private) { throw 'access granted outside the private profile' }
         }
+        if ($grants -eq 0) { throw 'missing access rules' }
     """
     subprocess.run(
         [str(shell), "-NoProfile", "-NonInteractive", "-Command", check],
