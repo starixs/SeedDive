@@ -332,15 +332,20 @@ def test_a_working_folder_config_cannot_turn_notes_back_on(tmp_path, monkeypatch
     import freefall.config as config
 
     user = tmp_path / "user.toml"
-    user.write_text("app_notes = false\n", encoding="utf-8")
+    user.write_text("app_notes = false\nmax_turns = 7\n", encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "stardive.toml").write_text("max_turns = 3\napp_notes = true\n", encoding="utf-8")
+    local = tmp_path / "stardive.toml"
+    local.write_text("app_notes = true\nmax_turns = 3\njpeg_quality = 65\n", encoding="utf-8")
     cfg = config.load_config()
-    assert cfg.max_turns == 3 and cfg.app_notes is False
-    assert "ignoring app_notes" in capsys.readouterr().err
+    # Only trusted settings may change notes or the task budget.
+    assert cfg.app_notes is False and cfg.max_turns == 7
+    assert cfg.jpeg_quality == 65
+    warning = capsys.readouterr().err
+    assert "ignoring app_notes" in warning and "max_turns" in warning
     # An explicit --config path keeps full trust.
-    assert config.load_config(tmp_path / "stardive.toml").app_notes is True
+    explicit = config.load_config(local)
+    assert explicit.app_notes is True and explicit.max_turns == 3
 
 
 # ------------------------------------------------------- review hardening (#110)
