@@ -215,7 +215,10 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write("error: -m requires a module name\n")
             return 2
         mode, target, rest = "-m", remaining[1], remaining[2:]
-    elif remaining[0] == "stardive" and not Path(remaining[0]).is_file():
+    elif remaining[0] == "stardive":
+        # Never probe the working directory for a bare "stardive" command:
+        # a same-named file in CWD must not hijack the console entry point.
+        # Callers that genuinely want to execute a local script pass an explicit path (e.g. ./stardive).
         mode, target, rest = "entry", "stardive", remaining[1:]
     else:
         mode, target, rest = "script", remaining[0], remaining[1:]
