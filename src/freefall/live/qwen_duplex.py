@@ -50,6 +50,7 @@ class Speech:
     probe: asyncio.Task | None = None
     verification: asyncio.Task | None = None
     preview: asyncio.Task | None = None
+    preview_submitted: bool = False
     frame: Frame | None = None
     rebound_ts: float | None = None
     permit: SpeakerExecutionLock | None = None
@@ -912,6 +913,7 @@ class QwenDuplex:
         ):
             return
         c.frame = frame
+        c.preview_submitted = False
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
@@ -944,7 +946,11 @@ class QwenDuplex:
                 or getattr(a, "_interrupt_seq", interrupt_seq) != interrupt_seq
                 or (not was_cancelled and a._cancel_event.is_set())
             )
-            if stale or epoch != self.wire_epoch or cancelled_since:
+            latest = a.s.ring.newest()
+            outdated = not latest or a.s.frame_hold(latest) or frame.jpeg != latest.jpeg
+            if not (stale or epoch != self.wire_epoch or cancelled_since or outdated):
+                c.preview_submitted = True
+            else:
                 # A finalized utterance must still be able to stream without a prediction.
                 if c.preview is asyncio.current_task():
                     c.preview = None
@@ -1078,14 +1084,18 @@ class QwenDuplex:
         if not c or not c.preview:
             return
         latest = self.agent.s.ring.newest()
-        if latest and c.frame.jpeg == latest.jpeg:
+        if not c.preview_submitted or (latest and c.frame.jpeg == latest.jpeg):
             await asyncio.wait([c.preview])
             latest = self.agent.s.ring.newest()
         if not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
-            await self.retire("frame_changed")
+            if c.preview_submitted:
+                await self.retire("frame_changed")
+                c.sent = 0
+            elif c.preview and c.preview.done() and not c.preview.cancelled():
+                # Observe a failed stale encoding, keeping the uncommitted prefix.
+                c.preview.exception()
             c.preview = None
             c.released = ()
-            c.sent = 0
 
     async def run(self, c):
         a = self.agent
@@ -1143,7 +1153,9 @@ class QwenDuplex:
                     yield delta
             finally:
                 a.context.previewing = False
-                self.owner = None
+                # An encoder failure leaves a pending audio turn for run() to retire.
+                if c.preview_submitted:
+                    self.owner = None
             return
         if not (c and pcm and self.owner is c):
             self.wire_epoch += 1
