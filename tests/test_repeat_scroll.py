@@ -9,6 +9,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from freefall.config import Config
 from freefall.mcp import build
 from freefall.providers.fake import FakeProvider
+from freefall.types import Frame
 from test_mcp_decide_label import session as local_session
 from test_server import ack, client, until
 
@@ -70,17 +71,22 @@ def test_again_in_a_local_mcp_run(planner, tab, monkeypatch):
     async def run():
         s = local_session(Config(provider="fake", decider="fake"))
         s.cfg.app_response_timeout_s = 0.01
+        observed = []
         wait_for_change = s.ring.wait_change_after
 
-        async def after_input(*args, **kwargs):
-            from freefall.types import Frame
+        async def capture_scroll(t, timeout, client_t=None):
+            # The fake capture has no thread. Publish once the scroll has
+            # actually been submitted, independently of the MCP round trip.
+            assert timeout == s.cfg.app_response_timeout_s
+            frame = Frame(b"changed-" + str(s.ring.seq + 1).encode(), 64, 40, s.clock.now())
+            assert frame.t > t
+            asyncio.get_running_loop().call_soon(s.ring.push, frame)
+            actual = await wait_for_change(t, timeout, client_t)
+            assert actual is frame
+            observed.append(frame.seq)
+            return actual
 
-            # Deliver the synthetic frame once dispatch has completed. The MCP
-            # request can return before or after the input has been posted.
-            s.ring.push(Frame(f"changed-{s.ring.seq + 1}".encode(), 64, 40, s.clock.now()))
-            return await wait_for_change(*args, **kwargs)
-
-        monkeypatch.setattr(s.ring, "wait_change_after", after_input)
+        monkeypatch.setattr(s.ring, "wait_change_after", capture_scroll)
         async with asyncio.timeout(10), create_connected_server_and_client_session(build(s)) as mcp:
 
             async def task(text):
@@ -106,5 +112,23 @@ def test_again_in_a_local_mcp_run(planner, tab, monkeypatch):
 
             assert await task("again") == (["planned"] if tab else first)
             assert requests(planner) == (["Task: again"] if tab else ["Task: Describe this page"])
+            assert len(observed) == (1 if tab else 2)
+
+    asyncio.run(run())
+
+
+def test_local_mcp_scroll_without_a_new_frame_cannot_complete(planner):
+    async def run():
+        s = local_session(Config(provider="fake", decider="fake"))
+        s.cfg.app_response_timeout_s = 0.01
+        async with asyncio.timeout(10), create_connected_server_and_client_session(build(s)) as mcp:
+            started = await mcp.call_tool("freefall_run_task", {"text": "scroll down", "mode": "drive"})
+            assert not started.isError
+            task_id = json.loads(started.content[0].text)["task_id"]
+            await s.job
+            result = await mcp.call_tool("freefall_task_status", {"id": task_id})
+            assert not result.isError
+            assert json.loads(result.content[0].text)["outcome"] == "stopped"
+            assert not planner.calls
 
     asyncio.run(run())

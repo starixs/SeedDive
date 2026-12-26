@@ -546,3 +546,41 @@ def test_clear_commit_lock_rolls_back_and_retries_without_unlinking(tmp_path, mo
     assert not s._pending_fastbrain_purge
     with closing(ColdMemoryStore(path)) as reopened:
         assert reopened.read_file("notes") is None
+
+
+def test_close_drains_failed_and_cancelled_writes_without_spinning(monkeypatch):
+    """Callbacks to discard an already-done task may not have run yet."""
+
+    async def run():
+        session = Session(Config(stt="none"), _FakeWS())
+
+        async def failed_write():
+            raise OSError("offline store unavailable")
+
+        failed = asyncio.create_task(failed_write())
+        cancelled = asyncio.create_task(asyncio.sleep(0))
+        cancelled.cancel()
+        retired = {failed, cancelled}
+        await asyncio.wait(retired)
+        seen = set()
+        shield = asyncio.shield
+
+        def guard(task):
+            if task in retired:
+                # A timeout cannot interrupt a synchronous busy loop.
+                assert task not in seen, "waiting again on an already drained writer"
+                seen.add(task)
+            return shield(task)
+
+        async def retire():
+            for task in retired:
+                session._live_writes.add(task)
+                task.add_done_callback(session._live_writes.discard)
+
+        monkeypatch.setattr(session, "_close_qwen_text_agent", retire)
+        monkeypatch.setattr(asyncio, "shield", guard)
+        await session.close()
+        assert seen == retired and not session._live_writes
+        assert cancelled.cancelled() and isinstance(failed.exception(), OSError)
+
+    asyncio.run(run())
