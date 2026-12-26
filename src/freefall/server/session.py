@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import json
+import logging
 import math
 import ntpath
 import os
@@ -66,7 +67,24 @@ from .dispatch import MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines, strategy
 from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, DisplayRequest, overview
 
+_log = logging.getLogger(__name__)
 HEADER = struct.Struct(">BdI")
+STOP_CANCEL_WAIT_TIMEOUT_S = 3.0
+CLOSE_DRAIN_WRITES_TIMEOUT_S = 3.0
+LOOP_LAG_INTERVAL_S = 0.5
+LOOP_LAG_WARN_THRESHOLD_S = 0.25
+LOOP_LAG_THROTTLE_S = 5.0
+_CALL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
+    "observe": frozenset(),
+    "tasks": frozenset(),
+    "status": frozenset(),
+    "stop": frozenset(),
+    "task_status": frozenset({"id"}),
+    "set_mode": frozenset({"mode"}),
+    "run_task": frozenset({"text", "mode", "provider", "decider"}),
+    "act": frozenset({"lines"}),
+    "decide": frozenset({"questions"}),
+}
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = VALID_MODES
@@ -551,6 +569,7 @@ class Session:
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
         self.guard_stopped = False
+        self._lag_watchdog: asyncio.Task[None] | None = None
         # The user's local memory (recent tasks, stated preferences), sent by
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
@@ -767,8 +786,55 @@ class Session:
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
+        _log.info(
+            "session_created session_id=%s mode=%s capture=%s platform=%s owner=%s",
+            self.id,
+            getattr(self.mode, "value", self.mode),
+            self.capture_mode,
+            self.platform or "unknown",
+            self.owner,
+        )
+        if not self.local and self.ws is not None and getattr(self.ws, "request", None) is not None:
+            self._start_loop_lag_watchdog()
         if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
             self.warming = asyncio.create_task(self.warm_provider())
+
+    def _start_loop_lag_watchdog(
+        self,
+        *,
+        interval_s: float = LOOP_LAG_INTERVAL_S,
+        threshold_s: float = LOOP_LAG_WARN_THRESHOLD_S,
+        throttle_s: float = LOOP_LAG_THROTTLE_S,
+    ) -> asyncio.Task[None] | None:
+        """Start a lightweight cancellable event-loop lag monitor for this live session."""
+        if self._closed or (self._lag_watchdog is not None and not self._lag_watchdog.done()):
+            return self._lag_watchdog
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        async def _watch() -> None:
+            last_warn = -throttle_s
+            while not self._closed:
+                expected = loop.time() + interval_s
+                await asyncio.sleep(interval_s)
+                if self._closed:
+                    break
+                now = loop.time()
+                lag_s = now - expected
+                if lag_s > threshold_s and (now - last_warn) >= throttle_s:
+                    last_warn = now
+                    _log.warning(
+                        "event_loop_lag session_id=%s task_id=%s mode=%s lag_ms=%.1f",
+                        self.id,
+                        self.current,
+                        getattr(self.mode, "value", self.mode),
+                        lag_s * 1000.0,
+                    )
+
+        self._lag_watchdog = loop.create_task(_watch(), name=f"lag-watch-{self.id[:8]}")
+        return self._lag_watchdog
 
     async def warm_provider(self):
         """Get the configured planner ready while the user is still speaking:
@@ -3177,16 +3243,27 @@ class Session:
 
     def _make_macos_audio_gate(self, settings):
         """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
-        from ..audio.silero import SileroDetector
-        from ..skydive.audio_gate import AudioGate
+        from freefall.audio.silero import SileroDetector
+        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
+            _log.warning(
+                "session_firered_vad_unavailable session_id=%s mode=%s reason=%s",
+                self.id,
+                getattr(self.mode, "value", self.mode),
+                detector.reason or detector.backend,
+            )
             raise LiveStartError(
                 f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
                 "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
             )
-        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
+        return AudioGate(
+            detector=detector,
+            profile=settings,
+            allow_fallback=False,
+            max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
+        )
 
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
@@ -3873,16 +3950,26 @@ class Session:
                 return result
             finally:
                 if not (result and result[-1].endswith(" (ok)")):
-                    # Denied, blocked, refused (Guide mode), stopped or failed:
+                    # Denied, blocked, refused, stopped or failed:
                     # the app replaces its "Inserting" note.
-                    await self.emit("error", code="insert", message="Insert did not run")
-                await self.label("Listening")
+                    if not self._closed:
+                        await self.emit("error", code="insert", message="Insert did not run")
+                if not self._closed and not self.stopping:
+                    await self.label("Listening")
 
         self.job = asyncio.create_task(run())
         return self.job
 
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
+            _log.info(
+                "session_stop session_id=%s task_id=%s mode=%s notify=%s nack=%s",
+                self.id,
+                self.current,
+                getattr(self.mode, "value", self.mode),
+                notify,
+                bool(nack_id),
+            )
             self.control_question = None
             self.stopping = True
             self._invalidate_observations()
@@ -3910,13 +3997,38 @@ class Session:
                 # Cancel all before waiting so the planner cannot send another
                 # command while the speech recognizer closes, and a Live batch
                 # has let go of the turn before the next request is accepted.
-                waits = [asyncio.gather(*cancelled, return_exceptions=True)]
+                waits = []
+                if cancelled:
+
+                    async def _wait_cancelled() -> None:
+                        def _consume_exc(t: asyncio.Task) -> None:
+                            if not t.cancelled():
+                                with suppress(Exception):
+                                    t.exception()
+
+                        done, pending = await asyncio.wait(cancelled, timeout=STOP_CANCEL_WAIT_TIMEOUT_S)
+                        if pending:
+                            _log.warning(
+                                "session_stop_cancel_timeout session_id=%s task_id=%s mode=%s pending=%d timeout_s=%.1f",
+                                self.id,
+                                self.current,
+                                getattr(self.mode, "value", self.mode),
+                                len(pending),
+                                STOP_CANCEL_WAIT_TIMEOUT_S,
+                            )
+                            for task in pending:
+                                task.add_done_callback(_consume_exc)
+                        for task in done:
+                            _consume_exc(task)
+
+                    waits.append(_wait_cancelled())
                 if tools:
                     # A cancelled Live tool lets go of the turn first, then sends
                     # its "stopped by the user" reply. A stalled provider socket can
                     # hold that send for tens of seconds: stop waits for it only briefly.
                     waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
-                await asyncio.gather(*waits)
+                if waits:
+                    await asyncio.gather(*waits)
                 if self.current:
                     self._conversation_tasks.pop(self.current, None)
                     self.stopped.add(self.current)
@@ -4001,14 +4113,56 @@ class Session:
 
     async def close(self):
         self._closed = True
+        _log.info(
+            "session_close session_id=%s task_id=%s mode=%s pending=%d",
+            self.id,
+            self.current,
+            getattr(self.mode, "value", self.mode),
+            len(self.pending),
+        )
         if self._local_retry is not None:
             self._local_retry.cancel()
             self._local_retry = None
+        watchdog, self._lag_watchdog = self._lag_watchdog, None
+        if watchdog is not None and not watchdog.done():
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
+        guard_task, self.guard_refresh = self.guard_refresh, None
+        if guard_task is not None and not guard_task.done() and guard_task is not asyncio.current_task():
+            guard_task.cancel()
+            await asyncio.gather(guard_task, return_exceptions=True)
+        for fut in list(self.pending.values()):
+            if not fut.done():
+                fut.cancel()
+        self.pending.clear()
 
         async def _drain_all_live_writes() -> None:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + CLOSE_DRAIN_WRITES_TIMEOUT_S
             while self._live_writes:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    _log.warning(
+                        "session_close_drain_timeout session_id=%s mode=%s pending_writes=%d timeout_s=%.1f",
+                        self.id,
+                        getattr(self.mode, "value", self.mode),
+                        len(self._live_writes),
+                        CLOSE_DRAIN_WRITES_TIMEOUT_S,
+                    )
+                    break
                 pending = list(self._live_writes)
-                await asyncio.gather(*(asyncio.shield(w) for w in pending), return_exceptions=True)
+                try:
+                    async with asyncio.timeout(remaining):
+                        await asyncio.gather(*(asyncio.shield(w) for w in pending), return_exceptions=True)
+                except TimeoutError:
+                    _log.warning(
+                        "session_close_drain_timeout session_id=%s mode=%s pending_writes=%d timeout_s=%.1f",
+                        self.id,
+                        getattr(self.mode, "value", self.mode),
+                        len(self._live_writes),
+                        CLOSE_DRAIN_WRITES_TIMEOUT_S,
+                    )
+                    break
                 # gather can complete synchronously for already-finished
                 # tasks. Their scheduled discard callbacks cannot run while
                 # this loop spins. Retire only the batch we actually drained.
@@ -4030,6 +4184,14 @@ class Session:
             await self.stop(False)
 
     async def call(self, op, **args):
+        allowed = _CALL_ALLOWED_ARGS.get(op)
+        if allowed is not None:
+            if op == "run_task":
+                # Preserve existing contract: control callers passing user=True are forced to user=False.
+                args.pop("user", None)
+            unexpected = set(args) - allowed
+            if unexpected:
+                raise ValueError(f"unexpected argument for {op}: {', '.join(sorted(unexpected))}")
         # A source MCP process can connect to an official app. Enforce the receiving
         # service's edition before starting capture or accepting a model override.
         if op != "status" and raixis_auth.is_official_build():
@@ -4145,6 +4307,8 @@ class Session:
                 return dict(stopped=True)
             case "run_task":
                 args.pop("user", None)
+                if "text" not in args:
+                    raise ValueError("missing text for run_task")
                 # The caller names where frames go only within what the user
                 # configured (public #957): anything else is refused, never
                 # swapped for another backend.
@@ -4155,7 +4319,13 @@ class Session:
                         except ValueError as exc:
                             log(f"refused run_task: {exc}")
                             raise
-                return await self.start(**args, user=False)  # an MCP client, not the user
+                return await self.start(
+                    args["text"],
+                    mode=args.get("mode"),
+                    provider=args.get("provider"),
+                    decider=args.get("decider"),
+                    user=False,
+                )  # an MCP client, not the user
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)
@@ -4172,7 +4342,8 @@ class Session:
                         raise
                     raise ValueError("interrupted") from None
                 finally:
-                    await self.label("Listening")
+                    if not self._closed and not self.stopping:
+                        await self.label("Listening")
             case "decide":
                 # The newest frames go to the decider's model: the menu bar
                 # shows Thinking meanwhile, not idle (#108). A running task

@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from freefall.audio.utterance import clean_transcript
+from freefall.skydive.audio import is_filler_transcript
+from freefall.skydive.context import classify_utterance
+from freefall.skydive.eou import is_abort_phrase
+from freefall.skydive.intent import _NEGATED_OR_HOWTO, _NO_TOUCH, _WAIT_FOR_USER, is_readonly_intent
+from freefall.skydive.mailbox import TemporalAnchor
 
-from .audio import is_filler_transcript
-from .context import classify_utterance
-from .eou import is_abort_phrase
-from .intent import _NEGATED_OR_HOWTO, _NO_TOUCH, _WAIT_FOR_USER, is_readonly_intent
-from .mailbox import TemporalAnchor
-
+_log = logging.getLogger(__name__)
 ArbitrationBranch = Literal["abort", "steer", "follow_up", "absorb"]
 
 
@@ -128,7 +129,7 @@ class BargeInArbiter:
             slots = [key for key, pattern in _SLOTS.items() if pattern.search(words)]
             if len(slots) == 1:
                 slot = slots[0]
-        return ArbitrationDecision(
+        decision = ArbitrationDecision(
             branch,
             anchor,
             slot,
@@ -140,3 +141,15 @@ class BargeInArbiter:
             enqueue_mailbox=enqueue,
             force_steering=branch == "steer",
         )
+        _log.info(
+            "arbiter_decision epoch=%d utterance_id=%d branch=%s reason=%s busy=%s cancel=%s enqueue=%s slot=%s",
+            epoch,
+            self._utterance_id,
+            decision.branch,
+            decision.reason,
+            is_busy,
+            decision.cancel_inflight_step,
+            decision.enqueue_mailbox,
+            decision.slot_key or "none",
+        )
+        return decision

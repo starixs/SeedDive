@@ -83,6 +83,10 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     /// Tests read outgoing events here (no socket needed).
     var sentTap: ((Envelope) -> Void)?
+    /// Tests read outgoing media frames here when no live WebSocket task is attached.
+    var mediaTap: ((MediaFrame) -> Void)?
+    /// Tests can simulate an async in-flight transport (including backpressure) without a real socket.
+    var mediaSender: ((MediaFrame, @escaping (Error?) -> Void) -> Void)?
 
     public func send(_ env: Envelope) {
         guard let text = try? env.encoded() else { return }
@@ -106,38 +110,105 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    public func send(media: MediaFrame, completion: ((Bool) -> Void)? = nil) {
+    /// Enqueues a binary media frame on the active WebSocket task.
+    /// Returns `true` only when the frame was accepted into the transport queue;
+    /// returns `false` (without incrementing `sentFrames`) when no socket task is
+    /// connected or when the in-flight backpressure cap is reached.
+    @discardableResult
+    public func send(media: MediaFrame, completion: ((Bool) -> Void)? = nil) -> Bool {
         let isVideo = media.kind == .jpeg || media.kind == .displaySegment
-        let t: URLSessionWebSocketTask? = lock.withLock {
-            if isVideo {
-                guard _inFlightVideo < maxInFlightVideo else {
-                    _droppedFrames += 1
-                    return nil
-                }
-                _sentFrames += 1
-                if task != nil { _inFlightVideo += 1 }
-            } else {
-                guard _inFlightAudio < maxInFlightAudio else {
-                    _droppedFrames += 1
-                    return nil
-                }
-                _sentFrames += 1
-                if task != nil { _inFlightAudio += 1 }
-            }
-            return task
+        enum DispatchPlan {
+            case rejected
+            case live(URLSessionWebSocketTask, ((MediaFrame) -> Void)?)
+            case customSender((MediaFrame, @escaping (Error?) -> Void) -> Void, ((MediaFrame) -> Void)?)
+            case offlineTap((MediaFrame) -> Void)
         }
-        guard let t else { completion?(false); return }
-        t.send(.data(media.encoded())) { [weak self] err in
-            if let self {
-                self.lock.withLock {
-                    if self.task === t {
-                        if isVideo { self._inFlightVideo = max(0, self._inFlightVideo - 1) }
-                        else { self._inFlightAudio = max(0, self._inFlightAudio - 1) }
+        let plan: DispatchPlan = lock.withLock {
+            if let activeTask = task {
+                if isVideo {
+                    guard _inFlightVideo < maxInFlightVideo else {
+                        _droppedFrames += 1
+                        return .rejected
+                    }
+                    _inFlightVideo += 1
+                } else {
+                    guard _inFlightAudio < maxInFlightAudio else {
+                        _droppedFrames += 1
+                        return .rejected
+                    }
+                    _inFlightAudio += 1
+                }
+                _sentFrames += 1
+                return .live(activeTask, mediaTap)
+            }
+            if let sender = mediaSender {
+                if isVideo {
+                    guard _inFlightVideo < maxInFlightVideo else {
+                        _droppedFrames += 1
+                        return .rejected
+                    }
+                    _inFlightVideo += 1
+                } else {
+                    guard _inFlightAudio < maxInFlightAudio else {
+                        _droppedFrames += 1
+                        return .rejected
+                    }
+                    _inFlightAudio += 1
+                }
+                _sentFrames += 1
+                return .customSender(sender, mediaTap)
+            }
+            if let tap = mediaTap {
+                if isVideo {
+                    guard _inFlightVideo < maxInFlightVideo else {
+                        _droppedFrames += 1
+                        return .rejected
+                    }
+                } else {
+                    guard _inFlightAudio < maxInFlightAudio else {
+                        _droppedFrames += 1
+                        return .rejected
                     }
                 }
-                if let err { self.closed("send failed: \(err.localizedDescription)", for: t) }
+                _sentFrames += 1
+                return .offlineTap(tap)
             }
-            completion?(err == nil)
+            // No live socket (`task == nil`): do not increment `_sentFrames`.
+            return .rejected
+        }
+        switch plan {
+        case .rejected:
+            completion?(false)
+            return false
+        case .offlineTap(let tap):
+            tap(media)
+            completion?(true)
+            return true
+        case .customSender(let sender, let tap):
+            tap?(media)
+            sender(media) { [weak self] err in
+                self?.lock.withLock {
+                    if isVideo { self?._inFlightVideo = max(0, (self?._inFlightVideo ?? 0) - 1) }
+                    else { self?._inFlightAudio = max(0, (self?._inFlightAudio ?? 0) - 1) }
+                }
+                completion?(err == nil)
+            }
+            return true
+        case .live(let t, let tap):
+            tap?(media)
+            t.send(.data(media.encoded())) { [weak self] err in
+                if let self {
+                    self.lock.withLock {
+                        if self.task === t {
+                            if isVideo { self._inFlightVideo = max(0, self._inFlightVideo - 1) }
+                            else { self._inFlightAudio = max(0, self._inFlightAudio - 1) }
+                        }
+                    }
+                    if let err { self.closed("send failed: \(err.localizedDescription)", for: t) }
+                }
+                completion?(err == nil)
+            }
+            return true
         }
     }
 

@@ -131,6 +131,55 @@ pub fn link_target(stream: &Stream, remote: &[RemoteNode]) -> Result<Link, Strin
     }
 }
 
+/// Shared state between the PipeWire capture thread and `PortalCapture`.
+/// Once a stream errors or disconnects, it transitions to `Closed` and drops
+/// any cached frame so `PortalCapture::grab` never keeps returning frozen pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LatestFrame<T> {
+    Pending,
+    Frame(T),
+    Closed(String),
+}
+
+/// Publish a new frame into `slot` unless the stream is already closed.
+/// Sends `Ok(())` on `ready` only on the transition from `Pending` to `Frame`.
+pub fn publish_frame_state<T>(slot: &Mutex<LatestFrame<T>>, frame: T, ready: &mpsc::Sender<Result<(), String>>) {
+    let Ok(mut guard) = slot.lock() else { return };
+    if matches!(*guard, LatestFrame::Closed(_)) {
+        return;
+    }
+    let was_pending = matches!(*guard, LatestFrame::Pending);
+    *guard = LatestFrame::Frame(frame);
+    if was_pending {
+        let _ = ready.send(Ok(()));
+    }
+}
+
+/// Transition `slot` into the terminal `Closed` state, dropping any stale frame
+/// and waking a first-frame waiter if still blocked.
+pub fn terminate_frame_state<T>(
+    slot: &Mutex<LatestFrame<T>>,
+    reason: String,
+    ready: &mpsc::Sender<Result<(), String>>,
+) {
+    let Ok(mut guard) = slot.lock() else { return };
+    if matches!(*guard, LatestFrame::Closed(_)) {
+        return;
+    }
+    *guard = LatestFrame::Closed(reason.clone());
+    let _ = ready.send(Err(reason));
+}
+
+/// Read the latest frame or surface the terminal stream error immediately.
+pub fn read_frame_state<T: Clone>(slot: &Mutex<LatestFrame<T>>) -> Result<Option<T>, String> {
+    let guard = slot.lock().map_err(|_| "pipewire: frame lock poisoned".to_string())?;
+    match &*guard {
+        LatestFrame::Pending => Ok(None),
+        LatestFrame::Frame(f) => Ok(Some(f.clone())),
+        LatestFrame::Closed(err) => Err(err.clone()),
+    }
+}
+
 /// Stores the newest frame; the first one also says the stream is ready.
 /// The portal starts the stream before the compositor has drawn into it,
 /// and until then there is nothing to send and (KDE window streams) no
@@ -418,5 +467,35 @@ mod tests {
                 on_screen: true
             }]
         );
+    }
+
+    #[test]
+    fn terminated_stream_stops_returning_frozen_frames_and_rejects_late_frames() {
+        let slot: Mutex<LatestFrame<[u32; 2]>> = Mutex::new(LatestFrame::Pending);
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(read_frame_state(&slot), Ok(None));
+
+        publish_frame_state(&slot, [1280, 720], &tx);
+        assert_eq!(wait_for_first_frame(&rx, Duration::ZERO), Ok(()));
+        assert_eq!(read_frame_state(&slot), Ok(Some([1280, 720])));
+
+        // Post-first-frame disconnect drops the old frame and makes grab fail immediately.
+        terminate_frame_state(&slot, stream_failed("stream closed"), &tx);
+        let err = read_frame_state(&slot).unwrap_err();
+        assert!(err.contains("stream closed"), "{err}");
+
+        // Late frames cannot resurrect a terminated stream.
+        publish_frame_state(&slot, [1920, 1080], &tx);
+        assert!(read_frame_state(&slot).is_err());
+    }
+
+    #[test]
+    fn termination_before_first_frame_unblocks_waiter_immediately() {
+        let slot: Mutex<LatestFrame<[u32; 2]>> = Mutex::new(LatestFrame::Pending);
+        let (tx, rx) = mpsc::channel();
+        terminate_frame_state(&slot, stream_failed("no more input formats"), &tx);
+        let err = wait_for_first_frame(&rx, Duration::ZERO).unwrap_err();
+        assert!(err.contains("no video format StarDive can read"), "{err}");
+        assert!(read_frame_state(&slot).is_err());
     }
 }

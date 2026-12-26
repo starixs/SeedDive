@@ -45,6 +45,7 @@ use windows::core::{BOOL, Interface};
 use super::d3d_tile_diff::{BackendMode, D3dTileDiffer};
 use super::jpeg::Jpeg;
 use super::probe;
+use crate::capture_tiles::{CachedFrame, SentTiles};
 use crate::frame::{self, Bgra, Layer};
 use crate::winlist;
 
@@ -326,12 +327,6 @@ fn commit_rechecked_capture(
     FrameCaptureTime::Known(at)
 }
 
-#[derive(Clone)]
-struct CachedFrame {
-    image: Bgra,
-    captured_at: Option<Instant>,
-}
-
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
@@ -401,10 +396,7 @@ impl Stream {
         }
         if let Ok(img) = read {
             let changed = self.last.as_ref().map(|c| &c.image) != Some(&img);
-            self.last = Some(CachedFrame {
-                image: img,
-                captured_at,
-            });
+            self.last = Some(CachedFrame::new(img, captured_at, None));
             if changed {
                 self.dirty = true;
             }
@@ -452,10 +444,7 @@ impl Stream {
                 .map_err(err("recreate"))?;
             self.size = content;
         }
-        self.last = Some(CachedFrame {
-            image: img?,
-            captured_at,
-        });
+        self.last = Some(CachedFrame::new(img?, captured_at, None));
         Ok(true)
     }
 
@@ -510,10 +499,7 @@ impl Stream {
                             .map_err(err("recreate"))?;
                         self.size = content;
                     }
-                    self.last = Some(CachedFrame {
-                        image: img?,
-                        captured_at,
-                    });
+                    self.last = Some(CachedFrame::new(img?, captured_at, Some(summary.clone())));
                     self.dirty = true;
                 } else {
                     // Static frame: 0 bytes of 8.3 MiB full-frame readback!
@@ -539,10 +525,7 @@ impl Stream {
                         .map_err(err("recreate"))?;
                     self.size = content;
                 }
-                self.last = Some(CachedFrame {
-                    image: img?,
-                    captured_at,
-                });
+                self.last = Some(CachedFrame::new(img?, captured_at, None));
                 self.dirty = true;
                 Err(format!("gpu_tile_fallback: {gpu_err:?}"))
             }
@@ -559,7 +542,7 @@ impl Stream {
         gpu: &mut Option<D3dTileDiffer>,
         full_monitor: bool,
         upper_bound: Instant,
-    ) -> Result<(&CachedFrame, Option<TileDiffSummary>, bool), String> {
+    ) -> Result<(&mut CachedFrame, Option<TileDiffSummary>, bool), String> {
         let deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
@@ -607,10 +590,7 @@ impl Stream {
                         .map_err(err("recreate"))?;
                     self.size = content;
                 }
-                self.last = Some(CachedFrame {
-                    image: img?,
-                    captured_at,
-                });
+                self.last = Some(CachedFrame::new(img?, captured_at, gpu_summary.clone()));
                 received_fresh = true;
             }
             if self.last.is_some() || Instant::now() >= deadline {
@@ -620,7 +600,7 @@ impl Stream {
         }
         self.dirty = false;
         self.last
-            .as_ref()
+            .as_mut()
             .map(|frame| (frame, gpu_summary, received_fresh))
             .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
@@ -674,10 +654,7 @@ impl Stream {
                             .map_err(err("recreate"))?;
                         self.size = content;
                     }
-                    self.last = Some(CachedFrame {
-                        image: img?,
-                        captured_at,
-                    });
+                    self.last = Some(CachedFrame::new(img?, captured_at, None));
                     pending = frame_pending;
                 }
             }
@@ -788,10 +765,12 @@ pub struct WinCapture {
     /// Plan B (D3D11 Compute Shader) 32x32 tile grid differ; None when `cpu` mode,
     /// unsupported/WARP adapter, or after runtime GPU device-removed auto-fallback.
     gpu_tile: Option<D3dTileDiffer>,
-    /// Latest computed 32x32 tile summary to attach to `FrameMeta`.
+    /// Last local change summary. Only its damage hint is used on the wire.
     last_tile: Option<TileDiffSummary>,
-    /// True when `last_tile` was freshly computed on GPU for the current monitor frame.
+    /// The local sample or heartbeat has already supplied the damage hint.
     gpu_tile_fresh: bool,
+    /// The metadata baseline advances only on successful frame delivery.
+    sent_tiles: SentTiles,
     /// Uncompressed post-fit BGRA of the last encoded frame, recorded into `roi_frames` on send.
     last_encoded_bgra: Option<Arc<Bgra>>,
     /// 16-frame ring of uncompressed BGRA frames for `<0.5 ms` Gate 3 `64x64` ROI checks.
@@ -844,6 +823,7 @@ impl WinCapture {
             gpu_tile,
             last_tile: None,
             gpu_tile_fresh: false,
+            sent_tiles: SentTiles::default(),
             last_encoded_bgra: None,
             roi_frames: VecDeque::with_capacity(16),
         })
@@ -875,6 +855,7 @@ impl WinCapture {
         }
         self.last_tile = None;
         self.gpu_tile_fresh = false;
+        self.sent_tiles = SentTiles::default();
         self.roi_frames.clear();
     }
 
@@ -883,7 +864,7 @@ impl WinCapture {
         display: u32,
         plan_region: [f64; 4],
         upper_bound: Instant,
-    ) -> Result<(&Bgra, [i32; 4]), String> {
+    ) -> Result<(Bgra, Arc<TileDiffSummary>), String> {
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -920,13 +901,16 @@ impl WinCapture {
             && self.gate.has_baseline()
             && let Some(prev) = self.last_tile.as_ref()
         {
-            // Static heartbeat: WGC delivered no new pixels, so reuse the cached
-            // 32x32 grid with 0.0 diff ratios instead of rescanning 8.3 MiB on CPU.
+            // Preserve the local heartbeat hint. The poll may already have
+            // consumed a newer image, so this is not the grid for the JPEG.
             self.last_tile = Some(prev.as_unchanged());
             self.gpu_tile_fresh = true;
         }
-        let img = &self.streams.get(&key).unwrap().last.as_ref().unwrap().image;
-        Ok((img, m.rect))
+        cached.monitor_view(
+            [m.rect[0] as f64, m.rect[1] as f64],
+            plan_region,
+            (!self.gpu_tile_fresh).then_some(&mut self.cpu_tile),
+        )
     }
 
     fn window_frame(
@@ -965,15 +949,21 @@ impl WinCapture {
         }
     }
 
-    fn encode(&mut self, img: Bgra, dpi: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    fn encode(
+        &mut self,
+        img: Bgra,
+        dpi: u32,
+        owner: Option<TargetBinding>,
+        tiles: Option<Arc<TileDiffSummary>>,
+    ) -> Result<Frame, String> {
         let grid = FrameGate::sample_bgra(&img.data, img.width, img.height);
         let changed = self.gate.diff(&grid, img.width, img.height).is_some();
         self.pending_commit = Some((grid, changed));
-        // Produce 32x32 privacy-masked tile grid & fine-change summary for FrameMeta.
-        // If GPU already computed it for this exact monitor frame during sample_change, reuse it.
+        // Private captures reduce only the final black-composited view.
+        let tiles =
+            tiles.unwrap_or_else(|| Arc::new(self.cpu_tile.evaluate(&img.data, img.width, img.height, &[], None)));
         if !self.gpu_tile_fresh {
-            let summary = self.cpu_tile.evaluate(&img.data, img.width, img.height, &[], None);
-            self.last_tile = Some(summary);
+            self.last_tile = Some((*tiles).clone());
         }
         self.gpu_tile_fresh = false;
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
@@ -981,6 +971,7 @@ impl WinCapture {
         let img = frame::fit(img, max_edge);
         let jpeg = self.jpeg.encode(&img)?;
         let (width, height) = (img.width, img.height);
+        self.sent_tiles.stage(tiles);
         self.last_encoded_bgra = Some(Arc::new(img));
         Ok(Frame {
             jpeg,
@@ -1286,6 +1277,7 @@ impl Capture for WinCapture {
         {
             self.gate.commit(grid);
         }
+        self.sent_tiles.commit();
         self.cpu_tile.commit();
         if let Some(gpu) = self.gpu_tile.as_mut()
             && gpu.commit().is_err()
@@ -1304,6 +1296,7 @@ impl Capture for WinCapture {
         }
         self.last_tile = None;
         self.gpu_tile_fresh = false;
+        self.sent_tiles = SentTiles::default();
     }
 
     fn supports_tile_grid(&self) -> bool {
@@ -1311,7 +1304,10 @@ impl Capture for WinCapture {
     }
 
     fn last_tile_diff(&self) -> Option<TileDiffSummary> {
-        self.last_tile.clone()
+        let mut wire = self.sent_tiles.summary()?;
+        // Keep the existing local damage hint used by the planner's replan watch.
+        wire.changed_rect = self.last_tile.as_ref()?.changed_rect;
+        Some(wire)
     }
 
     fn record_sent_frame(&mut self, seq: u32) {
@@ -1389,9 +1385,12 @@ impl WinCapture {
         let dpi = self.display_dpi(display);
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let (img, rect) = self.monitor_stream(display, plan.region, grab_started)?;
-            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return Ok((self.encode(img, dpi, None)?, FrameCaptureTime::Unsupported, None));
+            let (img, tiles) = self.monitor_stream(display, plan.region, grab_started)?;
+            return Ok((
+                self.encode(img, dpi, None, Some(tiles))?,
+                FrameCaptureTime::Unsupported,
+                None,
+            ));
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -1453,7 +1452,7 @@ impl WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        Ok((self.encode(img, dpi, Some(target))?, single_window_time, pending))
+        Ok((self.encode(img, dpi, Some(target), None)?, single_window_time, pending))
     }
 }
 
@@ -1504,10 +1503,7 @@ mod tests {
             upper_bound: bound,
         };
 
-        let mut cached = CachedFrame {
-            image: Bgra::black(1, 1),
-            captured_at: None,
-        };
+        let mut cached = CachedFrame::new(Bgra::black(1, 1), None, None);
         for qpc in [Some((rel - 1, freq)), None] {
             assert_eq!(
                 commit_rechecked_capture(Some(&mut cached), pending(), recheck_now, qpc, |_| None),
@@ -1520,10 +1516,7 @@ mod tests {
             FrameCaptureTime::Unavailable
         );
 
-        let mut late = CachedFrame {
-            image: Bgra::black(1, 1),
-            captured_at: None,
-        };
+        let mut late = CachedFrame::new(Bgra::black(1, 1), None, None);
         assert_eq!(
             commit_rechecked_capture(
                 Some(&mut late),
