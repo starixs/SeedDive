@@ -14,14 +14,24 @@ use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_QUIT,
 };
 
 use crate::hooks::{self, Pumped};
 
 type FinalGateHook = (Arc<FinalReviewGate>, Instant);
-static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+// A hook that is still winding down can only signal its original run.
+struct HookSink {
+    tx: Sender<UserEvent>,
+    background: bool,
+    kill: freefall_client_core::safety::KillSwitch,
+    emergency: Option<Box<dyn Fn() + Send>>,
+}
+thread_local! {
+    static SINK: std::cell::RefCell<Option<HookSink>> = const { std::cell::RefCell::new(None) };
+}
 /// Optional synchronous Gate 1 fence updated directly on the low-level hook thread.
 static FINAL_GATE: OnceLock<Mutex<Option<FinalGateHook>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
@@ -74,23 +84,37 @@ pub fn user_input_count() -> u64 {
     USER_INPUT.load(Ordering::SeqCst)
 }
 
-fn forward(e: Option<UserEvent>) {
-    if let Some(e) = &e
-        && hooks::counts_as_user_input(e)
-    {
-        USER_INPUT.fetch_add(1, Ordering::SeqCst);
-        if let Some(slot) = FINAL_GATE.get()
-            && let Ok(guard) = slot.try_lock()
-            && let Some((gate, started)) = guard.as_ref()
-        {
-            gate.record_interrupt(started.elapsed().as_secs_f64(), true);
+impl HookSink {
+    fn forward(&mut self, e: UserEvent) {
+        if hooks::counts_as_user_input(&e) {
+            if matches!(
+                e.kind,
+                freefall_client_core::safety::UserEventKind::KeyDown { escape: true }
+            ) && self.kill.on_escape(e.t)
+                && let Some(stop) = &self.emergency
+            {
+                stop();
+            }
+            USER_INPUT.fetch_add(1, Ordering::SeqCst);
+            if !self.background
+                && let Some(slot) = FINAL_GATE.get()
+                && let Ok(guard) = slot.try_lock()
+                && let Some((gate, started)) = guard.as_ref()
+            {
+                gate.record_interrupt(started.elapsed().as_secs_f64(), true);
+            }
         }
+        let _ = self.tx.send(e);
     }
-    if let (Some(e), Some(sink)) = (e, SINK.get())
-        && let Ok(guard) = sink.lock()
-        && let Some(tx) = guard.as_ref()
-    {
-        let _ = tx.send(e);
+}
+
+fn forward(e: Option<UserEvent>) {
+    if let Some(e) = e {
+        SINK.with_borrow_mut(|slot| {
+            if let Some(sink) = slot {
+                sink.forward(e);
+            }
+        });
     }
 }
 
@@ -135,19 +159,35 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     thread: u32,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
+        Self::start_inner(false, None)
+    }
+
+    pub fn start_for_run(background: bool, emergency: impl Fn() + Send + 'static) -> Result<Monitor, String> {
+        Self::start_inner(background, Some(Box::new(emergency)))
+    }
+
+    fn start_inner(background: bool, emergency: Option<Box<dyn Fn() + Send>>) -> Result<Monitor, String> {
         let (tx, rx) = channel();
-        let sink = SINK.get_or_init(|| Mutex::new(None));
-        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        std::thread::Builder::new()
+        // Only one monitor owns the process-wide motion counters at a time.
+        // A lost hook from the previous (already joined) run cannot veto this one.
+        LOST.store(false, Ordering::SeqCst);
+        let worker = std::thread::Builder::new()
             .name("freefall-input-monitor".into())
             .spawn(move || {
+                SINK.replace(Some(HookSink {
+                    tx,
+                    background,
+                    emergency,
+                    kill: freefall_client_core::safety::KillSwitch::new(),
+                }));
                 // SAFETY: hooks are installed and removed on this thread, which
                 // runs the message loop they need.
                 unsafe {
@@ -167,8 +207,14 @@ impl Monitor {
                             return;
                         }
                     };
-                    let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+                    // Ensure the queue exists before Drop can post WM_QUIT.
                     let mut msg = MSG::default();
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    if ready_tx.send(Ok(GetCurrentThreadId())).is_err() {
+                        let _ = UnhookWindowsHookEx(kb);
+                        let _ = UnhookWindowsHookEx(ms);
+                        return;
+                    }
                     loop {
                         match hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0) {
                             Pumped::Message => {
@@ -179,6 +225,11 @@ impl Monitor {
                             Pumped::Failed => {
                                 // Never spin on -1: end the loop and stop the session.
                                 LOST.store(true, Ordering::SeqCst);
+                                SINK.with_borrow(|slot| {
+                                    if let Some(stop) = slot.as_ref().and_then(|s| s.emergency.as_ref()) {
+                                        stop();
+                                    }
+                                });
                                 break;
                             }
                         }
@@ -191,7 +242,11 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        Ok(Monitor {
+            rx,
+            thread,
+            worker: Some(worker),
+        })
     }
 
     /// Everything the user did since the last call. If the hook thread died,
@@ -213,14 +268,41 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         detach_final_gate();
-        if let Some(sink) = SINK.get()
-            && let Ok(mut g) = sink.lock()
+        // Only the retiring owner waits here, never the hook or the stop
+        // handler. Otherwise an old hook could update the next run's gate.
+        // SAFETY: the thread created its message queue before reporting ready.
+        if let Some(worker) = self.worker.take()
+            && (worker.is_finished()
+                || unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok())
         {
-            *g = None;
+            let _ = worker.join();
         }
-        // SAFETY: ends the hook thread's message loop; it unhooks itself.
-        unsafe {
-            let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_input_and_tagged_esc_do_not_stop_but_physical_double_escape_does() {
+        let (tx, _rx) = channel();
+        let token = freefall_client_core::final_gate::RunInterrupt::default();
+        let run = token.clone();
+        let mut sink = HookSink {
+            tx,
+            background: true,
+            kill: freefall_client_core::safety::KillSwitch::new(),
+            emergency: Some(Box::new(move || {
+                run.stop();
+            })),
+        };
+        sink.forward(hooks::mouse(hooks::WM_LBUTTONDOWN, 0, 0.1).unwrap());
+        for (vk, tag, t) in [(65, 0, 0.2), (27, crate::keys::EXTRA_INFO, 0.3), (27, 0, 0.4)] {
+            sink.forward(hooks::keyboard(hooks::WM_KEYDOWN, vk, tag, t).unwrap());
+            assert!(!token.stopped());
         }
+        sink.forward(hooks::keyboard(hooks::WM_KEYDOWN, 27, 0, 0.8).unwrap());
+        assert!(token.stopped());
     }
 }

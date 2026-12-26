@@ -380,11 +380,19 @@ fn notify_stop(app: &AppHandle) {
 }
 
 fn stop(app: &AppHandle) {
-    // Gate new samples before joining the capture threads and stopping the WS session.
-    app.state::<NativeMicGate>().open.store(false, Ordering::Release);
-    app.state::<native_audio::NativeAudioService>().stop(None);
-    app.state::<session_host::SessionHost>().stop_active();
+    if !app.state::<session_host::SessionHost>().stop_active() {
+        cancel_local(app);
+    }
     notify_stop(app);
+}
+
+fn cancel_local(app: &AppHandle) {
+    let gate = app.state::<NativeMicGate>();
+    let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
+    gate.open.store(false, Ordering::Release);
+    *stream = None;
+    app.state::<native_audio::NativeAudioService>().interrupt();
+    drop(stream);
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit("cancel", ());
     clear_overlay(app);
@@ -447,7 +455,7 @@ fn panel(app: AppHandle, window: WebviewWindow, action: &str) -> Result<(), Stri
 
 #[tauri::command]
 fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, approved: bool) -> Result<(), String> {
-    if window.label() != "island" || confirm_id.is_empty() || confirm_id.len() > 128 {
+    if window.label() != "island" || confirm_id.is_empty() || confirm_id.len() > 149 {
         return Err("拒绝请求".into());
     }
     app.state::<session_host::SessionHost>()
@@ -518,7 +526,7 @@ fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
+fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Reservation>) -> Result<Value, String> {
     if let Some(fields) = req.as_object_mut() {
         fields.remove("_previous");
     }
@@ -536,12 +544,14 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
                 .is_none_or(|p| !p.signed)
-            && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}))
+            && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}), None)
         {
             app.state::<session_host::SessionHost>()
                 .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
         }
-        return app.state::<session_host::SessionHost>().run_task(app.clone(), req);
+        return app
+            .state::<session_host::SessionHost>()
+            .run(reservation.ok_or("会话不可用")?, app.clone(), req);
     }
     if op == "live" {
         if req["provider"].as_str().unwrap_or("raixis") == "raixis"
@@ -550,11 +560,13 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 .cached_raixis_profile()
                 .is_none_or(|p| !p.signed)
         {
-            let val = execute(app.clone(), json!({"op": "whoami"}))?;
+            let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
             app.state::<session_host::SessionHost>()
                 .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
         }
-        return app.state::<session_host::SessionHost>().run_live(app.clone(), req);
+        return app
+            .state::<session_host::SessionHost>()
+            .run(reservation.ok_or("会话不可用")?, app.clone(), req);
     }
     let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
@@ -891,12 +903,15 @@ async fn native_mic_start(
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
+    let generation = {
+        let gate = app.state::<NativeMicGate>();
+        let mut current = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
+        gate.open.store(false, Ordering::Release);
+        *current = Some(stream.clone());
+        app.state::<native_audio::NativeAudioService>().generation()
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let gate_state = app.state::<NativeMicGate>();
-        gate_state.open.store(false, Ordering::Release);
-        if let Ok(mut s) = gate_state.stream.lock() {
-            *s = Some(stream.clone());
-        }
         let gate_open = gate_state.open.clone();
         let app_pkt = app.clone();
         let app_status = app.clone();
@@ -910,7 +925,16 @@ async fn native_mic_start(
             process_loopback: None,
         };
         let on_pcm: native_audio::RawPcmCallback = Arc::new(move |sid, pcm, rms| {
-            if !gate_open.load(Ordering::Acquire) {
+            if !gate_open.load(Ordering::Acquire)
+                || app_pkt
+                    .state::<NativeMicGate>()
+                    .stream
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.clone())
+                    .as_deref()
+                    != Some(sid)
+            {
                 return;
             }
             app_pkt
@@ -936,7 +960,7 @@ async fn native_mic_start(
         });
         match app
             .state::<native_audio::NativeAudioService>()
-            .start_raw_20ms(cfg, on_pcm, Some(on_status))
+            .start_current(generation, cfg, on_pcm, Some(on_status))
         {
             Ok(info) => Ok(json!({
                 "ok": true,
@@ -963,7 +987,9 @@ fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: 
         return;
     }
     let gate = app.state::<NativeMicGate>();
-    if gate.stream.lock().ok().and_then(|s| s.clone()).as_deref() == Some(stream.as_str()) {
+    if let Ok(current) = gate.stream.lock()
+        && current.as_deref() == Some(stream.as_str())
+    {
         gate.open.store(open, Ordering::Release);
     }
 }
@@ -975,15 +1001,11 @@ async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<S
     }
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let gate = app.state::<NativeMicGate>();
-        let matches_active = match (stream.as_deref(), gate.stream.lock().ok().and_then(|s| s.clone())) {
-            (Some(req), Some(cur)) => req == cur,
-            (None, _) => true,
-            _ => false,
-        };
-        if matches_active {
-            gate.open.store(false, Ordering::Release);
-            if let Ok(mut s) = gate.stream.lock() {
-                *s = None;
+        {
+            let mut current = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
+            if stream.is_none() || *current == stream {
+                gate.open.store(false, Ordering::Release);
+                *current = None;
             }
         }
         app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
@@ -1182,9 +1204,19 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
     {
         return Err("拒绝请求".into());
     }
-    tauri::async_runtime::spawn_blocking(move || execute(app, req))
-        .await
-        .map_err(|_| "本机服务中断")?
+    let reservation = if matches!(req["op"].as_str(), Some("task" | "live")) {
+        Some(app.state::<session_host::SessionHost>().reserve(app.clone())?)
+    } else {
+        None
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(r) = &reservation {
+            r.monitor(req["mode"] == "background")?;
+        }
+        execute(app, req, reservation.as_ref())
+    })
+    .await
+    .map_err(|_| "本机服务中断")?
 }
 
 fn main() {

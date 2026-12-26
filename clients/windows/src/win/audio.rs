@@ -785,29 +785,41 @@ impl NativeAudioService {
 
     /// Stop any running session (or only the matching `stream_id` if provided).
     pub fn stop(&self, stream_id: Option<&str>) {
-        let prev = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let matches_active = match (&st.active, stream_id) {
-                (Some(s), Some(target)) => s.stream_id == target,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            let matches_pending = match (&st.pending_stream_id, stream_id) {
-                (Some(p), Some(target)) => p == target,
-                (_, None) => true,
-                (None, _) => false,
-            };
-            if stream_id.is_none() || matches_active || matches_pending {
-                st.generation = st.generation.wrapping_add(1);
-            }
-            if matches_pending {
-                st.pending_stream_id = None;
-            }
-            if matches_active { st.active.take() } else { None }
-        };
-        if let Some(session) = prev {
+        if let Some(session) = self.take_session(stream_id) {
             session.shutdown();
         }
+    }
+
+    /// Invalidate pending starts and signal WASAPI synchronously. Only the
+    /// detached, old session can be joined by the reaper.
+    pub fn interrupt(&self) {
+        if let Some(session) = self.take_session(None) {
+            session.stop_flag.store(true, Ordering::Release);
+            session.stop_event.signal();
+            session.ring.clear();
+            thread::spawn(move || session.shutdown());
+        }
+    }
+
+    fn take_session(&self, stream_id: Option<&str>) -> Option<ActiveSession> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_active = match (&st.active, stream_id) {
+            (Some(s), Some(target)) => s.stream_id == target,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let matches_pending = match (&st.pending_stream_id, stream_id) {
+            (Some(p), Some(target)) => p == target,
+            (_, None) => true,
+            (None, _) => false,
+        };
+        if stream_id.is_none() || matches_active || matches_pending {
+            st.generation = st.generation.wrapping_add(1);
+        }
+        if matches_pending {
+            st.pending_stream_id = None;
+        }
+        if matches_active { st.active.take() } else { None }
     }
 
     fn clear_pending_if_current(&self, my_gen: u64) {
@@ -827,7 +839,7 @@ impl NativeAudioService {
         on_packet: PacketCallback,
         on_status: Option<StatusCallback>,
     ) -> Result<StartInfo, String> {
-        self.start_inner(config, PacketSink::Base64(on_packet), on_status)
+        self.start_inner(config, PacketSink::Base64(on_packet), on_status, None)
     }
 
     /// Start native WASAPI mic capture (and optional loopback + local AEC), emitting
@@ -839,7 +851,21 @@ impl NativeAudioService {
         on_pcm: RawPcmCallback,
         on_status: Option<StatusCallback>,
     ) -> Result<StartInfo, String> {
-        self.start_inner(config, PacketSink::Raw20ms(on_pcm), on_status)
+        self.start_inner(config, PacketSink::Raw20ms(on_pcm), on_status, None)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).generation
+    }
+
+    pub fn start_current(
+        &self,
+        generation: u64,
+        config: CaptureConfig,
+        on_pcm: RawPcmCallback,
+        on_status: Option<StatusCallback>,
+    ) -> Result<StartInfo, String> {
+        self.start_inner(config, PacketSink::Raw20ms(on_pcm), on_status, Some(generation))
     }
 
     fn start_inner(
@@ -847,9 +873,13 @@ impl NativeAudioService {
         config: CaptureConfig,
         sink: PacketSink,
         on_status: Option<StatusCallback>,
+        expected: Option<u64>,
     ) -> Result<StartInfo, String> {
         let (my_gen, prev) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if expected.is_some_and(|g| g != st.generation) {
+                return Err("capture cancelled".into());
+            }
             st.generation = st.generation.wrapping_add(1);
             let next_gen = st.generation;
             st.pending_stream_id = Some(config.stream_id.clone());
@@ -1353,6 +1383,24 @@ const MAX_PLAYBACK_QUEUE_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 8;
 /// Release idle WASAPI render endpoint after 2 seconds of silence.
 const RENDER_IDLE_CLOSE: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+#[test]
+fn emergency_invalidates_pending_mic_start_without_opening_devices() {
+    let service = NativeAudioService::new();
+    let generation = service.generation();
+    service.interrupt();
+    let cfg = CaptureConfig {
+        stream_id: "old".into(),
+        device_id: None,
+        device_label: None,
+        echo_cancel: false,
+        process_loopback: None,
+    };
+    let result = service.start_current(generation, cfg, Arc::new(|_, _, _| unreachable!()), None);
+    assert_eq!(result.unwrap_err(), "capture cancelled");
+    assert!(service.state.lock().unwrap().active.is_none());
+}
+
 struct PlaybackState {
     queue: VecDeque<f32>,
     flush_epoch: u64,
@@ -1419,7 +1467,7 @@ impl NativeVoicePlayer {
         }
         let (lock, cv) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
-            if guard.stopped {
+            if guard.stopped || super::interrupt::check().is_err() {
                 return;
             }
             for s in mono {

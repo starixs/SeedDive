@@ -756,6 +756,7 @@ mod os {
                     "stale_target".into()
                 });
             }
+            crate::win::interrupt::check()?;
             let posted_at = Instant::now();
             // SAFETY: single SetValue call on the verified, auto-focus-disabled UIA element.
             let write_res = unsafe { pat.SetValue(&text) };
@@ -767,6 +768,7 @@ mod os {
 
             let deadline = Instant::now() + SETTLE_TIMEOUT;
             loop {
+                crate::win::interrupt::check()?;
                 match this
                     .verify(ReadMode::Readback(expected_digest))
                     .map_err(str::to_string)?

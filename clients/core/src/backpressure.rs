@@ -4,7 +4,8 @@
 //! `maxInFlightAudio = 64`):
 //! - Control frames (`stop` / `input.nack`, `live.start`, `live.stop`,
 //!   `input.text.append`, `confirm.reply`, `memory.set`, `computer.command.results`,
-//!   etc.) live in an unbounded strict-priority queue and are NEVER dropped.
+//!   etc.) are never dropped during normal operation. Emergency termination
+//!   explicitly revokes the entire outgoing queue except the final stop.
 //! - Media frames live in bounded queues (`video <= 16`, `audio <= 64`). When
 //!   saturated, oldest queued media frames are actively dropped and counted so
 //!   control latency stays bounded (`< 50 ms`) and the brain always receives the
@@ -16,6 +17,7 @@
 //!   callers so the host can surface the failure and reconnect (never silently
 //!   swallowed).
 
+use crate::final_gate::RunInterrupt;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -86,10 +88,17 @@ struct VideoPacket {
     meta: Option<String>,
 }
 
+struct Emergency {
+    run: RunInterrupt,
+    notice: Box<dyn FnOnce() -> String + Send>,
+}
+
 struct OutboundState {
     control: VecDeque<ControlFrame>,
     audio: VecDeque<Vec<u8>>,
     video: VecDeque<VideoPacket>,
+    emergency: Option<Emergency>,
+    aborted: bool,
     incoming_ready: bool,
     closed: bool,
     fatal_error: Option<String>,
@@ -102,6 +111,8 @@ impl OutboundState {
             control: VecDeque::new(),
             audio: VecDeque::new(),
             video: VecDeque::new(),
+            emergency: None,
+            aborted: false,
             incoming_ready: false,
             closed: false,
             fatal_error: None,
@@ -113,7 +124,29 @@ impl OutboundState {
         !self.control.is_empty() || !self.audio.is_empty() || !self.video.is_empty()
     }
 
+    fn revoked(&self) -> bool {
+        self.aborted || self.emergency.as_ref().is_some_and(|e| e.run.stopped())
+    }
+
+    /// Check on the I/O side as well as on producers. The stop can race a
+    /// queued approval, an audio callback or Drop on the session worker.
+    fn apply_stop(&mut self) {
+        if self.revoked()
+            && let Some(emergency) = self.emergency.take()
+        {
+            self.aborted = true;
+            self.closed = true;
+            self.audio.clear();
+            self.video.clear();
+            self.control.clear();
+            self.control.push_back(ControlFrame::Text((emergency.notice)()));
+        }
+    }
+
     fn check_writable(&self) -> Result<(), String> {
+        if self.revoked() {
+            return Err("transport stopped".into());
+        }
         if let Some(err) = &self.fatal_error {
             return Err(err.clone());
         }
@@ -303,6 +336,27 @@ impl PrioritizedSender {
         }
     }
 
+    /// The I/O thread sends only the final NACK once this generation stops.
+    pub fn bind_emergency(
+        &self,
+        run: RunInterrupt,
+        notice: impl FnOnce() -> String + Send + 'static,
+    ) -> Result<(), String> {
+        let mut state = self.shared.state.lock().map_err(|_| "transport state poisoned")?;
+        state.check_writable()?;
+        state.emergency = Some(Emergency {
+            run,
+            notice: Box::new(notice),
+        });
+        Ok(())
+    }
+
+    pub fn interrupt(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.apply_stop();
+        self.shared.wake.notify_all();
+    }
+
     pub fn metrics(&self) -> BackpressureMetrics {
         self.shared.metrics.snapshot()
     }
@@ -422,8 +476,14 @@ impl PrioritizedTransport {
     /// Explicit graceful shutdown (also invoked automatically on [`Drop`]).
     pub fn shutdown(&mut self) {
         if let Ok(mut guard) = self.shared.state.lock() {
+            guard.apply_stop();
             guard.closed = true;
             self.shared.wake.notify_all();
+            if guard.aborted {
+                // An already-entered socket call must not pin the next run.
+                self.worker.take();
+                return;
+            }
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -495,6 +555,7 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
         loop {
             let next_ctrl = {
                 let Ok(mut guard) = shared.state.lock() else { return };
+                guard.apply_stop();
                 if guard.closed && guard.control.is_empty() {
                     return;
                 }
@@ -544,6 +605,7 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
         // 3. Pick next unit of work: Control > Audio > Video, or wait on Condvar.
         let work = {
             let Ok(mut guard) = shared.state.lock() else { return };
+            guard.apply_stop();
             if guard.closed && !guard.has_outbound() {
                 NextWork::Closed
             } else if let Some(ctrl) = guard.control.pop_front() {
@@ -602,7 +664,9 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
                     return;
                 }
                 shared.metrics.sent_video.fetch_add(1, Ordering::Relaxed);
-                if let Some(meta) = pkt.meta {
+                if let Some(meta) = pkt.meta
+                    && !shared.state.lock().is_ok_and(|s| s.revoked())
+                {
                     if let Err(err) = backend.send_text(meta) {
                         shared.fail(err, &incoming_tx);
                         return;
@@ -622,6 +686,47 @@ mod tests {
     use tungstenite::Message;
 
     use crate::protocol::SESSION_PATH;
+
+    #[test]
+    fn emergency_revokes_queued_approval_audio_and_video_behind_a_blocked_send() {
+        struct Blocked(Sender<String>, Receiver<()>);
+        impl Transport for Blocked {
+            fn send_text(&mut self, text: String) -> Result<(), String> {
+                let blocked = text == "in-flight";
+                self.0.send(text).unwrap();
+                if blocked {
+                    self.1.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                panic!("late media")
+            }
+            fn recv(&mut self, _: Duration) -> Result<Option<Incoming>, String> {
+                Ok(None)
+            }
+        }
+        let (tx, rx) = channel();
+        let (resume, wait) = channel();
+        let t = PrioritizedTransport::from_transport(Blocked(tx, wait), BackpressureConfig::default());
+        let sender = t.sender();
+        let token = RunInterrupt::default();
+        sender.bind_emergency(token.clone(), || "escape".into()).unwrap();
+        sender.send_control_text("in-flight".into()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "in-flight");
+        sender.send_control_text("approve".into()).unwrap();
+        sender.send_audio_binary(vec![2]).unwrap();
+        sender.send_video_binary(vec![1]).unwrap();
+        let started = Instant::now();
+        token.stop();
+        assert!(sender.send_control_text("late".into()).is_err());
+        assert!(sender.send_audio_binary(vec![2]).is_err());
+        drop(t);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        resume.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "escape");
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
+    }
 
     struct SlowMockTransport {
         media_delay: Duration,

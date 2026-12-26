@@ -442,6 +442,22 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
+    drive_checked(events, screen, layout, held, send, sleep, pause, &|| Ok(()))
+}
+
+/// Check at every pacing boundary, including a drag's ordinary sleeps.
+/// Release records bypass this check. Native dispatch rechecks after hit testing.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_checked(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64),
+    pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
@@ -450,6 +466,14 @@ pub fn drive(
         .collect::<Result<_, _>>()?;
     let mut i = 0;
     while i < events.len() {
+        if let Err(err) = check() {
+            let release = release_records(held, screen, layout);
+            held.clear();
+            if !release.is_empty() {
+                send(&release);
+            }
+            return Err(err);
+        }
         if let PlannedEvent::Sleep { ms } = events[i] {
             if !gaps[i] {
                 sleep(ms);
@@ -545,11 +569,24 @@ fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(
 
 /// Key-up and button-up records for what a cut-short prefix left down.
 fn ups_for(prefix: &[Record]) -> Vec<Record> {
-    let mut down: Vec<Record> = Vec::new();
+    let mut down = Vec::new();
+    track_accepted(&mut down, prefix);
+    down.reverse();
+    down
+}
+
+/// Exact ups for the accepted prefix, including a split Unicode pair.
+/// Never reconstruct these from the foreground layout after a stop.
+pub(crate) fn track_accepted(down: &mut Vec<Record>, prefix: &[Record]) {
     for r in prefix {
         match *r {
             Record::Key { vk, scan, flags } if flags & KEYEVENTF_KEYUP == 0 => {
-                down.push(Record::Key { vk, scan, flags })
+                down.retain(|d| !matches!(*d, Record::Key { vk:v, scan:s, .. } if v == vk && s == scan));
+                down.push(Record::Key {
+                    vk,
+                    scan,
+                    flags: flags | KEYEVENTF_KEYUP,
+                })
             }
             Record::Key { vk, scan, .. } => {
                 down.retain(|d| !matches!(*d, Record::Key { vk: v, scan: s, .. } if v == vk && s == scan))
@@ -557,6 +594,7 @@ fn ups_for(prefix: &[Record]) -> Vec<Record> {
             Record::Mouse { flags, .. } => {
                 for (dn, up) in [(0x0002, 0x0004), (0x0008, 0x0010), (0x0020, 0x0040)] {
                     if flags & dn != 0 {
+                        down.retain(|d| !matches!(*d, Record::Mouse { flags:f, .. } if f == up));
                         down.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
@@ -572,17 +610,6 @@ fn ups_for(prefix: &[Record]) -> Vec<Record> {
             Record::Sleep { .. } => {}
         }
     }
-    down.into_iter()
-        .rev()
-        .map(|r| match r {
-            Record::Key { vk, scan, flags } => Record::Key {
-                vk,
-                scan,
-                flags: flags | KEYEVENTF_KEYUP,
-            },
-            other => other,
-        })
-        .collect()
 }
 
 /// A VkKeyScanExW result for `c` (low byte the virtual key, high byte the
@@ -1166,6 +1193,39 @@ mod tests {
             ]
         );
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn stop_during_drag_pause_does_not_move_to_the_drop_target() {
+        let mut held = Held::default();
+        let mut sent = Vec::new();
+        let token = freefall_client_core::final_gate::RunInterrupt::default();
+        let events = [
+            PlannedEvent::MouseMove { x: 10., y: 10. },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::Sleep { ms: 30 },
+            PlannedEvent::MouseMove { x: 700., y: 10. },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let result = drive_checked(
+            &events,
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |batch| {
+                sent.extend_from_slice(batch);
+                batch.len()
+            },
+            &mut |_| {
+                token.stop();
+            },
+            &mut |_, _| unreachable!(),
+            &|| token.check(),
+        );
+        assert!(result.is_err());
+        assert!(held.is_empty());
+        let expected = records(&[events[0].clone(), events[1].clone(), events[4].clone()], SCREEN).unwrap();
+        assert_eq!(sent, expected);
     }
 
     #[test]

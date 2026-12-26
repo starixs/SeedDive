@@ -94,7 +94,11 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     }
 }
 
-fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
+fn post(target: TargetBinding, h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
+    super::interrupt::post(target, h, msg, wparam, lparam, || post_raw(h, msg, wparam, lparam))
+}
+
+pub(super) fn post_raw(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
     let at = Instant::now();
     // SAFETY: PostMessageW copies the values; the window was checked to be the target's.
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))?;
@@ -210,6 +214,7 @@ fn post_background_chord(
         return Err("background_shortcut_failed: target window is unresponsive".into());
     }
 
+    super::interrupt::check()?;
     // SAFETY: attaches only this background thread to the verified target
     // thread; never touches unrelated foreground windows or steals focus.
     if !unsafe { AttachThreadInput(current_tid, target_tid, true) }.as_bool() {
@@ -227,6 +232,13 @@ fn post_background_chord(
 
     let mut next = saved;
     mods.apply_to_keyboard_state(&mut next);
+    if let Err(e) = super::interrupt::check() {
+        // SAFETY: detach the two threads attached above.
+        unsafe {
+            let _ = AttachThreadInput(current_tid, target_tid, false);
+        }
+        return Err(e);
+    }
     // SAFETY: applies modifier mask only while attached; unconditionally
     // restored by `_guard` on every exit path.
     if let Err(e) = unsafe { SetKeyboardState(&next) } {
@@ -250,6 +262,7 @@ fn post_background_chord(
         let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&mvk);
         posted_at = Some(post(
+            target,
             h,
             background::WM_KEYDOWN,
             mvk as usize,
@@ -261,6 +274,7 @@ fn post_background_chord(
         let scan = unsafe { MapVirtualKeyW(step.vk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&step.vk);
         posted_at = Some(post(
+            target,
             h,
             step.msg,
             step.vk as usize,
@@ -272,6 +286,7 @@ fn post_background_chord(
         let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&mvk);
         posted_at = Some(post(
+            target,
             h,
             background::WM_KEYUP,
             mvk as usize,
@@ -283,7 +298,8 @@ fn post_background_chord(
     // the posted WM_KEYDOWN / TranslateAccelerator / TranslateMessage while
     // `SetKeyboardState` holds the chord modifiers active, before `_guard`
     // restores the keyboard state and detaches.
-    std::thread::sleep(Duration::from_millis(25));
+    super::interrupt::pause(Duration::from_millis(25));
+    super::interrupt::check()?;
     Ok(posted_at)
 }
 
@@ -365,6 +381,7 @@ fn background_with_guard(
     let mut checked = false;
     let mut posted_at = None;
     for m in msgs {
+        super::interrupt::check()?;
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
                 let screen = POINT {
@@ -388,7 +405,7 @@ fn background_with_guard(
                     }
                     checked = true;
                 }
-                posted_at = Some(post(h, msg, wparam, lp)?);
+                posted_at = Some(post(target, h, msg, wparam, lp)?);
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let screen = POINT {
@@ -401,6 +418,7 @@ fn background_with_guard(
                     return Err("off_target_window".into());
                 }
                 posted_at = Some(post(
+                    target,
                     h,
                     msg,
                     ((delta as u16) as usize) << 16,
@@ -418,7 +436,13 @@ fn background_with_guard(
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
                 let extended = keys::EXTENDED_VKS.contains(&vk);
-                posted_at = Some(post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?);
+                posted_at = Some(post(
+                    target,
+                    h,
+                    msg,
+                    vk as usize,
+                    background::key_lparam(msg, scan, extended),
+                )?);
             }
             Msg::Chord { mods, steps } => {
                 let h = match focus {
@@ -438,11 +462,11 @@ fn background_with_guard(
                 if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
                     return Err("off_target_window".into());
                 }
-                posted_at = Some(post(h, background::WM_CHAR, unit as usize, 1)?);
+                posted_at = Some(post(target, h, background::WM_CHAR, unit as usize, 1)?);
             }
             Msg::Sleep { ms } => {
                 posted_at = None;
-                std::thread::sleep(Duration::from_millis(ms));
+                super::interrupt::pause(Duration::from_millis(ms));
             }
         }
     }
@@ -482,9 +506,16 @@ fn input(r: &Record, swapped: bool) -> Option<INPUT> {
 
 /// One SendInput call; returns how many records Windows accepted.
 fn send(records: &[Record], swapped: bool) -> usize {
+    super::interrupt::send(records, swapped, send_raw)
+}
+
+pub(super) fn send_raw(records: &[Record], swapped: bool) -> usize {
     let inputs: Vec<INPUT> = records.iter().filter_map(|r| input(r, swapped)).collect();
     if inputs.is_empty() {
         return records.len();
+    }
+    if super::interrupt::check().is_err() {
+        return 0;
     }
     // SAFETY: a slice of fully initialized INPUT records.
     let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
@@ -717,6 +748,7 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
         }
     };
     let guard = || {
+        super::interrupt::check()?;
         // SAFETY: no writes, abort if user takes over or the target changes.
         if monitor::motion_epoch() != Some(epoch)
             || screen_and_layout().0 != screen
@@ -749,7 +781,7 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
             n += 1;
             let due = budget * n / path.len() as u32;
             if let Some(left) = due.checked_sub(begin.elapsed()) {
-                std::thread::sleep(left);
+                super::interrupt::pause(left);
             }
             Ok(())
         })?;
@@ -850,6 +882,7 @@ impl WinInput {
         let check = || {
             let (point, expected) = down.ok_or("input: no point")?;
             let waited = await_landing(|| {
+                super::interrupt::check()?;
                 if monitor::motion_epoch() != Some(epoch) || screen_and_layout().0 != screen {
                     return Err("input: interrupted".into());
                 }
@@ -867,17 +900,19 @@ impl WinInput {
             // SAFETY: a plain system metric read.
             unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
         });
-        let driven = keys::drive(
+        let driven = keys::drive_checked(
             events,
             screen,
             &layout_fn(layout),
             &mut self.held,
             &mut |batch| guarded_send(batch, |records| send(records, self.swapped), check, &mut refused),
-            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+            &mut |ms| super::interrupt::pause(Duration::from_millis(ms)),
             &mut |ms, held| {
-                std::thread::sleep(Duration::from_millis(ms));
+                super::interrupt::pause(Duration::from_millis(ms));
+                super::interrupt::check()?;
                 watch.check(held)
             },
+            &super::interrupt::check,
         );
         self.held_layout.after_batch(&self.held, layout);
         if let Some(reason) = refused {
@@ -1089,6 +1124,15 @@ impl WinInput {
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         self.posted_at = None;
         self.private_frames.reset();
+        if super::interrupt::check().is_err() {
+            // The independent release path owns the accepted records.
+            let names = self.held.names();
+            self.held.clear();
+            self.held_layout = Default::default();
+            self.clicked = None;
+            self.receiver = None;
+            return Ok(names);
+        }
         if self.held.is_empty() {
             return Ok(Vec::new());
         }
