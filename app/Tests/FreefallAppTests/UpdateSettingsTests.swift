@@ -242,6 +242,74 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
 }
 
 @MainActor
+@Test(arguments: ["recovered", "removed", "replaced", "unchanged", "beforeShow", "twice"])
+func rollbackRechecksTheOfferedVersionWhenTheUserAnswers(_ change: String) throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("rollback-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let suite = "com.starixs.StarDive.rollback.\(UUID())"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    let state = AppState(store: store)
+    state.tasks = []
+    let installer = UpdateInstaller(profile: root)
+    try FileManager.default.createDirectory(at: installer.previousApp, withIntermediateDirectories: true)
+    // A stale acceptance must not even reach the install-location check.
+    // This fixture cannot replace an application or launch the installer.
+    let app = root.appendingPathComponent("AppTranslocation/StarDive.app")
+    var pending = UpdateInstall.State(fromVersion: "0.1.0", toVersion: "0.2.0",
+                                      appPath: app.path, previousPath: installer.previousApp.path)
+    pending.brainFailures = UpdateInstall.failuresBeforeRollback
+    try installer.save(pending)
+    let controller = UpdateController(state: state, appURL: app, current: "0.2.0", installer: installer)
+    #expect(installer.rollbackVersion == "0.1.0")
+    var prompts = 0
+    controller.alertRunner = { _, _, _, safeDefault in
+        prompts += 1
+        if prompts == 1 {
+            #expect(safeDefault == 1)
+            switch change {
+            case "recovered":
+                #expect(installer.recordBrain(ok: true, version: "0.2.0") == .confirmed)
+            case "removed":
+                try? FileManager.default.removeItem(at: installer.previousApp)
+            case "replaced":
+                var other = pending
+                other.fromVersion = "0.0.9"
+                try? installer.save(other)
+            default:
+                break
+            }
+            return .alertFirstButtonReturn
+        }
+        return .alertSecondButtonReturn
+    }
+    controller.rollbackAction()
+    if change == "beforeShow" {
+        #expect(installer.recordBrain(ok: true, version: "0.2.0") == .confirmed)
+    } else if change == "twice" {
+        controller.rollbackAction()
+    }
+    // Drain the question and any follow-up error without depending on a wall-clock sleep.
+    var drained = false
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { drained = true }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+    let limit = Date(timeIntervalSinceNow: 2)
+    while !drained && Date() < limit {
+        RunLoop.main.run(mode: .default, before: limit)
+    }
+    let unchanged = change == "unchanged" || change == "twice"
+    let expected = unchanged ? "0.1.0" : (change == "replaced" ? "0.0.9" : nil)
+    #expect(installer.rollbackVersion == expected)
+    // Only an unchanged offer reaches the translocation error.
+    let expectedPrompts = change == "beforeShow" ? 0 : (unchanged ? 2 : 1)
+    #expect(drained)
+    #expect(prompts == expectedPrompts)
+    #expect(controller.phase == .idle)
+}
+
+@MainActor
 @Test func tellAlertSchedulesOutsideMainQueueWithoutBlocking() throws {
     let suite = "com.starixs.StarDive.update-tell-tests"
     let (_, u) = try #require(restingUpdate(suite))
