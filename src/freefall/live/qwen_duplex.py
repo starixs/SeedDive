@@ -21,7 +21,7 @@ from freefall.skydive.context import is_checkpoint_resume_phrase
 from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
 from freefall.skydive.lazy_transport import LazyTransport
 from freefall.skydive.mailbox import IntentMailbox, QueuedIntent
-from freefall.skydive.vision import scale_frame
+from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
 from freefall.types import Frame
 
 if TYPE_CHECKING:
@@ -170,6 +170,7 @@ class QwenDuplex:
                 type(exc).__name__,
                 redact_provider_text(error_text(exc, limit=256))[:200],
             )
+
             # The initial handshake moved out of live_start. Preserve its terminal
             # off/error notification without stopping a replacement session.
             async def stop():
@@ -591,7 +592,14 @@ class QwenDuplex:
         if not frame or a.s.frame_hold(frame) or a._unconfirmed or a._inspect_next_turn:
             return
         c.frame = frame
-        scaled = scale_frame(frame.jpeg, frame_ts=frame.t, seq=frame.seq, tier="cruise", budget_tokens=a.cruise_budget)
+        scaled = scale_frame(
+            frame.jpeg,
+            frame_ts=frame.t,
+            seq=frame.seq,
+            tier="cruise",
+            budget_tokens=a.cruise_budget,
+            max_bytes=REALTIME_MAX_IMAGE_BYTES,
+        )
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)

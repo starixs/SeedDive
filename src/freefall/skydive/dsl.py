@@ -440,8 +440,16 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         ms = max(0, min(10_000, round(float(nums[0])))) if nums is not None else 300
         return ActionCommand("wait", {"ms": ms}, raw=raw)
 
-    if verb in ("inspect", "clear"):
+    if verb == "clear":
         return ActionCommand(verb, {}, raw=raw) if not rest else None
+
+    if verb == "inspect":
+        if not rest:
+            return ActionCommand("inspect", {}, raw=raw)
+        fields = _SEPARATOR.split(rest)
+        if len(fields) == 2 and (coords := _coordinates(fields, 2)) is not None:
+            return ActionCommand("inspect", {"x": coords[0], "y": coords[1]}, raw=raw)
+        return None
 
     if verb == "load_history":
         nums = _NUM_RE.search(rest)

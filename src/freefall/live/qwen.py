@@ -70,7 +70,20 @@ class QwenOmniBackend(OpenAIRealtimeBackend):
         )
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        await self._send({"type": "input_image_buffer.append", "image": frame.b64()})
+        from ..skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
+
+        if len(frame.jpeg) > REALTIME_MAX_IMAGE_BYTES:
+            scaled = scale_frame(
+                frame.jpeg,
+                frame_ts=frame.t,
+                seq=frame.seq,
+                tier="cruise",
+                max_bytes=REALTIME_MAX_IMAGE_BYTES,
+            )
+            image_b64 = scaled.b64()
+        else:
+            image_b64 = frame.b64()
+        await self._send({"type": "input_image_buffer.append", "image": image_b64})
         self.frames_sent += 1
         return True
 

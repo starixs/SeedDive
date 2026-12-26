@@ -10,11 +10,14 @@ import base64
 import binascii
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
-from PIL import Image
+from PIL import Image, ImageFile
+
+if TYPE_CHECKING:
+    from .dsl import ActionCommand
 
 TILE_SIZE = 32
 TILE_GRID_COLS = 32
@@ -24,10 +27,23 @@ TILE_GRID_RGB_BYTES = TILE_GRID_TILES * 3
 TILE_GRID_LUMA_BYTES = TILE_GRID_TILES
 CRUISE_TOKEN_BUDGET = 768
 INSPECT_TOKEN_BUDGET = 2048
-# Raixis hosted realtime WebSocket gateway drops single messages > 256 KiB
-# (262,144 B) with close code 4503. 180,000 B JPEG -> ~240,054 B (~234.4 KiB)
-# JSON base64 payload, keeping full 1824x1024 inspect resolution safely under cap.
-HOSTED_REALTIME_MAX_IMAGE_BYTES = 180_000
+# DashScope `qwen3.8-omni-flash-realtime` enforces a hard 256 KiB (262,144 B)
+# single WebSocket frame limit (close code 1009; Raixis maps it to 4503) and
+# server-side downsamples each `input_image_buffer.append` frame to ~594-640
+# video tokens (~1056x576 / 1024x640).
+# 185,000 B JPEG -> 246,668 B Base64 -> ~246,718 B (~240.9 KiB) JSON payload,
+# keeping ~15.1 KiB headroom below 256 KiB for both Direct and Hosted modes.
+REALTIME_MAX_IMAGE_BYTES = 185_000
+# Backwards-compatible alias kept for callers/tests referencing the PR #461 name.
+HOSTED_REALTIME_MAX_IMAGE_BYTES = REALTIME_MAX_IMAGE_BYTES
+# Server-aligned full-screen inspect budget for qwen3.8-omni-flash-realtime:
+# keeps ~1472x832 / 1440x896 with Q78-92 (4:4:4 when budget permits) under 185 KB.
+INSPECT_REALTIME_TOKEN_BUDGET = 1280
+# Focused local ROI crop budget aligned 1:1 to upstream ~600-token ViT grid
+# (e.g. 1024x640 or 1024x576 at Q86-92 4:4:4, <= 185 KB).
+ROI_CROP_TOKEN_BUDGET = 640
+ROI_CROP_FRACTION = 0.45
+_WS_IMAGE_JSON_OVERHEAD = len('{"type": "input_image_buffer.append", "image": ""}')
 MIN_LIFT_RATIO = 0.41
 
 
@@ -96,12 +112,26 @@ class ScaledFrame:
     seq: int
     tiles: int
     tier: str  # "cruise" | "inspect"
+    requested_tier: str = ""
+    jpeg_quality: int = 0
+    subsampling: int = -1
+    downgraded: bool = False
+    crop_box: tuple[int, int, int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.requested_tier:
+            object.__setattr__(self, "requested_tier", self.tier)
 
     def b64(self) -> str:
         return base64.b64encode(self.jpeg).decode("ascii")
 
     def data_url(self) -> str:
         return "data:image/jpeg;base64," + self.b64()
+
+    @property
+    def wire_json_bytes(self) -> int:
+        """Approximate UTF-8 byte length of an `input_image_buffer.append` JSON frame."""
+        return ((len(self.jpeg) + 2) // 3) * 4 + _WS_IMAGE_JSON_OVERHEAD
 
 
 @dataclass(frozen=True)
@@ -217,6 +247,258 @@ def compute_tile_dimensions(
     return cols * tile_size, rows * tile_size, cols * rows
 
 
+def compute_roi_crop_box(
+    src_width: int,
+    src_height: int,
+    focus_norm: tuple[int, int],
+    *,
+    crop_frac: float = ROI_CROP_FRACTION,
+) -> tuple[int, int, int, int]:
+    """Compute a deterministic integer-pixel local ROI crop box `(x1, y1, x2, y2)`.
+
+    Clamps to `[0, src_width] x [0, src_height]` while preserving a minimum
+    crop window so edge and corner targets never collapse into tiny slivers.
+    """
+    src_w = max(1, int(src_width))
+    src_h = max(1, int(src_height))
+    frac = max(0.15, min(1.0, float(crop_frac)))
+    fx = (max(0.0, min(1000.0, float(focus_norm[0]))) / 1000.0) * src_w
+    fy = (max(0.0, min(1000.0, float(focus_norm[1]))) / 1000.0) * src_h
+    min_w = min(src_w, 320)
+    min_h = min(src_h, 200)
+    cw = max(min_w, min(src_w, int(round(src_w * frac))))
+    ch = max(min_h, min(src_h, int(round(src_h * frac))))
+    x1 = max(0, min(src_w - cw, int(round(fx - cw / 2.0))))
+    y1 = max(0, min(src_h - ch, int(round(fy - ch / 2.0))))
+    return (x1, y1, x1 + cw, y1 + ch)
+
+
+def map_crop_norm_to_global_norm(
+    x_crop_norm: float,
+    y_crop_norm: float,
+    crop_box: tuple[int, int, int, int],
+    src_width: int,
+    src_height: int,
+) -> tuple[int, int]:
+    """Map local 0-1000 crop coordinates back to full-screen 0-1000 coordinates."""
+    x1, y1, x2, y2 = crop_box
+    cw = max(1, x2 - x1)
+    ch = max(1, y2 - y1)
+    gx_px = x1 + (max(0.0, min(1000.0, float(x_crop_norm))) / 1000.0) * cw
+    gy_px = y1 + (max(0.0, min(1000.0, float(y_crop_norm))) / 1000.0) * ch
+    return (
+        max(0, min(1000, round(gx_px * 1000.0 / max(1, src_width)))),
+        max(0, min(1000, round(gy_px * 1000.0 / max(1, src_height)))),
+    )
+
+
+def _format_remapped_raw(verb: str, args: dict[str, Any], original_raw: str) -> str:
+    """Format canonical global-coordinate DSL text so action history never logs crop-local numbers."""
+    if verb in ("click", "double_click", "right_click", "move", "inspect") and "x" in args and "y" in args:
+        return f"{verb} {args['x']} {args['y']}"
+    if verb == "scroll" and all(k in args for k in ("x", "y", "dx", "dy")):
+        return f"scroll {args['x']} {args['y']} {args['dx']} {args['dy']}"
+    if verb in ("drag", "draw_line") and all(k in args for k in ("x1", "y1", "x2", "y2")):
+        return f"{verb} {args['x1']} {args['y1']} {args['x2']} {args['y2']}"
+    if verb == "draw_arrow" and all(k in args for k in ("x1", "y1", "x2", "y2")):
+        lbl = str(args.get("label", "")).strip()
+        return f"draw_arrow {args['x1']} {args['y1']} {args['x2']} {args['y2']}" + (f" {lbl}" if lbl else "")
+    if verb == "draw_box" and all(k in args for k in ("x", "y", "w", "h")):
+        lbl = str(args.get("label", "")).strip()
+        return f"draw_box {args['x']} {args['y']} {args['w']} {args['h']}" + (f" {lbl}" if lbl else "")
+    if verb == "draw_circle" and all(k in args for k in ("x", "y", "r")):
+        lbl = str(args.get("label", "")).strip()
+        return f"draw_circle {args['x']} {args['y']} {args['r']}" + (f" {lbl}" if lbl else "")
+    if verb in ("draw_label", "callout") and "x" in args and "y" in args:
+        txt = str(args.get("text", "")).strip()
+        return f"{verb} {args['x']} {args['y']}" + (f" {txt}" if txt else "")
+    if verb == "draw_ink" and isinstance(args.get("points"), list):
+        flat = " ".join(f"{px} {py}" for px, py in args["points"])
+        return f"draw_ink {flat}".strip()
+    return original_raw
+
+
+def remap_dsl_command_from_crop(
+    cmd: ActionCommand,
+    crop_box: tuple[int, int, int, int],
+    src_width: int,
+    src_height: int,
+) -> ActionCommand:
+    """Translate any coordinate-bearing DSL command from crop-local 0-1000 to full-screen 0-1000.
+
+    Keeps crop geometry confined to the model boundary so downstream click guards,
+    action history, protocol serialization, and native executors always operate on
+    full-screen coordinates.
+    """
+    x1, y1, x2, y2 = crop_box
+    crop_w = max(1, x2 - x1)
+    crop_h = max(1, y2 - y1)
+    sw = max(1, int(src_width))
+    sh = max(1, int(src_height))
+    args = dict(cmd.args)
+    verb = cmd.verb
+
+    if verb in ("click", "double_click", "right_click", "move", "scroll", "draw_label", "callout"):
+        if "x" in args and "y" in args:
+            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
+            args["x"], args["y"] = gx, gy
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb == "inspect":
+        if "x" in args and "y" in args:
+            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
+            args["x"], args["y"] = gx, gy
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb in ("drag", "draw_arrow", "draw_line"):
+        if all(k in args for k in ("x1", "y1", "x2", "y2")):
+            gx1, gy1 = map_crop_norm_to_global_norm(args["x1"], args["y1"], crop_box, sw, sh)
+            gx2, gy2 = map_crop_norm_to_global_norm(args["x2"], args["y2"], crop_box, sw, sh)
+            args["x1"], args["y1"], args["x2"], args["y2"] = gx1, gy1, gx2, gy2
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb == "draw_box":
+        if all(k in args for k in ("x", "y", "w", "h")):
+            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
+            gw = max(1, min(1000 - gx, round(float(args["w"]) * crop_w / sw)))
+            gh = max(1, min(1000 - gy, round(float(args["h"]) * crop_h / sh)))
+            args["x"], args["y"], args["w"], args["h"] = gx, gy, gw, gh
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb == "draw_circle":
+        if all(k in args for k in ("x", "y", "r")):
+            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
+            gr = max(1, min(500, round(float(args["r"]) * min(crop_w, crop_h) / min(sw, sh))))
+            args["x"], args["y"], args["r"] = gx, gy, gr
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb == "draw_ink":
+        pts = args.get("points")
+        if isinstance(pts, list) and pts:
+            args["points"] = [map_crop_norm_to_global_norm(px, py, crop_box, sw, sh) for px, py in pts]
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    return cmd
+
+
+def _encode_jpeg_bytes(img: Image.Image, quality: int, subsampling: int) -> bytes:
+    buf = BytesIO()
+    needed_block = img.size[0] * img.size[1] * 3
+    if ImageFile.MAXBLOCK < needed_block:
+        ImageFile.MAXBLOCK = needed_block
+    try:
+        img.save(buf, format="JPEG", quality=quality, subsampling=subsampling, optimize=True)
+    except OSError:
+        # Fallback if libjpeg's 2-pass Huffman optimizer still hits a buffer limit on adversarial input.
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=quality, subsampling=subsampling, optimize=False)
+    return buf.getvalue()
+
+
+def _bsearch_jpeg_quality(
+    img: Image.Image,
+    *,
+    subsampling: int,
+    lo_q: int,
+    hi_q: int,
+    max_bytes: int,
+) -> tuple[int, bytes] | None:
+    """Binary-search the highest JPEG quality in `[lo_q, hi_q]` fitting `<= max_bytes`."""
+    hi = max(1, min(95, hi_q))
+    lo = max(1, min(hi, lo_q))
+    data_hi = _encode_jpeg_bytes(img, hi, subsampling)
+    if len(data_hi) <= max_bytes:
+        return hi, data_hi
+    if lo == hi:
+        return None
+    data_lo = _encode_jpeg_bytes(img, lo, subsampling)
+    if len(data_lo) > max_bytes:
+        return None
+    best_q, best_data = lo, data_lo
+    left, right = lo + 1, hi - 1
+    # Stop within a 2-point quality tolerance (~40% fewer encodes, visually identical).
+    while right - left > 1:
+        mid = (left + right) // 2
+        candidate = _encode_jpeg_bytes(img, mid, subsampling)
+        if len(candidate) <= max_bytes:
+            best_q, best_data = mid, candidate
+            left = mid + 1
+        else:
+            right = mid - 1
+    return best_q, best_data
+
+
+def _encode_under_byte_cap(
+    work_rgb: Image.Image,
+    *,
+    work_w: int,
+    work_h: int,
+    initial_budget: int,
+    tier: str,
+    jpeg_quality: int,
+    max_bytes: int,
+) -> tuple[bytes, int, int, int, int, int, bool]:
+    """Encode `work_rgb` strictly under `max_bytes` via binary-search Q + smooth token ladder."""
+    init_w, init_h, init_tiles = compute_tile_dimensions(work_w, work_h, budget_tokens=initial_budget)
+    ladder = [initial_budget] + [b for b in (1792, 1536, 1280, 1024, 768, 512, 384, 256) if b < initial_budget]
+    hi_q = max(1, min(95, jpeg_quality))
+
+    for idx, bgt in enumerate(ladder):
+        dst_w, dst_h, tiles = (
+            (init_w, init_h, init_tiles) if idx == 0 else compute_tile_dimensions(work_w, work_h, budget_tokens=bgt)
+        )
+        resized = (
+            work_rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
+            if (dst_w, dst_h) != (work_w, work_h)
+            else work_rgb
+        )
+        if idx == 0 and tier == "inspect":
+            res_444 = _bsearch_jpeg_quality(
+                resized,
+                subsampling=0,
+                lo_q=78,
+                hi_q=hi_q,
+                max_bytes=max_bytes,
+            )
+            if res_444 is not None:
+                q, data = res_444
+                return data, dst_w, dst_h, tiles, q, 0, False
+
+        is_last = idx == len(ladder) - 1
+        lo_q = 25 if is_last else (50 if bgt > 1280 else 58)
+        res_420 = _bsearch_jpeg_quality(
+            resized,
+            subsampling=2,
+            lo_q=lo_q,
+            hi_q=hi_q,
+            max_bytes=max_bytes,
+        )
+        if res_420 is not None:
+            q, data = res_420
+            downgraded = tiles < init_tiles
+            return data, dst_w, dst_h, tiles, q, 2, downgraded
+
+    # Hard guarantee: shrink further for adversarial high-noise frames or tiny caller caps.
+    for emergency_budget in (192, 128, 64, 32, 16):
+        dst_w, dst_h, tiles = compute_tile_dimensions(work_w, work_h, budget_tokens=emergency_budget)
+        resized = work_rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
+        for q in (35, 25, 15, 10):
+            data = _encode_jpeg_bytes(resized, q, 2)
+            if len(data) <= max_bytes:
+                return data, dst_w, dst_h, tiles, q, 2, True
+
+    dst_w, dst_h, tiles = compute_tile_dimensions(work_w, work_h, budget_tokens=8)
+    resized = work_rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
+    data = _encode_jpeg_bytes(resized, 10, 2)
+    return data, dst_w, dst_h, tiles, 10, 2, True
+
+
 def scale_frame(
     image: bytes | Image.Image,
     *,
@@ -227,61 +509,92 @@ def scale_frame(
     quality: int | None = None,
     cursor_norm: tuple[int, int] | None = None,
     max_bytes: int | None = None,
+    crop_focus_norm: tuple[int, int] | None = None,
+    crop_frac: float = ROI_CROP_FRACTION,
 ) -> ScaledFrame:
-    """Scale a full-screen frame to 32x32-aligned cruise (768) or inspect (2048) budget."""
-    budget = budget_tokens or (INSPECT_TOKEN_BUDGET if tier == "inspect" else CRUISE_TOKEN_BUDGET)
+    """Scale a full-screen frame (or focused local ROI crop) to 32x32-aligned tiles.
+
+    When `max_bytes` is set, uses `optimize=True` + binary-search JPEG quality across
+    a smooth resolution ladder so frames stay strictly below the upstream wire limit
+    without silently collapsing straight from inspect to cruise.
+    """
+    is_crop = crop_focus_norm is not None
+    default_budget = (
+        ROI_CROP_TOKEN_BUDGET if is_crop else (INSPECT_TOKEN_BUDGET if tier == "inspect" else CRUISE_TOKEN_BUDGET)
+    )
+    budget = budget_tokens or default_budget
     jpeg_quality = quality if quality is not None else (90 if tier == "inspect" else 80)
+
     if isinstance(image, (bytes, bytearray)):
         with Image.open(BytesIO(image)) as im:
             src_w, src_h = im.size
-            dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
-            # Zero-copy fast path: already JPEG at exact 32x32-aligned dimensions.
-            fast_cap = 180_000 if max_bytes is None else min(180_000, max_bytes)
-            if im.format == "JPEG" and (dst_w, dst_h) == (src_w, src_h) and len(image) <= fast_cap:
-                return ScaledFrame(
-                    jpeg=bytes(image),
-                    width=dst_w,
-                    height=dst_h,
-                    src_width=src_w,
-                    src_height=src_h,
-                    frame_ts=frame_ts,
-                    seq=seq,
-                    tiles=tiles,
-                    tier=tier,
-                )
+            if not is_crop:
+                dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
+                # Zero-copy fast path: already JPEG at exact 32x32-aligned dimensions under byte cap.
+                fast_cap = REALTIME_MAX_IMAGE_BYTES if max_bytes is None else min(REALTIME_MAX_IMAGE_BYTES, max_bytes)
+                if im.format == "JPEG" and (dst_w, dst_h) == (src_w, src_h) and len(image) <= fast_cap:
+                    return ScaledFrame(
+                        jpeg=bytes(image),
+                        width=dst_w,
+                        height=dst_h,
+                        src_width=src_w,
+                        src_height=src_h,
+                        frame_ts=frame_ts,
+                        seq=seq,
+                        tiles=tiles,
+                        tier=tier,
+                        requested_tier=tier,
+                        jpeg_quality=0,
+                        subsampling=-1,
+                        downgraded=False,
+                        crop_box=None,
+                    )
             rgb = im.convert("RGB")
     else:
         rgb = image.convert("RGB")
         src_w, src_h = rgb.size
-        dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
 
-    if (dst_w, dst_h) != (src_w, src_h):
-        resized = rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
-    else:
-        resized = rgb
+    crop_box: tuple[int, int, int, int] | None = None
+    work_rgb = rgb
+    work_w, work_h = src_w, src_h
+    if crop_focus_norm is not None:
+        crop_box = compute_roi_crop_box(src_w, src_h, crop_focus_norm, crop_frac=crop_frac)
+        work_rgb = rgb.crop(crop_box)
+        work_w, work_h = work_rgb.size
 
-    def _encode(img: Image.Image, q: int, subsampling: int) -> bytes:
-        buf = BytesIO()
-        img.save(buf, format="JPEG", quality=q, subsampling=subsampling)
-        return buf.getvalue()
+    if max_bytes is not None:
+        data, dst_w, dst_h, tiles, used_q, used_sub, downgraded = _encode_under_byte_cap(
+            work_rgb,
+            work_w=work_w,
+            work_h=work_h,
+            initial_budget=budget,
+            tier=tier,
+            jpeg_quality=jpeg_quality,
+            max_bytes=max_bytes,
+        )
+        return ScaledFrame(
+            jpeg=data,
+            width=dst_w,
+            height=dst_h,
+            src_width=src_w,
+            src_height=src_h,
+            frame_ts=frame_ts,
+            seq=seq,
+            tiles=tiles,
+            tier=tier,
+            requested_tier=tier,
+            jpeg_quality=used_q,
+            subsampling=used_sub,
+            downgraded=downgraded,
+            crop_box=crop_box,
+        )
 
-    # Keep pixels clean: pointer position is conveyed via text `cursor=(x,y)`
-    # without painting a circle over small buttons or text.
-    data = _encode(resized, jpeg_quality, 0 if tier == "inspect" else 2)
-    if max_bytes is not None and len(data) > max_bytes:
-        # Preserve full inspect resolution first by relaxing chroma subsampling
-        # and JPEG quality before ever falling back to a lower tile budget.
-        for q in (min(jpeg_quality, 80), 75, 65, 55, 45):
-            data = _encode(resized, q, 2)
-            if len(data) <= max_bytes:
-                break
-        if len(data) > max_bytes and budget > CRUISE_TOKEN_BUDGET:
-            dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=CRUISE_TOKEN_BUDGET)
-            resized = rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
-            for q in (75, 65, 55, 45):
-                data = _encode(resized, q, 2)
-                if len(data) <= max_bytes:
-                    break
+    dst_w, dst_h, tiles = compute_tile_dimensions(work_w, work_h, budget_tokens=budget)
+    resized = (
+        work_rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS) if (dst_w, dst_h) != (work_w, work_h) else work_rgb
+    )
+    used_sub = 0 if tier == "inspect" else 2
+    data = _encode_jpeg_bytes(resized, jpeg_quality, used_sub)
     return ScaledFrame(
         jpeg=data,
         width=dst_w,
@@ -292,6 +605,48 @@ def scale_frame(
         seq=seq,
         tiles=tiles,
         tier=tier,
+        requested_tier=tier,
+        jpeg_quality=jpeg_quality,
+        subsampling=used_sub,
+        downgraded=False,
+        crop_box=crop_box,
+    )
+
+
+def ensure_realtime_image_cap(
+    frame: ScaledFrame,
+    max_bytes: int = REALTIME_MAX_IMAGE_BYTES,
+) -> ScaledFrame:
+    """Transport-boundary safeguard guaranteeing a `ScaledFrame` fits under the WS frame ceiling.
+
+    Returns `frame` unchanged (zero-copy) when already within `max_bytes` or when a
+    lightweight test double exposes only `b64()` without raw `jpeg` bytes.
+    """
+    raw = getattr(frame, "jpeg", None)
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) <= max_bytes:
+        return frame
+    tier_cap = (
+        (ROI_CROP_TOKEN_BUDGET if frame.crop_box is not None else INSPECT_REALTIME_TOKEN_BUDGET)
+        if frame.tier == "inspect"
+        else CRUISE_TOKEN_BUDGET
+    )
+    existing_tiles = frame.tiles if frame.tiles > 0 else tier_cap
+    cap_budget = min(existing_tiles, tier_cap)
+    reencoded = scale_frame(
+        raw,
+        frame_ts=frame.frame_ts,
+        seq=frame.seq,
+        tier=frame.tier,
+        budget_tokens=cap_budget,
+        max_bytes=max_bytes,
+    )
+    return replace(
+        reencoded,
+        src_width=frame.src_width,
+        src_height=frame.src_height,
+        requested_tier=frame.requested_tier or frame.tier,
+        crop_box=frame.crop_box,
+        downgraded=reencoded.downgraded or (frame.tiles > 0 and reencoded.tiles < frame.tiles),
     )
 
 

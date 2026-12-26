@@ -16,9 +16,9 @@ from typing import Iterable, Sequence
 from .modes import VALID_MODES
 
 PREFIX = "agent.trace"
-MAX_LINE_LEN = 280
+MAX_LINE_LEN = 400
 DEFAULT_LOG_LIMIT = 300
-DEFAULT_LINE_LIMIT = 300
+DEFAULT_LINE_LIMIT = 400
 
 AGENTS = frozenset({"skydive", "planner", "seed"})
 EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end"})
@@ -182,11 +182,15 @@ _KEY_ORDER: tuple[str, ...] = (
     "src",
     "sent",
     "tiles",
+    "roi",
+    "downgraded",
+    "wire_b",
     "zooms",
     "tool",
     "verbs",
     "ctrl",
     "rcpt",
+    "err",
     "effect",
     "outcome",
     "steps",
@@ -208,7 +212,8 @@ _KEY_ORDER: tuple[str, ...] = (
     "out_tok",
     "img_tok",
     "cache_tok",
-    "err",
+    "jpeg_q",
+    "jpeg_sub",
 )
 ALLOWED_KEYS = frozenset(_KEY_ORDER)
 
@@ -238,6 +243,11 @@ _INT_KEYS = frozenset(
         "out_tok",
         "img_tok",
         "cache_tok",
+        "wire_b",
+        "jpeg_q",
+        "jpeg_sub",
+        "downgraded",
+        "roi",
     }
 )
 _ENUM_KEYS: dict[str, frozenset[str]] = {

@@ -949,7 +949,8 @@ def test_qwen_direct_inspect_requests_high_res_frame_and_reaches_2048_budget():
     reqs = [m for m in msgs if m.get("type") == "frame.request"]
     assert len(reqs) == 1 and reqs[0]["data"] == {"max_edge": 2048}
     assert seen[0][0] == "cruise" and seen[0][1:3] == (1280, 800) and seen[0][3] <= 768
-    assert seen[1][0] == "inspect" and seen[1][1:3] == (2048, 1280) and 1800 <= seen[1][3] <= 2048
+    # Realtime WS inspects at server-aligned 1280t high-Q budget while requesting 2048px raw source.
+    assert seen[1][0] == "inspect" and seen[1][1:3] == (2048, 1280) and 1100 <= seen[1][3] <= 1280
 
     # Older client without frame.inspect never receives frame.request
     msgs_old, seen_old = asyncio.run(_run(with_cap=False))

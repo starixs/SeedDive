@@ -98,13 +98,16 @@ from ..skydive.readonly_guard import evaluate_readonly_dispatch
 from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
-    HOSTED_REALTIME_MAX_IMAGE_BYTES,
+    INSPECT_REALTIME_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
+    REALTIME_MAX_IMAGE_BYTES,
+    ROI_CROP_TOKEN_BUDGET,
     ScaledFrame,
     TileDiffDetector,
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
     logical_to_norm,
+    remap_dsl_command_from_crop,
     scale_frame,
 )
 from ..types import Frame
@@ -142,6 +145,11 @@ _AFTER_CLICK = (
 _CHECK_TYPING = (
     "输入事件已派发。核对目标输入框里新增的文字，原有标题或图标变化不能证明写入。"
     "无法确认时不要重复输入、按回车或提交，请说明卡点。"
+)
+_ROI_CROP_HINT = (
+    "[局部高清放大视图：上一轮整屏画面仍在会话上下文中。"
+    "本步请按当前放大图本身的 0-1000 坐标输出动作（左上 0,0，右下 1000,1000），系统会自动换算回整屏坐标；"
+    "若目标不在当前放大范围内，请输出不带坐标的 inspect 恢复整屏。]"
 )
 
 _KEY_NORM = {
@@ -1478,6 +1486,8 @@ class QwenDirectLiveAgent:
         if stop:
             self._checkpoint_paused = False
             self._takeover_paused = False
+            self._inspect_next_turn = False
+            self._inspect_next_reason = "none"
             self._pending_ask_options.clear()
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
@@ -1611,6 +1621,7 @@ class QwenDirectLiveAgent:
         self._opened_windows_fg = None
         self._clicked_field = None
         self._inspect_next_turn = False
+        self._inspect_next_reason = "none"
         writer_active = (
             self._write_worker is not None and not self._write_worker.done() and not self._writer_closing_store
         )
@@ -1656,6 +1667,8 @@ class QwenDirectLiveAgent:
         if scope != "input":
             self._checkpoint_paused = False
             self._takeover_paused = False
+            self._inspect_next_turn = False
+            self._inspect_next_reason = "none"
             self._pending_ask_options.clear()
         if self.duplex:
             self.duplex.takeover = scope == "input"
@@ -1803,6 +1816,8 @@ class QwenDirectLiveAgent:
         if not takeover_input:
             self._checkpoint_paused = False
             self._takeover_paused = False
+            self._inspect_next_turn = False
+            self._inspect_next_reason = "none"
             self._pending_ask_options.clear()
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
@@ -2533,7 +2548,13 @@ class QwenDirectLiveAgent:
         return True  # All segments or the full label were already previewed.
 
     async def _handle_stream_event(
-        self, ev: StreamActionEvent, raw_frame: Frame, *, frame_ts: float | None = None
+        self,
+        ev: StreamActionEvent,
+        raw_frame: Frame,
+        *,
+        frame_ts: float | None = None,
+        crop_box: tuple[int, int, int, int] | None = None,
+        crop_src_dim: tuple[int, int] | None = None,
     ) -> None:
         """Preview only complete segments of the parser's current line."""
         if not self.stream_dsl_deltas:
@@ -2560,6 +2581,9 @@ class QwenDirectLiveAgent:
                 preview = parse_dsl_preview(f"{ev.verb} {prefix}")
             if preview is None:
                 return
+            if crop_box is not None:
+                src_w, src_h = crop_src_dim if crop_src_dim is not None else (raw_frame.width, raw_frame.height)
+                preview = remap_dsl_command_from_crop(preview, crop_box, src_w, src_h)
             if await self._draw_overlay(preview, raw_frame, preview=True, frame_ts=frame_ts):
                 self._ink_preview = preview
             else:
@@ -2651,6 +2675,7 @@ class QwenDirectLiveAgent:
         else:
             next_tier = "cruise"
             next_inspect_src = "none"
+        next_inspect_focus: tuple[int, int] | None = None
         self._inspect_next_turn = False
         self._inspect_next_reason = "none"
         recalled_frame: ScaledFrame | None = None
@@ -2972,14 +2997,17 @@ class QwenDirectLiveAgent:
                 # Runtime guardrails stay invisible to model prompts (no countdown horizon anxiety).
                 if progress.consume_inspect_flag():
                     next_tier = "inspect"
+                    next_inspect_focus = None
                     if next_inspect_src == "none":
                         next_inspect_src = "click_loop"
                 elif review and progress.waits == 3:
                     next_tier = "inspect"
+                    next_inspect_focus = None
                     if next_inspect_src == "none":
                         next_inspect_src = "wait_loop"
                 elif review and progress.scrolls == 3:
                     next_tier = "inspect"
+                    next_inspect_focus = None
                     if next_inspect_src == "none":
                         next_inspect_src = "scroll_loop"
                 step_hires = "none"
@@ -2993,7 +3021,20 @@ class QwenDirectLiveAgent:
                 step_t0 = time.monotonic()
                 frame_ts = step_t0
                 step_inspect_src = next_inspect_src if next_tier == "inspect" else "none"
-                budget = INSPECT_TOKEN_BUDGET if next_tier == "inspect" else self.cruise_budget
+                is_realtime_ws = self.adapter.arch == "realtime_ws"
+                in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
+                will_reset_ws = is_realtime_ws and not in_place_ws and self.context.compactions != last_compactions
+                # Only use a focused ROI crop when the warm WS still retains the prior full-screen frame.
+                step_focus = next_inspect_focus if (next_tier == "inspect" and not will_reset_ws) else None
+                if next_tier == "inspect":
+                    if step_focus is not None:
+                        budget = ROI_CROP_TOKEN_BUDGET
+                    elif is_realtime_ws:
+                        budget = INSPECT_REALTIME_TOKEN_BUDGET
+                    else:
+                        budget = INSPECT_TOKEN_BUDGET
+                else:
+                    budget = self.cruise_budget
                 marker = None
                 if speech_cursor is not None and self.s.capture_mode == "screen":
                     display, region, point = speech_cursor
@@ -3008,8 +3049,12 @@ class QwenDirectLiveAgent:
                     seq=raw_frame.seq,
                     tier=next_tier,
                     budget_tokens=budget,
-                    max_bytes=HOSTED_REALTIME_MAX_IMAGE_BYTES if self._hosted else None,
+                    max_bytes=REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None,
+                    crop_focus_norm=step_focus,
                 )
+                step_crop_box = scaled.crop_box
+                step_crop_src_dim = (scaled.src_width, scaled.src_height)
+                step_remapped_lines: list[str] = []
                 step_tier = scaled.tier
                 step_src = format_dim(raw_frame.width, raw_frame.height)
                 step_sent = format_dim(scaled.width, scaled.height)
@@ -3031,18 +3076,24 @@ class QwenDirectLiveAgent:
                     self.stats["cruise_steps"] += 1
                 next_tier = "cruise"
                 next_inspect_src = "none"
-                cursor_norm = marker if marker is not None else self._normalized_pointer(raw_frame)
+                next_inspect_focus = None
+                cursor_norm = (
+                    None
+                    if step_crop_box is not None
+                    else (marker if marker is not None else self._normalized_pointer(raw_frame))
+                )
                 hint = ""
-                if marker is not None:
+                if marker is not None and step_crop_box is None:
                     hint = "cursor=(x,y) 表示语音结束时用户的鼠标位置，只用于解析指代。"
                     if self.s.mode in ("drive", "background") and not readonly_intent:
                         hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
                     hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
+                crop_hint = _ROI_CROP_HINT if step_crop_box is not None else ""
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
                     cursor_norm=cursor_norm,
-                    sei_note="\n".join(filter(None, (hint, review))),
+                    sei_note="\n".join(filter(None, (hint, crop_hint, review))),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                 )
@@ -3052,7 +3103,6 @@ class QwenDirectLiveAgent:
                 # When in-place WS pruning (`max_hot_ws_turns`) is enabled, keep
                 # the warm WebSocket open across compactions (zero reconnect stall).
                 rollover_snapshot = ""
-                in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
                 if self.context.compactions != last_compactions and self.adapter.arch == "realtime_ws":
                     last_compactions = self.context.compactions
                     if not in_place_ws:
@@ -3060,7 +3110,9 @@ class QwenDirectLiveAgent:
                         self.stats["ws_rollovers"] += 1
                         rollover_snapshot = self.context._window_header
                 # The realtime audio path sends only explicit text on the first step.
-                step_text = turn_rec.user_text if marker is not None or review else pending_text
+                step_text = (
+                    turn_rec.user_text if (marker is not None or review or step_crop_box is not None) else pending_text
+                )
                 speech_cursor = None
                 if rollover_snapshot:
                     step_text = (
@@ -3117,12 +3169,16 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     executed=executed,
                     step_verbs=step_verbs,
+                    step_crop_box=step_crop_box,
+                    step_crop_src_dim=step_crop_src_dim,
+                    step_remapped_lines=step_remapped_lines,
                 ):
                     nonlocal \
                         control, \
                         blocked_reason, \
                         next_tier, \
                         next_inspect_src, \
+                        next_inspect_focus, \
                         recalled_frame, \
                         blocked_by, \
                         last_action
@@ -3161,26 +3217,39 @@ class QwenDirectLiveAgent:
                             replied_this_step = True
                             return
                         if ev.kind != "ready" or ev.command is None:
-                            await self._handle_stream_event(ev, raw_frame, frame_ts=frame_ts)
+                            await self._handle_stream_event(
+                                ev,
+                                raw_frame,
+                                frame_ts=frame_ts,
+                                crop_box=step_crop_box,
+                                crop_src_dim=step_crop_src_dim,
+                            )
                             continue
+                        cmd = (
+                            remap_dsl_command_from_crop(ev.command, step_crop_box, *step_crop_src_dim)
+                            if step_crop_box is not None
+                            else ev.command
+                        )
+                        if step_crop_box is not None:
+                            step_remapped_lines.append(cmd.raw)
                         self._trace(
                             "action",
                             step=turn_rec.step_id,
                             frame_seq=raw_frame.seq,
-                            verb=ev.command.verb,
+                            verb=cmd.verb,
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
-                        step_verbs.append(ev.command.verb)
-                        turn_verbs.append(ev.command.verb)
-                        if ev.command.verb == "inspect":
+                        step_verbs.append(cmd.verb)
+                        turn_verbs.append(cmd.verb)
+                        if cmd.verb == "inspect":
                             turn_model_inspect += 1
                             self.stats["model_inspect_cmds"] += 1
-                        if not sensitive_intent and ev.command.verb in ("note", "say", "ask", "done"):
-                            cmd_text = str(ev.command.args.get("text", "")).strip()
+                        if not sensitive_intent and cmd.verb in ("note", "say", "ask", "done"):
+                            cmd_text = str(cmd.args.get("text", "")).strip()
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
                         rcpt, control = await self._dispatch_dsl(
-                            ev.command,
+                            cmd,
                             raw_frame,
                             frame_ts,
                             authority=turn_authority,
@@ -3195,20 +3264,20 @@ class QwenDirectLiveAgent:
                             blocked_reason = rcpt
                             control = "cancelled"
                             return
-                        last_action = ev.command
+                        last_action = cmd
                         if self.replay:
                             self.replay.detail("decision", action_id=ev.action_id, receipt=rcpt, control=control)
                         if control in ("failed", "cancelled", "blocked"):
                             status = "unknown" if rcpt in ("no_ack", "effect_unknown") else control
                             self._trace("receipt", step=turn_rec.step_id, status=status)
                         if control == "done":
-                            done_text = str(ev.command.args.get("text", "")).strip()
+                            done_text = str(cmd.args.get("text", "")).strip()
                             await answer(done_text)
                             if done_text:
                                 replied_this_step = True
-                        elif control == "asked" and str(ev.command.args.get("text", "")).strip():
+                        elif control == "asked" and str(cmd.args.get("text", "")).strip():
                             replied_this_step = True
-                        elif control == "observe" and ev.command.verb == "click":
+                        elif control == "observe" and cmd.verb == "click":
                             if rcpt in ("stale_target", "stale_context") or rcpt.startswith("skipped_roi_mutated"):
                                 input_hint = (
                                     "目标区域在页面加载或渲染期间发生变化，未发送点击；"
@@ -3216,7 +3285,7 @@ class QwenDirectLiveAgent:
                                 )
                             else:
                                 input_hint = _AFTER_CLICK
-                        elif control == "observe" and ev.command.verb == "open":
+                        elif control == "observe" and cmd.verb == "open":
                             if rcpt == "open_needs_location":
                                 input_hint = (
                                     "目标应用在后台运行且未能通过系统自动唤醒，请从当前画面任务栏或托盘点击它的图标，"
@@ -3231,23 +3300,23 @@ class QwenDirectLiveAgent:
                                 input_hint = (
                                     "目标应用已打开并在前台，不要重复 open；若窗口内容仍在加载请输出 wait 500。"
                                 )
-                        elif ev.command.verb == "type" and rcpt == "dispatched_check_new_frame":
+                        elif cmd.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
                             unverified_typing = True
                         if control == "recall":
-                            sid = int(ev.command.args["step_id"])
+                            sid = int(cmd.args["step_id"])
                             recalled_frame = await self.context.recall(sid)
                             rcpt = f"recalled({sid})" if recalled_frame else f"history_unavailable({sid})"
-                        executed.append(f"{ev.command.verb}->{rcpt}")
+                        executed.append(f"{cmd.verb}->{rcpt}")
                         if rcpt in ("ok", "dispatched_check_new_frame", "field_value_verified"):
-                            self.context.remember_action(ev.command.raw, rcpt)
-                            if ev.command.verb in ("click", "double_click", "right_click"):
+                            self.context.remember_action(cmd.raw, rcpt)
+                            if cmd.verb in ("click", "double_click", "right_click"):
                                 newest = self.s.ring.newest() or self._latest_frame
                                 newer_frame = newest if (newest is not None and newest.seq > raw_frame.seq) else None
                                 after_jpeg = newer_frame.jpeg if newer_frame is not None else None
                                 raw_luma = frame_tile_grid_luma(raw_frame)
                                 zone = progress.observe_click(
-                                    ev.command,
+                                    cmd,
                                     frame_jpeg=raw_frame.jpeg,
                                     frame_w=raw_frame.width,
                                     frame_h=raw_frame.height,
@@ -3263,8 +3332,8 @@ class QwenDirectLiveAgent:
                                         zone.anchor_luma if zone.anchor_jpeg else raw_luma,
                                     )
                                     self.context.queue_failure(
-                                        ev.command.verb,
-                                        ev.command.raw,
+                                        cmd.verb,
+                                        cmd.raw,
                                         "no_progress_same_zone",
                                         x_norm=zone.x_norm,
                                         y_norm=zone.y_norm,
@@ -3279,6 +3348,7 @@ class QwenDirectLiveAgent:
                                 if progress.consume_inspect_flag():
                                     next_tier = "inspect"
                                     next_inspect_src = "click_loop"
+                                    next_inspect_focus = None
                         elif control == "failed" or (
                             not (control == "observe" and rcpt == "stale_target")
                             and rcpt.startswith(
@@ -3297,7 +3367,7 @@ class QwenDirectLiveAgent:
                         ):
                             raw_luma = frame_tile_grid_luma(raw_frame)
                             zone = progress.observe_click(
-                                ev.command,
+                                cmd,
                                 frame_jpeg=raw_frame.jpeg,
                                 frame_w=raw_frame.width,
                                 frame_h=raw_frame.height,
@@ -3317,8 +3387,8 @@ class QwenDirectLiveAgent:
                                     zone.anchor_luma if zone.anchor_jpeg else raw_luma,
                                 )
                             self.context.queue_failure(
-                                ev.command.verb,
-                                ev.command.raw,
+                                cmd.verb,
+                                cmd.raw,
                                 rcpt,
                                 x_norm=x_norm,
                                 y_norm=y_norm,
@@ -3331,10 +3401,12 @@ class QwenDirectLiveAgent:
                                 generation=_turn_write_gen(),
                             )
                             if progress.consume_inspect_flag():
-                                self._inspect_next_turn = True
-                                self._inspect_next_reason = "click_loop"
+                                if control == "failed":
+                                    self._inspect_next_turn = True
+                                    self._inspect_next_reason = "click_loop"
                                 next_tier = "inspect"
                                 next_inspect_src = "click_loop"
+                                next_inspect_focus = None
                         if control == "blocked":
                             # Keep the visual annotations and any explicit observation step.
                             blocked_by = "read_only_display" if rcpt == "read_only_display" else "readonly"
@@ -3342,9 +3414,13 @@ class QwenDirectLiveAgent:
                         elif control == "inspect":
                             next_tier = "inspect"
                             next_inspect_src = "model"
+                            if "x" in cmd.args and "y" in cmd.args:
+                                next_inspect_focus = (int(cmd.args["x"]), int(cmd.args["y"]))
+                            else:
+                                next_inspect_focus = None
                         elif control == "failed":
-                            if not self._unconfirmed.startswith(f"{ev.command.verb}->{rcpt}("):
-                                self._unconfirmed = f"{ev.command.verb}->{rcpt}"
+                            if not self._unconfirmed.startswith(f"{cmd.verb}->{rcpt}("):
+                                self._unconfirmed = f"{cmd.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
                             if rcpt == "loop_blocked_same_zone":
                                 msg = "同一区域连续点击无进展，已停止重复点击并准备重新核对画面。"
@@ -3738,7 +3814,10 @@ class QwenDirectLiveAgent:
                                 "未能识别有效操作，请查看当前画面或换种说法重试。", text_input=text_input
                             )
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
-                self.context.queue_turn(turn_rec, raw_text, last_receipt, generation=_turn_write_gen())
+                archived_reply = (
+                    "\n".join(step_remapped_lines) if (step_crop_box is not None and step_remapped_lines) else raw_text
+                )
+                self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
                 if self.flywheel is not None:
                     self.flywheel.record_event(
                         "dsl",
@@ -3765,11 +3844,20 @@ class QwenDirectLiveAgent:
                     "src": step_src,
                     "sent": step_sent,
                     "tiles": step_tiles,
+                    "wire_b": scaled.wire_json_bytes,
                     "verbs": step_verbs or ["none"],
                     "ctrl": control,
                     "rcpt": executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
                     "dur_ms": round((time.monotonic() - step_t0) * 1000),
                 }
+                if scaled.jpeg_quality > 0:
+                    step_trace_fields["jpeg_q"] = scaled.jpeg_quality
+                if scaled.subsampling >= 0:
+                    step_trace_fields["jpeg_sub"] = scaled.subsampling
+                if scaled.downgraded:
+                    step_trace_fields["downgraded"] = 1
+                if step_crop_box is not None:
+                    step_trace_fields["roi"] = 1
                 if tel.ttft_ms > 0:
                     step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
                 if tel.input_tokens > 0:

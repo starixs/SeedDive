@@ -69,7 +69,7 @@ public enum DiagnosticReport {
 
     /// Lines kept from each log, newest last.
     public static let logLines = 300
-    static let lineLimit = 300
+    static let lineLimit = 400
 
     /// The report as plain text. `logs` are (file name, contents), current
     /// first. `secrets` are the saved keys, removed wherever they appear.
@@ -195,10 +195,10 @@ public enum DiagnosticReport {
     ]
 
     private static let agentTraceIntKeys: Set<String> = [
-        "turn", "step", "idx", "tiles", "zooms", "steps", "turns",
+        "turn", "step", "idx", "tiles", "roi", "downgraded", "wire_b", "zooms", "steps", "turns",
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
         "cmds", "roi_blk", "barge", "ws_roll", "compactions",
-        "ttft_ms", "dur_ms", "in_tok", "out_tok", "img_tok", "cache_tok",
+        "ttft_ms", "dur_ms", "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
     ]
 
     private static let agentTraceVerbs: Set<String> = [

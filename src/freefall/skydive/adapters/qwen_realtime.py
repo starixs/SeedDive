@@ -29,7 +29,7 @@ from ...live.seed_realtime import _Connect as ws_connect
 from ...providers.base import ProviderError
 from ..audio import CHUNK_BYTES, wait_for_qwen_session
 from ..context import ContextManager
-from ..vision import ScaledFrame
+from ..vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_image_cap
 from .base import ModelSessionAdapter, TurnTelemetry
 
 
@@ -838,6 +838,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._sent_any_audio = True
             replayed_as_goal_item = True
 
+        async def _send_image(img: ScaledFrame) -> None:
+            safe = ensure_realtime_image_cap(img, REALTIME_MAX_IMAGE_BYTES)
+            await ws.send(json.dumps({"type": "input_image_buffer.append", "image": safe.b64()}))
+
         # DashScope requires at least one input_audio_buffer.append before input_image_buffer.append.
         if has_prestreamed:
             if audio_pcm:
@@ -846,9 +850,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     await self.push_live_audio(audio_pcm[off : off + step])
             self._prestreamed.clear()
             if recalled_frame is not None:
-                await ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
+                await _send_image(recalled_frame)
             if frame is not None:
-                await ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                await _send_image(frame)
             if user_text:
                 await ws.send(
                     json.dumps(
@@ -874,9 +878,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             )
             self._sent_any_audio = True
             if recalled_frame is not None:
-                await ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
+                await _send_image(recalled_frame)
             if frame is not None:
-                await ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                await _send_image(frame)
             # Stream remaining audio in 200ms frames (6400B) to avoid frame flood while staying real streaming.
             step = CHUNK_BYTES * 10
             for off in range(CHUNK_BYTES, len(audio_pcm), step):
@@ -919,9 +923,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 )
                 self._sent_any_audio = True
                 if recalled_frame is not None:
-                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
+                    await _send_image(recalled_frame)
                 if frame is not None:
-                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                    await _send_image(frame)
                 step = CHUNK_BYTES * 10
                 for off in range(CHUNK_BYTES, len(replay_pinned_pcm), step):
                     if cancel_event is not None and cancel_event.is_set():
@@ -950,9 +954,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 )
                 self._sent_any_audio = True
                 if recalled_frame is not None:
-                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
+                    await _send_image(recalled_frame)
                 if frame is not None:
-                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                    await _send_image(frame)
                 turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
             await ws.send(
                 json.dumps(

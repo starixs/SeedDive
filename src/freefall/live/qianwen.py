@@ -23,14 +23,15 @@ from websockets.exceptions import ConnectionClosed
 
 from ..config import Config
 from ..providers.base import ProviderError
+from ..skydive.vision import REALTIME_MAX_IMAGE_BYTES
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, MissingLiveKey, resample_pcm16
 from .openai import usage_from
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 log = logging.getLogger(__name__)
-# 190 KB before Base64, below the 256 KB encoded-image ceiling.
-MAX_JPEG = 190_000
+# Single source of truth for DashScope realtime single-frame ceiling (< 256 KiB WS frame).
+MAX_JPEG = REALTIME_MAX_IMAGE_BYTES
 
 
 class _PinnedConnect(_WebSocketConnect):
