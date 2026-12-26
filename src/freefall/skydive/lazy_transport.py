@@ -136,11 +136,12 @@ class LazyTransport:
         # A local decision may leave the connection unused. Keep any refusal for
         # the requesting utterance, without replaying it on a later command.
         failed = not task.cancelled() and task.exception() is not None
-        if self._warmup and self._warmup.task is task and self._turn is None:
-            if not failed:
-                self._warmup = None
-            if not task.cancelled():
-                self._idle = asyncio.create_task(self._expire(self._last))
+        if not self._warmup or self._warmup.task is not task:
+            return
+        if not failed:
+            self._warmup = None
+        if self._turn is None and (failed or self._adapter._ws is not None):
+            self._idle = asyncio.create_task(self._expire(self._last))
 
     async def _open(self, deadline):
         if asyncio.get_running_loop().time() >= deadline:
@@ -202,8 +203,10 @@ class LazyTransport:
             warmup, self._warmup = self._warmup, None
             if warmup and (not warmup.task.done() or warmup.utterance_id == t.key[1]):
                 await warmup.task
-            else:
-                await self._open(t.deadline)
+                self._check(t)
+            # A superseded warmup may never dial. open() checks readiness under
+            # the session lock and also waits for an idle prompt refresh.
+            await self._open(t.deadline)
             t.ws = getattr(self._adapter, "_ws", None)
             self._check(t)
             step = CHUNK_BYTES * 10
@@ -334,6 +337,9 @@ class LazyTransport:
                 warmup, self._warmup = self._warmup, None
                 warmup.task.cancel(reason)
                 await asyncio.gather(warmup.task, return_exceptions=True)
+                # We took ownership from _warmed, possibly after open already finished.
+                if not t and not self._closed and self._adapter._ws is not None:
+                    self._idle = asyncio.create_task(self._expire(self._last))
             if not t:
                 return
             _log.info("lazy_transport_cancel epoch=%s key=%s reason=%s", epoch, t.key, reason)

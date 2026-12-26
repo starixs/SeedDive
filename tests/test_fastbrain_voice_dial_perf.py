@@ -16,6 +16,7 @@ from freefall.skydive.context import ContextManager
 from freefall.skydive.dsl import ActionCommand
 from freefall.skydive.lazy_transport import LazyTransport
 from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, until, uploaded
+from test_lazy_transport import run_virtual
 from test_mac_speaker_lock import SECOND
 from test_skydive_hosted import MODEL, Socket
 from test_skydive_ws_window import _Peer, _Turn
@@ -248,16 +249,149 @@ def test_profile_validation_cached_until_revocation(monkeypatch):
 
 
 class HandshakePeer(_Peer):
-    def __init__(self):
+    def __init__(self, pause_at="updated"):
         super().__init__([_Turn("done ok")])
+        self.pause_at = pause_at
         self.waiting = asyncio.Event()
         self.release = asyncio.Event()
+        self.concurrent_recv = False
 
     async def recv(self):
-        if self.sent and self.sent[-1]["type"] == "session.update":
+        if self.waiting.is_set() and not self.release.is_set():
+            self.concurrent_recv = True
+            raise RuntimeError("concurrent recv")
+        if (self.pause_at == "created" and not self.sent) or (
+            self.pause_at == "updated" and self.sent and self.sent[-1]["type"] == "session.update"
+        ):
             self.waiting.set()
             await self.release.wait()
         return await super().recv()
+
+
+@pytest.mark.parametrize("stage", ["dial", "created", "updated"])
+def test_prewarm_syncs_latest_prompt_before_audio(monkeypatch, stage):
+    async def run():
+        peer = HandshakePeer(stage)
+        async with live(monkeypatch, [peer], make_lock(lambda _: OWNER)) as (agent, client, mic, dial):
+            if stage == "dial":
+
+                async def slow_dial(*args, **kwargs):
+                    peer.waiting.set()
+                    await peer.release.wait()
+                    return peer
+
+                dial.side_effect = slow_dial
+            agent.s.live_context = lambda: "NEW_SHARED_WINDOW"
+            await mic.feed(30)
+            agent.flush_audio()
+            try:
+                await asyncio.wait_for(peer.waiting.wait(), 2)
+                await until(lambda: "NEW_SHARED_WINDOW" in agent.adapter._system_prompt)
+                assert not uploaded(peer)
+            finally:
+                peer.release.set()
+            await until(lambda: agent.turn and agent.turn.done())
+            assert not peer.concurrent_recv and not agent.stats["last_error"]
+            assert client.answers == ["ok"]
+            first_audio = next(i for i, e in enumerate(peer.sent) if e["type"] == "input_audio_buffer.append")
+            updates = [e["session"]["instructions"] for e in peer.sent[:first_audio] if e["type"] == "session.update"]
+            assert len(updates) == (2 if stage == "updated" else 1)
+            assert updates[-1] == agent.adapter._system_prompt
+            assert "NEW_SHARED_WINDOW" in updates[-1]
+            dial.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_warm_socket_waits_for_prompt_ack_before_audio(monkeypatch):
+    async def run():
+        peer = HandshakePeer(pause_at=None)
+        dial = AsyncMock(return_value=peer)
+        monkeypatch.setattr(wire, "ws_connect", dial)
+        context = ContextManager()
+        adapter = wire.QwenRealtimeAdapter("offline")
+        transport = LazyTransport(adapter, context)
+        try:
+            await adapter.open("old")
+            peer.pause_at = "updated"
+            context.system_prompt = "new"
+            refresh = asyncio.create_task(adapter.update_system_prompt(context.system_prompt))
+            await asyncio.wait_for(peer.waiting.wait(), 2)
+            await transport.send(1, 1, 0, SECOND)
+            # Let the pump start while the idle session.update still owns recv().
+            asyncio.get_running_loop().call_soon(peer.release.set)
+            await transport.commit(1, 1, audio_pcm=SECOND)
+            await refresh
+            assert not peer.concurrent_recv and uploaded(peer) == SECOND
+            dial.assert_awaited_once()
+        finally:
+            peer.release.set()
+            await transport.close()
+            context.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("audio", [False, True])
+def test_skipped_prewarm_still_dials_for_new_epoch(monkeypatch, audio):
+    async def run():
+        peer = _Peer([_Turn("done ok")])
+        dial = AsyncMock(return_value=peer)
+        monkeypatch.setattr(wire, "ws_connect", dial)
+        context = ContextManager()
+        epoch = 1
+        transport = LazyTransport(wire.QwenRealtimeAdapter("offline"), context, allowed=lambda e, uid: e == epoch)
+
+        async def next_turn():
+            if audio:
+                await transport.send(epoch, 1, 0, SECOND)
+            await transport.commit(epoch, 1, audio_pcm=SECOND if audio else None, user_text="" if audio else "继续")
+
+        try:
+            transport.prewarm(epoch, 1)
+            epoch += 1
+            # Queue the new turn between warm() returning early and its done callback.
+            await asyncio.create_task(next_turn())
+            dial.assert_awaited_once()
+            assert uploaded(peer) == (SECOND if audio else bytes(1280))
+            assert sum(e["type"] == "response.create" for e in peer.sent) == 1
+        finally:
+            await transport.close()
+            context.store.close()
+
+    asyncio.run(run())
+
+
+def test_cancel_before_prewarm_callback_expires_idle_socket(monkeypatch):
+    async def run(advance):
+        peer = _Peer()
+        monkeypatch.setattr(wire, "ws_connect", AsyncMock(return_value=peer))
+        context = ContextManager()
+        adapter = wire.QwenRealtimeAdapter("offline")
+        transport = LazyTransport(adapter, context, hot_tail_s=15)
+        opened = asyncio.Event()
+        original_open = adapter.open
+
+        async def open_and_signal(prompt):
+            await original_open(prompt)
+            opened.set()  # Wake cancel before the warmup's done callback.
+
+        monkeypatch.setattr(adapter, "open", open_and_signal)
+        try:
+            transport.prewarm(1, 1)
+            await opened.wait()
+            await transport.cancel(1, "abort")
+            assert transport._warmup is None and not uploaded(peer)
+            assert transport._idle is not None
+            await asyncio.sleep(0)
+            advance(15)
+            await transport._idle
+            assert adapter._ws is None and peer.closed == 1
+        finally:
+            await transport.close()
+            context.store.close()
+
+    run_virtual(run)
 
 
 @pytest.mark.parametrize("locked, frames", [(False, 5), (True, 30), (True, 50)])
