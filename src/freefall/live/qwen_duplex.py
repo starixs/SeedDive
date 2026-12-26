@@ -255,6 +255,13 @@ class QwenDuplex:
         c.evaluated = True
         if self.gate.utterance_id == int(c.key[1]):
             c.metrics = self.gate.last_utterance_metrics()
+        extra = {}
+        spk = self.speaker.state
+        if spk.status != "disabled":
+            if spk.reason:
+                extra["speaker_reason"] = spk.reason
+            if spk.similarity is not None:
+                extra["speaker_similarity"] = round(float(spk.similarity), 3)
         self.audio_eval.write(
             "utterance",
             dict(
@@ -264,6 +271,7 @@ class QwenDuplex:
                 voiced_ms=c.eou.voiced_ms,
                 outcome=outcome,
                 close_reason=reason,
+                **extra,
             ),
         )
 
@@ -395,6 +403,14 @@ class QwenDuplex:
 
     async def discard(self, c, reason):
         self._evaluate(c, "discarded", reason)
+        if reason == "speaker_rejected":
+            spk = self.speaker.state
+            self.agent._trace(
+                "speaker_rejected",
+                reason=spk.reason or "rejected",
+                voiced_ms=c.eou.voiced_ms,
+                **({"similarity": round(float(spk.similarity), 3)} if spk.similarity is not None else {}),
+            )
         if self.current is not c:
             return
         skip_reason = reason if reason in ("frame_held", "sharing_disabled", "scope_changed") else "cancelled"

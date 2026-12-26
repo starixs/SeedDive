@@ -109,7 +109,11 @@ def test_qwen_duplex_keep_task_pause_retires_after_completion(monkeypatch):
 
             # Let the in-flight duplex turn finish: paused live must retire automatically!
             gate_release.set()
-            await _until(lambda: client.session.live is None)
+            await _until(
+                lambda: (
+                    client.session.live is None and bool(client.states) and client.states[-1]["task_active"] is False
+                )
+            )
             assert client.states[-1]["on"] is False
             assert client.states[-1]["task_active"] is False
         finally:
