@@ -126,10 +126,24 @@ fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
     unsafe { SetWindowDisplayAffinity(HWND(raw.0), affinity).is_ok() }
 }
 
+// 设置页和悬浮窗都可能在 setup 注册原生浮层前发来偏好。
+#[derive(Default)]
+struct OverlayVisibility(AtomicBool);
+
+fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) {
+    app.state::<OverlayVisibility>()
+        .0
+        .store(visible_to_model, Ordering::Release);
+    sync_overlay_visibility(app);
+}
+
 /// Apply capture visibility to StarDive's floating island and annotation overlays.
 /// The Settings (`main`) window intentionally remains capturable for feedback screenshots.
-fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) -> bool {
-    let exclude = !visible_to_model;
+fn sync_overlay_visibility(app: &AppHandle) -> bool {
+    let Some(overlay) = app.try_state::<native_overlay::NativeOverlayService>() else {
+        return false;
+    };
+    let exclude = !app.state::<OverlayVisibility>().0.load(Ordering::Acquire);
     let mut ok = true;
     if let Some(island) = app.get_webview_window("island") {
         ok &= set_window_capture_excluded(&island, exclude);
@@ -137,9 +151,14 @@ fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) -> bool {
     if let Some(ink) = app.get_webview_window("ink") {
         ok &= set_window_capture_excluded(&ink, exclude);
     }
-    app.state::<native_overlay::NativeOverlayService>()
-        .set_exclude_capture(exclude);
+    overlay.set_exclude_capture(exclude);
     ok
+}
+
+fn clear_overlay(app: &AppHandle) {
+    if let Some(overlay) = app.try_state::<native_overlay::NativeOverlayService>() {
+        overlay.clear();
+    }
 }
 
 #[tauri::command]
@@ -147,7 +166,7 @@ fn set_overlay_visible(app: AppHandle, window: WebviewWindow, visible: bool) -> 
     if !matches!(window.label(), "main" | "island") {
         return Err("拒绝请求".into());
     }
-    let _ = apply_overlay_visibility(&app, visible);
+    apply_overlay_visibility(&app, visible);
     Ok(visible)
 }
 
@@ -194,7 +213,7 @@ fn stop(app: &AppHandle) {
     app.state::<native_audio::NativeAudioService>().stop(None);
     notify(app, json!({"stop": true}));
     let _ = app.emit("cancel", ());
-    app.state::<native_overlay::NativeOverlayService>().clear();
+    clear_overlay(app);
     if let Some(ink) = app.get_webview_window("ink") {
         let _ = ink.hide();
     }
@@ -230,13 +249,15 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
         "clear" | "dismiss-ink" | "fade" => {
             MOTION.fetch_add(1, Ordering::AcqRel);
             if action != "fade" {
-                app.state::<native_overlay::NativeOverlayService>().clear();
+                clear_overlay(&app);
                 let _ = app.emit_to("ink", "reset-ink", ());
             }
             if action == "dismiss-ink" {
                 notify(&app, json!({"action":"clear"}));
             }
-            let _ = app.get_webview_window("ink").unwrap().hide();
+            if let Some(ink) = app.get_webview_window("ink") {
+                let _ = ink.hide();
+            }
         }
         "quit" => {
             stop(&app);
@@ -495,9 +516,10 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 MOTION.fetch_add(1, Ordering::AcqRel);
                 active = None;
                 let ev = &msg["drawing"];
-                let ok = draw::RawDrawEvent::from_desktop(ev)
-                    .map(|raw| app.state::<native_overlay::NativeOverlayService>().draw(raw))
-                    .unwrap_or(false);
+                let ok = draw::RawDrawEvent::from_desktop(ev).is_ok_and(|raw| {
+                    app.try_state::<native_overlay::NativeOverlayService>()
+                        .is_some_and(|overlay| overlay.draw(raw))
+                });
                 notify(&app, json!({"draw":ev["id"],"ok":ok}));
             }
             Some("pointer_end") => {
@@ -949,6 +971,7 @@ fn main() {
     tauri::Builder::default()
         .manage(Running::default())
         .manage(NativeMicGate::default())
+        .manage(OverlayVisibility::default())
         .manage(native_audio::NativeAudioService::new())
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
@@ -1033,8 +1056,7 @@ fn main() {
                 }
                 let _ = voice_handle.emit_to("island", "voice-toggle", ());
             });
-            // Match macOS default: keep island and annotation overlays hidden from capture.
-            let _ = apply_overlay_visibility(&handle, false);
+            sync_overlay_visibility(&handle);
             island::start(island.clone())?;
             island.show()?;
             show(&handle, "main");
@@ -1063,6 +1085,33 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("StarDive WebView2");
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn visibility_request_before_overlay_setup() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(OverlayVisibility::default())
+            .build(tauri::generate_context!())
+            .unwrap();
+        let handle = app.handle();
+        let visible = || handle.state::<OverlayVisibility>().0.load(Ordering::Acquire);
+        assert!(!visible());
+        apply_overlay_visibility(handle, false);
+        apply_overlay_visibility(handle, true);
+        assert!(!sync_overlay_visibility(handle));
+        clear_overlay(handle);
+
+        app.manage(native_overlay::NativeOverlayService::spawn(true, 0));
+        assert!(sync_overlay_visibility(handle));
+        assert!(visible());
+        apply_overlay_visibility(handle, false);
+        assert!(!visible());
+    }
 }
 
 #[cfg(test)]
