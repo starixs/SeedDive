@@ -329,10 +329,8 @@ class AudioEvalLog:
     def write(self, kind, metrics):
         m = self.meta
         name = m.get("device_name") or "默认麦克风"
-        if any(
-            c.casefold() in name.casefold()
-            for c in ("/", "\\", "@", "\n", "\r", "sk-", "bearer ", os.getenv("USER") or "\0")
-        ):
+        blocked = ("/", "\\", "@", "\n", "\r", "\0", "sk-", "bearer ", os.getenv("USER"), os.getenv("USERNAME"))
+        if any(c and c.casefold() in name.casefold() for c in blocked):
             name = "麦克风"
         row = dict(
             kind=kind,

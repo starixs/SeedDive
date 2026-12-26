@@ -65,3 +65,12 @@ def test_log_refuses_symlinks_and_restricts_new_files(tmp_path):
     assert json.loads(path.read_text())["kind"] == "window"
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_audio_log_redacts_windows_account_name(tmp_path, monkeypatch):
+    monkeypatch.delenv("USER", raising=False)
+    monkeypatch.setenv("USERNAME", "Test-Owner")
+    log = _log(tmp_path / "audio-eval.jsonl")
+    log.meta["device_name"] = "test-owner headset"
+    log.write("window", {})
+    assert json.loads(log.path.read_bytes())["device_name"] == "麦克风"
