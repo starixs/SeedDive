@@ -911,16 +911,49 @@ def test_runtime_replans_before_accepting_more_input(command):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "action",
+    [
+        "click 500 500",
+        "double_click 500 500",
+        "right_click 500 500",
+        "drag 100 200 500 600",
+        "scroll 500 500 0 -300",
+        "open Notes",
+        "type draft",
+        "key Enter",
+    ],
+)
+def test_runtime_defers_done_until_ui_action_has_new_frame(action):
+    async def run():
+        env = _FakeEnv()
+        adapter = _FakeAdapter([f"{action}\ndone premature\n", "done checked\n"])
+        rt = SkydiveRuntime(adapter, env, enable_roi_guard=False, settle_delay_s=0)
+        result = await rt.run_episode(user_text="perform the action")
+
+        verb = action.split()[0]
+        point = (500, 500) if verb in ("click", "double_click", "right_click") else (None, None)
+        assert env.executed == [(verb, *point)]
+        assert [step.frame_seq for step in result.steps] == [1, 2]
+        assert result.steps[0].receipts[-1].status == "deferred_new_frame"
+        assert result.final_status == "done" and result.final_text == "checked"
+
+    asyncio.run(run())
+
+
 def test_runtime_inspect_elapsed_credit_roi_guard_and_nack():
     async def _run():
-        # 1. inspect -> escalates next capture to 2048 inspect tier -> click -> done
+        # 1. inspect -> 2048 frame -> click -> deferred done -> fresh frame -> done
         env = _FakeEnv()
         rt = SkydiveRuntime(
-            _FakeAdapter(["inspect\n", "click 500 500\ndone clicked\n"]), env, enable_roi_guard=False, settle_delay_s=0
+            _FakeAdapter(["inspect\n", "click 500 500\ndone premature\n", "done clicked\n"]),
+            env,
+            enable_roi_guard=False,
+            settle_delay_s=0,
         )
         res = await rt.run_episode(user_text="click center")
-        assert res.final_status == "done"
-        assert env.tiers == ["cruise", "inspect"]
+        assert res.final_status == "done" and res.final_text == "clicked"
+        assert env.tiers == ["cruise", "inspect", "cruise"]
         assert env.executed == [("click", 500, 500)]
 
         # 2. ROI mutation guard aborts click when screen mutates during RTT

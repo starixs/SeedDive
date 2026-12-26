@@ -30,10 +30,15 @@ from .vision import (
 )
 
 
+_UI_ACTIONS_REQUIRING_FRESH_FRAME = frozenset(
+    {"click", "double_click", "right_click", "drag", "scroll", "open", "type", "key"}
+)
+
+
 @dataclass
 class ExecReceipt:
     ok: bool
-    status: str  # "ok" | "skipped_stale_context" | "skipped_roi_mutated" | "error"
+    status: str  # "ok" | "deferred_new_frame" | "skipped_stale_context" | "skipped_roi_mutated" | "error"
     detail: str = ""
     effective_wait_ms: float = 0.0
     snapped: bool = False
@@ -272,6 +277,16 @@ class SkydiveRuntime:
                     if control == "inspect":
                         next_tier = "inspect"
                     if control in ("done", "asked", "cancelled"):
+                        # Dispatch proves input was sent, not that its UI effect landed.
+                        # A same-turn done must yield to a fresh frame before completion.
+                        if control == "done" and any(
+                            previous.verb in _UI_ACTIONS_REQUIRING_FRESH_FRAME for previous in commands[:-1]
+                        ):
+                            receipts[-1] = ExecReceipt(
+                                ok=True, status="deferred_new_frame", detail="ui_action_unverified"
+                            )
+                            observe = True
+                            break
                         terminal_status = control
                         terminal_text = cmd.args.get("text", "")
                         break
