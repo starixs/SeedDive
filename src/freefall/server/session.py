@@ -180,6 +180,28 @@ class NoModel:
         raise RuntimeError("instant commands never call a model")
 
 
+def _jpeg_size(payload: bytes) -> tuple[int, int]:
+    if not payload.startswith(b"\xff\xd8\xff") or not payload.endswith(b"\xff\xd9"):
+        raise OSError("invalid or truncated JPEG")
+    stream = BytesIO(payload)
+    try:
+        image = Image.open(stream, formats=["JPEG"])
+    except Image.DecompressionBombError as exc:
+        raise ValueError("frame too large") from exc
+    with image:
+        w, h = image.size
+        if w * h > 16_000_000:
+            raise ValueError("frame too large")
+        # Image.open stops at SOS. EOI alone is not an entropy stream, and
+        # libjpeg may synthesize missing pixels if the scan ends immediately.
+        if stream.tell() >= len(payload) - 2:
+            raise OSError("empty JPEG scan")
+        # Keep the decoder's checks on the scan without allocating a full RGB frame.
+        image.draft("L", (1, 1))
+        image.load()
+        return w, h
+
+
 def _point(value):
     """A client-sent {x, y} in global points, or None."""
     if not isinstance(value, dict):
@@ -784,6 +806,13 @@ class Session:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
     def media(self, msg):
+        """Synchronous ingress for in-process callers. The socket uses receive()."""
+        if pending := self._ingest_media(msg):
+            ts, seq, payload = pending
+            self._accept_frame(ts, seq, payload, *_jpeg_size(payload))
+
+    def _ingest_media(self, msg) -> tuple[float, int, bytes] | None:
+        """Handle audio, linked displays and heartbeats inline. Return only new JPEGs."""
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
@@ -845,18 +874,11 @@ class Session:
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
         previous = self._validated_jpeg
-        if previous is not None and payload == previous[0]:
-            payload, w, h = previous
-        else:
-            try:
-                image = Image.open(BytesIO(payload), formats=["JPEG"])
-            except Image.DecompressionBombError as exc:
-                raise ValueError("frame too large") from exc
-            with image as im:
-                if im.width * im.height > 16000000:
-                    raise ValueError("frame too large")
-                im.load()
-                w, h = im.size
+        if previous is None or payload != previous[0]:
+            return ts, seq, payload
+        self._accept_frame(ts, seq, *previous)
+
+    def _accept_frame(self, ts, seq, payload, w, h):
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -1160,7 +1182,15 @@ class Session:
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
-            self.media(msg)
+            if pending := self._ingest_media(msg):
+                ts, seq, payload = pending
+                scope = self._observe_epoch, self._frame_generation
+                w, h = await asyncio.to_thread(_jpeg_size, payload)
+                # Stop or a capture hold can invalidate the frame during validation.
+                if self._closed or scope != (self._observe_epoch, self._frame_generation):
+                    return
+                if self.ring.newest() is None or seq > self.ring.seq:
+                    self._accept_frame(ts, seq, payload, w, h)
             return
         event = json.loads(msg)
         d = event["data"]

@@ -2,15 +2,18 @@
 
 import asyncio
 import threading
-from unittest.mock import AsyncMock
+from io import BytesIO
+from unittest.mock import AsyncMock, Mock
 
 import brain_host
 import pytest
 from PIL import Image
 
+from freefall import server
 from freefall.capture import encode_jpeg
 from freefall.config import Config
 from freefall.live import qwen_direct
+from freefall.server import session
 from freefall.server.dispatch import LiveStep
 from freefall.server.session import HEADER, Session
 from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
@@ -56,6 +59,81 @@ def test_aligned_cruise_after_inspect_preserves_the_same_surface_only(mac):
     mac.media(packet(3, (1088, 736)))
     mac.ring.newest().meta.update(meta_received=True, scale=2)
     assert not step.valid(mac)
+
+
+def test_local_ws_disables_deflate(monkeypatch):
+    listen = Mock(side_effect=OSError("stop before bind"))
+    monkeypatch.setattr(server, "listen", listen)
+    monkeypatch.setattr(server, "take_owner_token", lambda: None)
+    with pytest.raises(OSError, match="stop before bind"):
+        asyncio.run(server.serve("127.0.0.1", 0, Config(log_sessions=False)))
+    assert listen.call_args.kwargs["compression"] is None
+
+
+def test_invalid_jpeg_never_enters_ring(mac):
+    jpeg = packet(1)[HEADER.size :]
+    sof = jpeg.index(b"\xff\xc0")
+    sos = jpeg.index(b"\xff\xda")
+    start = sos + 2 + int.from_bytes(jpeg[sos + 2 : sos + 4], "big")
+    png = BytesIO()
+    Image.new("RGB", (10, 10)).save(png, "PNG")
+    for bad in (png.getvalue(), b"\xff\xd8\xff\xd9", jpeg[:-2], jpeg[:-10], jpeg[:start] + jpeg[-2:]):
+        with pytest.raises(OSError):
+            mac.media(HEADER.pack(1, 1, 1) + bad)
+    for edge in (4001, 65535):
+        bomb = jpeg[: sof + 5] + edge.to_bytes(2, "big") * 2 + jpeg[sof + 9 :]
+        with pytest.raises(ValueError, match="frame too large"):
+            mac.media(HEADER.pack(1, 1, 1) + bomb)
+    assert mac.ring.newest() is None
+
+
+def test_socket_validation_never_decodes_full_pixels_on_loop(mac, monkeypatch):
+    from PIL import JpegImagePlugin
+
+    msg = packet(1)
+    loop_thread = threading.get_ident()
+    load = JpegImagePlugin.JpegImageFile.load
+
+    def checked_load(image, *args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        assert image.size < (1088, 704)
+        return load(image, *args, **kwargs)
+
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "load", checked_load)
+    asyncio.run(mac.receive(msg))
+    assert (mac.ring.newest().width, mac.ring.newest().height) == (1088, 704)
+
+
+@pytest.mark.parametrize("boundary", ["stop", "hold"])
+def test_pending_validation_cannot_resume_an_invalidated_view(mac, monkeypatch, boundary):
+    async def run():
+        started = asyncio.Event()
+        resume = threading.Event()
+        loop = asyncio.get_running_loop()
+        validate = session._jpeg_size
+
+        def paused(payload):
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(3)
+            return validate(payload)
+
+        monkeypatch.setattr(session, "_jpeg_size", paused)
+        incoming = asyncio.create_task(mac.receive(packet(1)))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            if boundary == "stop":
+                await mac.stop(notify=False)
+            else:
+                mac.note_frames_held("paused")
+                mac.note_frames_held(None)
+        finally:
+            resume.set()
+        await incoming
+        assert mac.ring.newest() is None
+        await mac.receive(packet(2))
+        assert mac.ring.newest().seq == 2
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap"])
