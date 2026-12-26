@@ -9,6 +9,7 @@ import time
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 from freefall.audio import local_speech
@@ -44,6 +45,7 @@ class Speech:
     released: tuple = ()
     sent: int = 0
     probe: asyncio.Task | None = None
+    verification: asyncio.Task | None = None
     preview: asyncio.Task | None = None
     frame: Frame | None = None
     rebound_ts: float | None = None
@@ -405,6 +407,8 @@ class QwenDuplex:
             self.agent._skip_speech(c.replay_id, "superseded" if reason == "superseded" else "cancelled")
         if c and c.probe:
             c.probe.cancel()
+        if c and c.verification:
+            c.verification.cancel()
         if c and c is self.owner:
             self.retire(reason, preserve_goal=preserve_goal)
         self.holds.clear()
@@ -432,10 +436,18 @@ class QwenDuplex:
         if self.draining:
             await asyncio.gather(self.draining, return_exceptions=True)
 
+    def _verification_done(self, queue, c, task):
+        try:
+            if not task.cancelled() and self.current is c and queue is self.events:
+                self.put("speaker", (c, task))
+        finally:
+            queue.task_done()
+
     async def process(self):
         queue = self.events
         while queue is self.events and not queue.empty():
             kind, value = queue.get_nowait()
+            verification = None
             try:
                 if kind == "begin":
                     if value.interrupted_on_open:
@@ -444,7 +456,16 @@ class QwenDuplex:
                     self.current = value
                     self.speaker.begin_utterance(*value.key)
                 elif (c := self.current) is not None:
-                    if kind == "probe":
+                    if kind == "speaker":
+                        candidate, task = value
+                        if candidate is c:
+                            c.verification = None
+                            result = task.result()
+                            if result == "cancel_to_closed":
+                                await self.discard(c, "speaker_rejected")
+                            elif result == "verified" and not c.sent:
+                                await self._stream_audio(c)
+                    elif kind == "probe":
                         candidate, token, text = value
                         if candidate is c and token == c.eou.utterance_id:
                             c.transcript = text
@@ -458,7 +479,7 @@ class QwenDuplex:
                         else:
                             await self.finish(c)
                     else:
-                        await self.audio(c, *value)
+                        verification = await self.audio(c, *value)
             except Exception as exc:
                 _log.warning(
                     "duplex_process_error kind=%s exc_type=%s err=%s",
@@ -492,7 +513,11 @@ class QwenDuplex:
                 await self.agent._emit_reply(message, text_input=False)
                 self.report_dial_failure(exc)
             finally:
-                queue.task_done()
+                if verification is None:
+                    queue.task_done()
+                else:
+                    # The threshold frame remains unfinished for join(), but later frames can flow.
+                    verification.add_done_callback(partial(self._verification_done, queue, c))
 
     def record_voice(self, c, pcm):
         if self.agent.replay:
@@ -526,6 +551,8 @@ class QwenDuplex:
         self.agent._skip_speech(c.replay_id, skip_reason)
         if c.probe:
             c.probe.cancel()
+        if c.verification:
+            c.verification.cancel()
         if self.gate.utterance_id == int(c.key[1]):
             self.gate.close_utterance()
         self.current = None
@@ -580,7 +607,6 @@ class QwenDuplex:
         self.agent.stats["live_audio_chunks_sent"] += 1
 
     async def audio(self, c, event, seq):
-        a = self.agent
         c.seq = seq
         c.sample_end = event.sample_end
         voiced = not event.silent_ms
@@ -602,16 +628,37 @@ class QwenDuplex:
             await self.retire("cancel_speculation_and_merge")
             c.preview = None
             c.sent = 0
-        allowed = self.speaker.can_upload(*c.key)
         # Only the last five onset packets are confirmed speech. Preserve earlier
         # pre-roll for upload, but do not count it towards verification.
         prefix = event.pcm16[:-3200]
         if prefix:
             await self.speaker.feed_16k(*c.key, prefix, voiced=False)
-        result = await self.speaker.feed_16k(*c.key, event.pcm16[-3200:], voiced=voiced)
+        result = await self.speaker.feed_16k(*c.key, event.pcm16[-3200:], voiced=voiced, background=True)
         if result == "cancel_to_closed":
             await self.discard(c, "speaker_rejected")
             return
+        verification = None
+        if isinstance(result, asyncio.Task):
+            c.verification = verification = result
+        await self._stream_audio(c, event.pcm16)
+        if c.blocked:
+            return verification
+        for action in actions:
+            if action.kind == "probe_asr":
+                if self.recognizer is not None or self.has_bundled_speech():
+                    c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
+                else:
+                    self.put("probe", (c, action.utterance_id, None))
+            elif action.kind == "start_speculation" and c.eou.state != EOUState.COMMITTED:
+                if c.sent and self.speaker.can_dispatch_action(*c.key):
+                    self.preview(c)
+            elif action.kind == "commit_utterance":
+                c.released = action.released_actions
+                await self.finish(c)
+        return verification
+
+    async def _stream_audio(self, c, packet=b""):
+        a = self.agent
         # Stop speculative work, but keep the utterance intact until endpointing.
         if reason := c.blocked or a._authority_block_reason(c.authority):
             c.blocked = reason
@@ -629,22 +676,10 @@ class QwenDuplex:
             and a.s.ring.newest()
             and not a.s.frame_hold()
         ):
-            data = event.pcm16 if allowed else self.speaker.take_buffered_audio(*c.key)
+            data = packet if c.sent else self.speaker.take_buffered_audio(*c.key) or packet
             if len(c.eou.pcm_buf) != c.sent + len(data):
                 data = bytes(c.eou.pcm_buf[c.sent :])
             await self.send(c, data)
-        for action in actions:
-            if action.kind == "probe_asr":
-                if self.recognizer is not None or self.has_bundled_speech():
-                    c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
-                else:
-                    self.put("probe", (c, action.utterance_id, None))
-            elif action.kind == "start_speculation" and c.eou.state != EOUState.COMMITTED:
-                if c.sent and self.speaker.can_dispatch_action(*c.key):
-                    self.preview(c)
-            elif action.kind == "commit_utterance":
-                c.released = action.released_actions
-                await self.finish(c)
 
     def preview(self, c):
         a = self.agent

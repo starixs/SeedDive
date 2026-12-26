@@ -1,15 +1,18 @@
 """Offline regressions for the voice path from confirmed onset through reconnect."""
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from freefall import raixis_auth as auth
+from freefall.live.base import resample_pcm16
 from freefall.skydive.adapters import qwen_realtime as wire
-from test_fastbrain_full_duplex_e2e import SILENCE, live, make_lock, until, uploaded
-from test_skydive_ws_window import _Peer
+from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, until, uploaded
+from test_mac_speaker_lock import SECOND
 from test_skydive_hosted import MODEL
+from test_skydive_ws_window import _Peer, _Turn
 
 pytest_plugins = ["test_hosted_dial"]
 
@@ -142,3 +145,63 @@ def test_short_local_stop_still_precedes_too_short(monkeypatch):
             dial.assert_not_called()
 
     asyncio.run(run())
+
+
+def test_slow_speaker_verification_does_not_drop_ingress(monkeypatch):
+    async def run():
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def extract(samples):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            return OWNER
+
+        peer = _Peer([_Turn("done ok")])
+        lock = make_lock(extract)
+        async with live(monkeypatch, [peer], lock) as (agent, _, mic, dial):
+
+            async def packets(count):
+                for _ in range(count):
+                    mic.now += 0.02
+                    agent.feed_audio_packet(VOICE, round(mic.now * 50), mic.now)
+                    await asyncio.sleep(0)
+
+            try:
+                await packets(50)
+                await asyncio.wait_for(entered.wait(), 2)
+                candidate = agent.duplex.current
+                # Advance the injected microphone clock 600 ms while inference is still blocked.
+                await packets(30)
+                assert agent.duplex.current is candidate
+                assert candidate.eou.voiced_ms == 1600
+                assert agent.duplex.events.empty()
+                dial.assert_not_called()
+                agent.flush_audio()
+                await asyncio.sleep(0)
+                dial.assert_not_called()
+            finally:
+                release.set()
+            await agent.duplex.events.join()
+            await until(lambda: agent.turn and agent.turn.done())
+            assert uploaded(peer) == resample_pcm16(VOICE, 24000, 16000) * 80
+            assert dial.call_count == 1
+            assert sum(event["type"] == "input_audio_buffer.commit" for event in peer.sent) == 1
+
+    asyncio.run(run())
+
+
+def test_profile_validation_cached_until_revocation(monkeypatch):
+    lock = make_lock(lambda _: OWNER)
+    profile = lock._profile
+    valid = Mock(wraps=profile.valid)
+    monkeypatch.setattr(type(profile), "valid", valid)
+    key = (1, "1")
+    lock.begin_utterance(*key)
+    assert asyncio.run(lock.feed_16k(*key, SECOND, voiced=True)) == "verified"
+    for _ in range(50):
+        assert lock.can_upload(*key)
+    assert valid.call_count <= 1
+    profile.vector.fill(0)
+    assert not lock.can_upload(*key)
+    assert not lock.can_dispatch_action(*key)
