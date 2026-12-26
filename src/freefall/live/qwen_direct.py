@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -101,15 +102,21 @@ from ..skydive.readonly_guard import evaluate_readonly_dispatch
 from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
+    INSPECT_CAPTURE_MAX_EDGE,
     INSPECT_REALTIME_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
     REALTIME_MAX_IMAGE_BYTES,
     ROI_CROP_TOKEN_BUDGET,
+    PixelDiffTracker,
     ScaledFrame,
     TileDiffDetector,
+    frame_diff_tiles,
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
+    is_cruise_size,
     logical_to_norm,
+    passthrough_jpeg,
+    physical_region_size,
     remap_dsl_command_from_crop,
     scale_frame,
 )
@@ -127,13 +134,14 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
-# Request up to 2048px on the long edge when escalating from cruise (768t) to inspect (2048t).
-INSPECT_CAPTURE_MAX_EDGE = 2048
 INSPECT_FRAME_WAIT_S = 0.8
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
     {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
 )
+# DSL names differ from wire verbs (e.g. key -> press). Keep confirm_allow
+# and any new actions behind the input gate until explicitly classified.
+_SPEECH_SAFE_VERBS = OVERLAY_VERBS | {"done", "ask", "note", "inspect", "load_history", "wait", "confirm_deny"}
 _READONLY_HINT = "当前为只读请求，请只用标注和文字说明回复，不要发出键鼠或打开应用指令。"
 _READONLY_DISPLAY_HINT = (
     "用户提到的屏幕属于只读参考屏或尚未确认的操作屏，不能对其发送键鼠或打开应用指令，"
@@ -186,7 +194,7 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 
 
 _MAX_NO_CHANGE_OBSERVES = 2
-_POST_ACTION_NO_CHANGE_SOFT_WAIT_S = 0.85
+_POST_ACTION_LATE_PAINT_S = 0.18
 
 _CONFIRM_APPROVE_RE = re.compile(
     r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
@@ -198,6 +206,19 @@ _CONFIRM_CANCEL_RE = re.compile(
     r"cancel|decline|deny|reject|no|nope|stop|abort|don'?t(?:\s+send)?)[。！!.,，\s]*$",
     re.I,
 )
+
+
+@dataclass(frozen=True)
+class _PendingClickInspect:
+    focus: tuple[int, int]
+    frame: Frame
+
+    def matches(self, frame: Frame, detector: TileDiffDetector) -> bool:
+        return self.frame is frame or (
+            self.frame.meta.get("display") == frame.meta.get("display")
+            and self.frame.meta.get("region") == frame.meta.get("region")
+            and detector.frame_change_ratio(self.frame, frame) < detector.changed_tile_ratio
+        )
 
 
 @dataclass
@@ -773,6 +794,8 @@ class QwenDirectLiveAgent:
         audio_eval: AudioEvalLog | None = None,
         audio_gate: AudioGate | None = None,
         local_transcriber: local_speech.LocalTranscription | None = None,
+        eou_default_silence_ms: int = 600,
+        eou_speculate_without_probe: bool = False,
     ) -> None:
         self.s = session
         self.spec = spec
@@ -814,11 +837,16 @@ class QwenDirectLiveAgent:
         if not hosted and raixis_auth.is_official_build():
             raise ProviderError(raixis_auth.RAIXIS_ONLY_ERROR)
         self.adapter: ModelSessionAdapter
+        policy = CompactionPolicy(max_hot_images=2, max_turns_before_compact=10)
         if hosted:
             if not session.voice_session_id:
                 raise ProviderError("缺少锐识语音会话，请重新启动监听。")
             self.adapter = QwenRealtimeAdapter(
-                "", model=self.model, hosted_session=session.voice_session_id, max_hot_ws_turns=4
+                "",
+                model=self.model,
+                hosted_session=session.voice_session_id,
+                max_hot_ws_turns=policy.max_hot_images,
+                prune_high_water=policy.max_turns_before_compact,
             )
         elif adapter is not None:
             self.adapter = adapter
@@ -837,7 +865,16 @@ class QwenDirectLiveAgent:
                     host = session.cfg.qwen_host()
                 except Exception:
                     host = "dashscope.aliyuncs.com"
-            self.adapter = QwenRealtimeAdapter(api_key, model=self.model, host=host, max_hot_ws_turns=4)
+            self.adapter = QwenRealtimeAdapter(
+                api_key,
+                model=self.model,
+                host=host,
+                max_hot_ws_turns=policy.max_hot_images,
+                prune_high_water=policy.max_turns_before_compact,
+            )
+
+        if isinstance(self.adapter, QwenRealtimeAdapter):
+            self.adapter.live_context = self._current_live_context
 
         self.backend = SimpleNamespace(name=spec if hosted else f"qwen-direct:{self.model}", max_fps=4.0)
 
@@ -869,6 +906,7 @@ class QwenDirectLiveAgent:
             resolved_db = ":memory:"
             store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         self._writer_closing_store = False
+        self._retiring_writer: asyncio.Task[None] | None = None
         if self._managed_disk_db and getattr(session, "_pending_fastbrain_purge", False):
             with suppress(Exception):
                 store.purge_scope("", vacuum=False)
@@ -879,12 +917,9 @@ class QwenDirectLiveAgent:
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_fg: Any = None
         self._custom_system_prompt = system_prompt
-        self._base_system_prompt = self._effective_base_prompt()
-        self._synced_live_context = ""
-        self._synced_open_enabled = self._can_open()
         self.context = _LiveContext(
-            system_prompt=self._build_system_prompt(),
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10),
+            system_prompt=self._effective_base_prompt(),
+            policy=policy,
             store=store,
             scope_key=resolved_scope,
         )
@@ -892,7 +927,15 @@ class QwenDirectLiveAgent:
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
         self.duplex = (
-            QwenDuplex(self, self.speaker_lock, audio_gate, local_transcriber, audio_eval)
+            QwenDuplex(
+                self,
+                self.speaker_lock,
+                audio_gate,
+                local_transcriber,
+                audio_eval,
+                eou_default_silence_ms=eou_default_silence_ms,
+                eou_speculate_without_probe=eou_speculate_without_probe,
+            )
             if isinstance(self.adapter, QwenRealtimeAdapter)
             else None
         )
@@ -901,6 +944,10 @@ class QwenDirectLiveAgent:
             silence_ms=max(650, min(1500, getattr(session.cfg, "live_silence_ms", 650) or 650))
         )
         self.diff_detector = TileDiffDetector(settle_ms=150.0)
+        self.pixel_diff = PixelDiffTracker()
+        self._awaiting_action_effect = False
+        self._last_pixel_diff_display: int | None = None
+        self._last_action_pixel_changed = False
 
         self._record_replay = record_replay and not hosted
         self.replay: PrivateReplay | None = None
@@ -923,6 +970,7 @@ class QwenDirectLiveAgent:
         self._write_queue = self.context.writes
         self._worker: asyncio.Task[None] | None = None
         self._write_worker: asyncio.Task[None] | None = None
+        self._vision_executor: ThreadPoolExecutor | None = None
         self._active_turn: asyncio.Task[None] | None = None
         self._idle_timer: asyncio.Task[None] | None = None
         self._revoke_close_task: asyncio.Task[None] | None = None
@@ -943,8 +991,7 @@ class QwenDirectLiveAgent:
         self._takeover_paused: bool = False
         self._last_takeover_scope: str = ""
         self._last_barge_was_stop = False
-        self._inspect_next_turn = False
-        self._inspect_next_reason = "none"
+        self._inspect_next_turn: _PendingClickInspect | None = None
         self._last_hires_status = "none"
         self._trace_sid = uuid.uuid4().hex[:8]
         self._session_trace_emitted = False
@@ -1070,15 +1117,6 @@ class QwenDirectLiveAgent:
         )
         return prompt
 
-    def _build_system_prompt(self, *, mark_synced: bool = False) -> str:
-        base = self._effective_base_prompt()
-        self._base_system_prompt = base
-        extra = self._current_live_context()
-        if mark_synced:
-            self._synced_live_context = extra
-            self._synced_open_enabled = self._can_open()
-        return f"{base}\n\n{extra}" if extra else base
-
     def _compute_scope_key(self, db_path: str | Path) -> str:
         profile_id = "|".join(
             (
@@ -1130,7 +1168,7 @@ class QwenDirectLiveAgent:
         self._managed_disk_db = True
 
     def refresh_user_context(self) -> None:
-        """Synchronize latest Session.memory + AppNotes into system instructions without marking warm WS synced."""
+        """Resume persistence after the session enables memory."""
         self._memory_revoked = False
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
@@ -1152,7 +1190,13 @@ class QwenDirectLiveAgent:
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
-        self.context.system_prompt = self._build_system_prompt(mark_synced=False)
+
+    def _has_crop_context(self) -> bool:
+        return (
+            isinstance(self.adapter, QwenRealtimeAdapter)
+            and self.adapter._ws is not None
+            and bool(self.adapter._ws_turn_items)
+        )
 
     def _remember_click_anchor(self, frame_jpeg: bytes, frame_luma: bytes | None = None) -> str:
         digest = hashlib.sha256(frame_jpeg).hexdigest()[:16]
@@ -1175,7 +1219,9 @@ class QwenDirectLiveAgent:
 
     def _is_speaking(self) -> bool:
         if self.duplex is not None:
-            return self.duplex.gate.state == "open" or self.duplex.current is not None
+            return (
+                self.duplex.gate.state == "open" or self.duplex.current is not None or self.duplex.finishing is not None
+            )
         return bool(self.vad.is_speaking)
 
     def _arm_idle_disconnect(self) -> None:
@@ -1211,7 +1257,7 @@ class QwenDirectLiveAgent:
 
     async def start(self) -> None:
         try:
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
+            self.context.system_prompt = self._effective_base_prompt()
             if self._record_replay:
                 self.replay = await asyncio.to_thread(
                     PrivateReplay, model=self.model, mode=self.s.mode, capture=self.s.capture_mode
@@ -1258,7 +1304,7 @@ class QwenDirectLiveAgent:
         self._discard_pending_audio(cancel_in_flight=not (self.is_running_task() or self._busy))
         if self.duplex:
             self.duplex.gate.reset()
-            self.duplex.reset_candidate("cancelled")
+            self.duplex.reset_candidate("cancelled", include_finishing=True)
         self._pcm16_buf.clear()
         self._speech_authority = None
         self.vad.reset()
@@ -1296,7 +1342,9 @@ class QwenDirectLiveAgent:
             # handler. Retire the writer after it, even if live.stop was cancelled.
             if writer is None:
                 self.context.store.close()  # open failed before the writer started
-            elif not writer.done():
+            elif not writer.done() and self._retiring_writer is not writer:
+                # A disk close can still be pending after the sentinel was consumed.
+                self._retiring_writer = writer
                 self._write_queue.put_nowait(None)
             try:
                 if self.duplex:
@@ -1324,6 +1372,31 @@ class QwenDirectLiveAgent:
                     )
                 if self.flywheel is not None:
                     await self.flywheel.close()
+                executor, self._vision_executor = self._vision_executor, None
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _run_vision(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """Run CPU-heavy image scaling/JPEG encoding on a dedicated single-thread executor off the event loop."""
+        if self._closed:
+            raise asyncio.CancelledError("agent closed")
+        if self._vision_executor is None:
+            self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skydive-vision")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._vision_executor, partial(fn, *args, **kwargs))
+
+    def _frame_is_readonly_display(self, frame: Frame | None) -> bool:
+        """Ground-truth multi-display topology check: True when `frame` comes from a read-only secondary display."""
+        if frame is None:
+            return False
+        inbox = getattr(self.s, "display_inbox", None)
+        frame_disp = frame.meta.get("display")
+        return (
+            inbox is not None
+            and frame_disp is not None
+            and inbox.foreground is not None
+            and frame_disp != inbox.foreground
+        )
 
     def _diag_caps(self) -> list[str]:
         raw_caps = getattr(self.s, "capabilities", ()) or ()
@@ -1392,7 +1465,21 @@ class QwenDirectLiveAgent:
                     break
         finally:
             self._writer_closing_store = True
-            self.context.store.close()
+            store = self.context.store
+            if store.path == ":memory:":
+                store.close()
+            else:
+                # SQLite close can wait for the writer lock or checkpoint the WAL.
+                # The session tracks this task until the connection is really closed.
+                closing = asyncio.get_running_loop().run_in_executor(None, store.close)
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    while not closing.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.wait([closing])
+                    closing.result()
+                    raise
 
     def spoken(self, text: str) -> None:
         return None
@@ -1540,6 +1627,32 @@ class QwenDirectLiveAgent:
             return logical_to_norm(x, y, dw, dh, ox, oy)
         return None
 
+    def _physical_pointer_norm(self, frame: Frame) -> tuple[int, int] | None:
+        """Last physical OS pointer location in 0-1000 frame coords, solely for
+        filtering cursor-sprite disappearance in PixelDiffTracker (never used
+        for human intent disambiguation)."""
+        human = self._normalized_pointer(frame)
+        if human is not None:
+            return human
+        if self.s.capture_mode != "screen" or self.s.mode != "drive":
+            return None
+        trail = getattr(self.s, "pointer_trail", None)
+        resting = getattr(trail, "_ai_resting_pt", None) if trail is not None else None
+        if resting is None:
+            return None
+        bounds = shared_frame_bounds(self.s, frame)
+        if bounds is not None:
+            ox, oy, dw, dh = bounds
+        elif not self.s.displays and frame.meta.get("region") is None and min(self._display_size) > 0:
+            ox, oy = self._display_origin
+            dw, dh = self._display_size
+        else:
+            return None
+        x, y = resting
+        if ox <= x < ox + dw and oy <= y < oy + dh:
+            return logical_to_norm(x, y, dw, dh, ox, oy)
+        return None
+
     def _feed_tile_diff(self, frame: Frame, *, initial: bool) -> None:
         now = time.monotonic()
         # A private replay pins the actual request and verification images, not unrelated desktop changes.
@@ -1581,7 +1694,12 @@ class QwenDirectLiveAgent:
     def record_frame(self, frame: Frame) -> None:
         if self.s.frame_hold(frame) is not None or self._sharing_disabled():
             return
-        initial = self._latest_frame is None or self.s.frame_hold(self._latest_frame) is not None
+        prev = self._latest_frame
+        initial = prev is None or self.s.frame_hold(prev) is not None
+        size_changed = prev is not None and (frame.width != prev.width or frame.height != prev.height)
+        if initial or size_changed:
+            self.pixel_diff.reset()
+            self._last_pixel_diff_display = None
         self._latest_frame = frame
         self._frame_arrived.set()
         if "vision.tile_grid" in getattr(self.s, "capabilities", ()) and not frame.meta.get("meta_received"):
@@ -1593,6 +1711,19 @@ class QwenDirectLiveAgent:
         self._feed_tile_diff(frame, initial=initial)
 
     def record_frame_meta(self, frame: Frame) -> None:
+        disp = frame.meta.get("display")
+        if type(disp) is int:
+            if self._last_pixel_diff_display is not None and disp != self._last_pixel_diff_display:
+                self.pixel_diff.reset()
+            self._last_pixel_diff_display = disp
+        if (
+            not self._awaiting_action_effect
+            and self.s.frame_hold(frame) is None
+            and not self._sharing_disabled()
+            and self._latest_frame is not None
+            and frame.seq >= self._latest_frame.seq
+        ):
+            self.pixel_diff.record_ambient(frame, self.s.clock.now())
         initial = self._pending_tile_meta.pop(frame.seq, None)
         if initial is None:
             return
@@ -1614,14 +1745,24 @@ class QwenDirectLiveAgent:
             return
         if self.duplex:
             self._pcm16_buf.extend(payload)
-            complete = len(self._pcm16_buf) // 960 * 960
-            if self.flywheel and complete:
-                self.flywheel.record_audio(
-                    time.monotonic(),
-                    resample_pcm16(bytes(self._pcm16_buf[:complete]), self.rate, SAMPLE_RATE),
-                    seq=seq,
-                    client_ts=client_ts,
-                )
+            if self.flywheel is not None:
+                # Resample once to 16 kHz (640B per 20ms packet) and feed the same 16 kHz packets
+                # to both FlywheelRecorder and AudioGate so AudioGate skips a duplicate resample_pcm16.
+                resampled_packets: list[bytes] = []
+                while len(self._pcm16_buf) >= 960:
+                    packet_24k = bytes(self._pcm16_buf[:960])
+                    del self._pcm16_buf[:960]
+                    resampled_packets.append(resample_pcm16(packet_24k, self.rate, SAMPLE_RATE))
+                if resampled_packets:
+                    self.flywheel.record_audio(
+                        time.monotonic(),
+                        b"".join(resampled_packets),
+                        seq=seq,
+                        client_ts=client_ts,
+                    )
+                    for packet_16k in resampled_packets:
+                        self.duplex.feed(packet_16k, seq, client_ts)
+                return
             while len(self._pcm16_buf) >= 960:
                 packet = bytes(self._pcm16_buf[:960])
                 del self._pcm16_buf[:960]
@@ -1678,8 +1819,7 @@ class QwenDirectLiveAgent:
         if stop:
             self._checkpoint_paused = False
             self._takeover_paused = False
-            self._inspect_next_turn = False
-            self._inspect_next_reason = "none"
+            self._inspect_next_turn = None
             self._pending_ask_options.clear()
             self._pending_confirm = None
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
@@ -1797,8 +1937,6 @@ class QwenDirectLiveAgent:
         active = self._active_turn
         if active is not None and not active.done() and active is not asyncio.current_task():
             active.cancel()
-        self._synced_live_context = ""
-        self.context.system_prompt = self._base_system_prompt
         self._unconfirmed = ""
         self._unknown_lines.clear()
         self._unknown_norm_keys.clear()
@@ -1816,8 +1954,7 @@ class QwenDirectLiveAgent:
         self._opened = None
         self._opened_windows_fg = None
         self._clicked_field = None
-        self._inspect_next_turn = False
-        self._inspect_next_reason = "none"
+        self._inspect_next_turn = None
         writer_active = (
             self._write_worker is not None and not self._write_worker.done() and not self._writer_closing_store
         )
@@ -1863,8 +2000,7 @@ class QwenDirectLiveAgent:
         if scope != "input":
             self._checkpoint_paused = False
             self._takeover_paused = False
-            self._inspect_next_turn = False
-            self._inspect_next_reason = "none"
+            self._inspect_next_turn = None
             self._pending_ask_options.clear()
         if self.duplex:
             self.duplex.takeover = scope == "input"
@@ -1954,7 +2090,7 @@ class QwenDirectLiveAgent:
         self._audio_paused = True
         if self.duplex:
             self.duplex.gate.reset()
-            self.duplex.reset_candidate("cancelled")
+            self.duplex.reset_candidate("cancelled", include_finishing=True)
         # Preserve an already-queued utterance or text turn if `_loop` has not
         # dequeued it yet, and never cancel an in-flight prestream send on an
         # active turn (doing so would close the WS mid-step-0).
@@ -2012,8 +2148,7 @@ class QwenDirectLiveAgent:
         if not takeover_input:
             self._checkpoint_paused = False
             self._takeover_paused = False
-            self._inspect_next_turn = False
-            self._inspect_next_reason = "none"
+            self._inspect_next_turn = None
             self._pending_ask_options.clear()
             self._pending_confirm = None
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
@@ -2112,6 +2247,9 @@ class QwenDirectLiveAgent:
         if raw_frame is None or self.s.frame_hold(raw_frame) is not None or self._sharing_disabled():
             return False
 
+        display_readonly = self._frame_is_readonly_display(raw_frame)
+        effective_readonly = bool(readonly or display_readonly)
+
         turn_authority = self._capture_authority() if authority is None else authority
         if reason := self._turn_block_reason(turn_authority):
             await self._reject_blocked(reason, text_input=text_input)
@@ -2129,6 +2267,22 @@ class QwenDirectLiveAgent:
         planned = plan_fast_lane(intent, frame=raw_frame, pointer_px=pointer_px, match_ms=match_ms)
         if planned is None:
             return False
+
+        # Reuse the main-path multi-display readonly topology guard: block any write action
+        # targeting a read-only secondary display before dispatching to the client.
+        ro_decisions = [evaluate_readonly_dispatch(cmd.verb, readonly=effective_readonly) for cmd in planned.commands]
+        if any(dec.blocked for dec in ro_decisions):
+            if prestreamed_audio:
+                await self._retire_prestreamed_audio("read_only_display" if display_readonly else "readonly_mode")
+            self.stats["readonly_blocks"] += 1
+            self.stats["last_error"] = "read_only_display" if display_readonly else "readonly_mode"
+            await self._emit_reply(
+                "当前屏幕属于只读参考屏，未执行键鼠操作。如需操作该屏，请先在「隐私与共享」中将其设为操作屏。"
+                if display_readonly
+                else _failure_reply_message("readonly_mode"),
+                text_input=text_input,
+            )
+            return True
 
         # Pre-click zero-decode ROI mutation guard for local pointer clicks:
         # if a sudden popup mutated the target before dispatch, fall back to cloud on the fresh frame.
@@ -2155,14 +2309,15 @@ class QwenDirectLiveAgent:
         await self.s.label("Working")
         frame_ts = time.monotonic()
         wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
-        from ..server.dispatch import LiveStep
+        from freefall.server.dispatch import LiveStep
 
         step = LiveStep(
             raw_frame,
             self.s.mode,
             frame_ts=wire_ts,
             epoch=self._interrupt_seq,
-            sensitive_intent=True if is_sensitive_intent(cleaned) else None,
+            readonly_mode=True if (effective_readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
+            sensitive_intent=True if (not effective_readonly and is_sensitive_intent(cleaned)) else None,
             confirm_handoff=True if self.s.direct_live_client else None,
         )
         step.target_valid = lambda: (
@@ -2236,9 +2391,10 @@ class QwenDirectLiveAgent:
             self.stats["last_error"] = step.error or "denied"
             if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
                 denied_msg = _failure_reply_message(step.error)
-            elif (
-                any(isinstance(r, str) and "denied" in r.lower() for r in results)
-                or step.error in ("denied", "readonly_mode", "skipped:readonly_mode")
+            elif any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
+                "denied",
+                "readonly_mode",
+                "skipped:readonly_mode",
             ):
                 denied_msg = (
                     _failure_reply_message("readonly_mode")
@@ -2421,7 +2577,6 @@ class QwenDirectLiveAgent:
                 text_input=True,
             ):
                 return
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
             # Adapter selection can change before start. Never dial a transport
             # bound to a different backend.
             if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
@@ -2714,17 +2869,15 @@ class QwenDirectLiveAgent:
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
     ) -> bool:
         """Emit overlay marks. Clients with `ink.norm1000` receive 0..1000 directly."""
+        norm_ink = "ink.norm1000" in getattr(self.s, "capabilities", ())
         if cmd.verb == "clear":
             self._streaming_ink_active = False
             cleared = await self.s.emit("ink.draw", shape="clear", params={})
-            return self.s.platform != "windows" or cleared is True
+            return norm_ink or self.s.platform != "windows" or cleared is True
         if self.s.frame_hold(frame) is not None:
             return False
         args = cmd.args
         explicit_color = resolve_overlay_color(cmd)
-        norm_ink = getattr(self.s, "platform", None) != "windows" and "ink.norm1000" in getattr(
-            self.s, "capabilities", ()
-        )
 
         def xy(x: int, y: int) -> tuple[int, int]:
             if norm_ink:
@@ -2732,7 +2885,7 @@ class QwenDirectLiveAgent:
             return round(x * frame.width / 1000), round(y * frame.height / 1000)
 
         async def emit(shape: str, **params: Any) -> bool:
-            if getattr(self.s, "platform", None) == "windows":
+            if getattr(self.s, "platform", None) == "windows" and not norm_ink:
                 if explicit_color:
                     params["color"] = explicit_color
                 if shape == "text" and (preview or self._ink_preview is not None):
@@ -2744,9 +2897,12 @@ class QwenDirectLiveAgent:
                 color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
                 if norm_ink:
                     wire_ts = self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts)
+                    wire_params = dict(params)
+                    if shape == "text" and (preview or self._ink_preview is not None):
+                        wire_params["id"] = f"live-{self._ink_line}"
                     ink_kwargs: dict[str, Any] = {
                         "shape": shape,
-                        "params": params,
+                        "params": wire_params,
                         "frame_seq": frame.seq,
                         "coord_space": "norm_1000",
                         "epoch": self._interrupt_seq,
@@ -2766,13 +2922,20 @@ class QwenDirectLiveAgent:
             return True
 
         if cmd.verb == "draw_ink":
+            windows = getattr(self.s, "platform", None) == "windows"
             points = args["points"]
             start = len(self._ink_preview.args["points"]) if self._ink_preview else 1
             for i in range(start, len(points)):
                 x1, y1 = xy(*points[i - 1])
                 x2, y2 = xy(*points[i])
+                # The Windows overlay rejects zero-length lines after pixel rounding.
+                if windows and (x1, y1) == (x2, y2):
+                    continue
                 if not await emit("line", x1=x1, y1=y1, x2=x2, y2=y2):
                     return False
+            if windows and not preview:
+                # A preview may still grow. A completed stroke needs a visible segment.
+                return self._streaming_ink_active
         elif cmd.verb in ("draw_arrow", "draw_line"):
             x1, y1 = xy(args["x1"], args["y1"])
             x2, y2 = xy(args["x2"], args["y2"])
@@ -2947,27 +3110,19 @@ class QwenDirectLiveAgent:
         turn_hires_miss = 0
         turn_verbs: list[str] = []
         turn_err = ""
-        if self._inspect_next_turn:
-            next_tier = "inspect"
-            next_inspect_src = self._inspect_next_reason if self._inspect_next_reason != "none" else "prev_turn"
-        else:
-            next_tier = "cruise"
-            next_inspect_src = "none"
+        pending_click, self._inspect_next_turn = self._inspect_next_turn, None
+        next_tier, next_inspect_src = "cruise", "none"
         next_inspect_focus: tuple[int, int] | None = None
-        self._inspect_next_turn = False
-        self._inspect_next_reason = "none"
         recalled_frame: ScaledFrame | None = None
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        current_live_ctx = self._current_live_context()
-        if current_live_ctx != self._synced_live_context or self._can_open() != self._synced_open_enabled:
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
+        base_prompt = self._effective_base_prompt()
+        if base_prompt != self.context.system_prompt:
+            self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
             if callable(update_prompt):
-                await update_prompt(self.context.system_prompt)
-            if current_live_ctx:
-                pending_text = f"{current_live_ctx}\n{pending_text}".rstrip()
+                await update_prompt(base_prompt)
         if text_input:
             display_readonly = self._display_readonly(user_note)
             readonly_intent = display_readonly or is_readonly_intent(user_note)
@@ -3064,6 +3219,7 @@ class QwenDirectLiveAgent:
         pending_options = list(self._pending_ask_options)
         if audio_pcm or text_input:
             self._pending_ask_options.clear()
+        new_task = False
         if voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
@@ -3128,12 +3284,9 @@ class QwenDirectLiveAgent:
                 self._checkpoint_paused = False
                 self._takeover_paused = False
                 self.context.queue_goal(voice_goal, "active", source="text", generation=_turn_write_gen())
-            if (had_failures and not self.context.failures) or (
-                prev_goal_text and self.context.active_primary_goal_text != prev_goal_text
-            ):
-                self._click_anchors.clear()
-                self._click_anchor_lumas.clear()
-                self._stalled_click_zones.clear()
+            new_task = (had_failures and not self.context.failures) or (
+                bool(prev_goal_text) and self.context.active_primary_goal_text != prev_goal_text
+            )
             if voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
         elif audio_pcm:
@@ -3187,9 +3340,16 @@ class QwenDirectLiveAgent:
                 pending_text = f"{probe_anchor}\n{pending_text}".rstrip()
             elif not getattr(self.context, "steering", False) and not matched_voice_option:
                 self.context.clear_primary_goal(generation=_turn_write_gen())
-                self._click_anchors.clear()
-                self._click_anchor_lumas.clear()
-                self._stalled_click_zones.clear()
+                new_task = True
+        # Steering can point outside the previous crop even when the primary goal survives.
+        if pending_click is not None and (
+            new_task or not is_checkpoint_resume_phrase(user_note if text_input else local_transcript)
+        ):
+            pending_click = None
+        if new_task:
+            self._click_anchors.clear()
+            self._click_anchor_lumas.clear()
+            self._stalled_click_zones.clear()
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress(stall_limit=self.stall_limit)
@@ -3198,6 +3358,7 @@ class QwenDirectLiveAgent:
             progress.seed_initial_state(
                 initial_frame.jpeg,
                 frame_luma=frame_tile_grid_luma(initial_frame),
+                frame_rgb=frame_tile_grid_rgb(initial_frame),
                 page_key=self._current_page_key(),
             )
         if self._stalled_click_zones:
@@ -3380,7 +3541,10 @@ class QwenDirectLiveAgent:
                         pause_reason = "observe_budget"
                         break
 
-                await self.wait_for_speech()
+                # Duplex planning may produce only an observation or a reply.
+                # Gate the resulting desktop input, not the next model step.
+                if not self.duplex:
+                    await self.wait_for_speech()
                 if self._cancel_event.is_set() or self._closed:
                     break
                 if self.duplex and pending_pcm:
@@ -3414,23 +3578,25 @@ class QwenDirectLiveAgent:
                     break
 
                 review = progress.next_hint(raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
-                # Spend the larger image budget once per run of observations or anti-loop trigger.
-                # Runtime guardrails stay invisible to model prompts (no countdown horizon anxiety).
-                if progress.consume_inspect_flag():
-                    next_tier = "inspect"
-                    next_inspect_focus = None
-                    if next_inspect_src == "none":
-                        next_inspect_src = "click_loop"
-                elif review and progress.waits == 3:
-                    next_tier = "inspect"
-                    next_inspect_focus = None
-                    if next_inspect_src == "none":
-                        next_inspect_src = "wait_loop"
-                elif review and progress.scrolls == 3:
-                    next_tier = "inspect"
-                    next_inspect_focus = None
-                    if next_inspect_src == "none":
-                        next_inspect_src = "scroll_loop"
+                is_realtime_ws = self.adapter.arch == "realtime_ws"
+                in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
+                will_reset_ws = is_realtime_ws and not in_place_ws and self.context.compactions != last_compactions
+                request = progress.consume_inspect_flag()
+                if index == 0:
+                    # Hydrated avoid zones protect against replay, but do not authorize
+                    # a crop without a matching failure frame from the previous turn.
+                    request = None
+                    if pending_click is not None and pending_click.matches(raw_frame, self.diff_detector):
+                        request = ("click_loop", pending_click.focus)
+                if next_tier != "inspect":
+                    if request:
+                        reason, focus = request
+                        if not is_realtime_ws or (focus is not None and not will_reset_ws and self._has_crop_context()):
+                            next_tier, next_inspect_src, next_inspect_focus = "inspect", reason, focus
+                    elif review and progress.waits == 3:
+                        next_tier, next_inspect_src = "inspect", "wait_loop"
+                    elif review and progress.scrolls == 3:
+                        next_tier, next_inspect_src = "inspect", "scroll_loop"
                 step_hires = "none"
                 if next_tier == "inspect":
                     hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
@@ -3439,15 +3605,18 @@ class QwenDirectLiveAgent:
                         break
                     if hi_res is not None:
                         raw_frame = hi_res
+                        if pending_click is not None and not pending_click.matches(raw_frame, self.diff_detector):
+                            next_tier, next_inspect_src, next_inspect_focus = "cruise", "none", None
+                pending_click = None
                 step_t0 = time.monotonic()
                 frame_ts = step_t0
-                step_inspect_src = next_inspect_src if next_tier == "inspect" else "none"
-                is_realtime_ws = self.adapter.arch == "realtime_ws"
-                in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
-                will_reset_ws = is_realtime_ws and not in_place_ws and self.context.compactions != last_compactions
-                # Only use a focused ROI crop when the warm WS still retains the prior full-screen frame.
-                step_focus = next_inspect_focus if (next_tier == "inspect" and not will_reset_ws) else None
+                # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
+                step_inspect_src = "other" if next_inspect_src == "watchdog" else next_inspect_src
+                # The socket may have retired while waiting for the snapshot.
+                step_focus = None
                 if next_tier == "inspect":
+                    if not will_reset_ws and self._has_crop_context():
+                        step_focus = next_inspect_focus
                     if step_focus is not None:
                         budget = ROI_CROP_TOKEN_BUDGET
                     elif is_realtime_ws:
@@ -3461,18 +3630,40 @@ class QwenDirectLiveAgent:
                     display, region, point = speech_cursor
                     if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
                         marker = point
-                scaled: ScaledFrame = scale_frame(
-                    raw_frame.jpeg,
-                    cursor_norm=marker,
-                    # The session clock timestamps receipt of this exact image.
-                    # Keep wait credit and interruption ordering on the monotonic clock.
-                    frame_ts=raw_frame.t,
-                    seq=raw_frame.seq,
-                    tier=next_tier,
-                    budget_tokens=budget,
-                    max_bytes=REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None,
-                    crop_focus_norm=step_focus,
-                )
+                # Session already validated the JPEG and measured its dimensions.
+                max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
+                scaled: ScaledFrame | None = None
+                if step_focus is None:
+                    scaled = passthrough_jpeg(
+                        raw_frame.jpeg,
+                        raw_frame.width,
+                        raw_frame.height,
+                        frame_ts=raw_frame.t,
+                        seq=raw_frame.seq,
+                        tier=next_tier,
+                        budget_tokens=budget,
+                        max_bytes=max_bytes,
+                    )
+                if scaled is None:
+                    scaled = await self._run_vision(
+                        scale_frame,
+                        raw_frame.jpeg,
+                        cursor_norm=marker,
+                        # The session clock timestamps receipt of this exact image.
+                        # Keep wait credit and interruption ordering on the monotonic clock.
+                        frame_ts=raw_frame.t,
+                        seq=raw_frame.seq,
+                        tier=next_tier,
+                        budget_tokens=budget,
+                        max_bytes=max_bytes,
+                        crop_focus_norm=step_focus,
+                    )
+                    if reason := self._turn_block_reason(turn_authority):
+                        if reason != "cancelled":
+                            outcome = "error"
+                            turn_err = reason
+                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                        break
                 step_crop_box = scaled.crop_box
                 step_crop_src_dim = (scaled.src_width, scaled.src_height)
                 step_remapped_lines: list[str] = []
@@ -3485,7 +3676,7 @@ class QwenDirectLiveAgent:
                 if step_tier == "inspect":
                     turn_inspect += 1
                     self.stats["inspect_steps"] += 1
-                    if step_inspect_src in ("wait_loop", "scroll_loop", "click_loop", "prev_turn"):
+                    if step_inspect_src not in ("model", "none"):
                         turn_auto_inspect += 1
                         self.stats["auto_inspect_steps"] += 1
                     if step_hires == "ok":
@@ -3555,6 +3746,8 @@ class QwenDirectLiveAgent:
                 parser = DSLStreamParser()
                 raw_chunks: list[str] = []
                 executed: list[str] = []
+                step_pixel_changed = False
+                step_click_points: list[tuple[int, int]] = []
 
                 stream_kwargs: dict[str, Any] = {
                     "context": self.context,
@@ -3591,6 +3784,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     executed=executed,
                     step_verbs=step_verbs,
+                    step_click_points=step_click_points,
                     step_crop_box=step_crop_box,
                     step_crop_src_dim=step_crop_src_dim,
                     step_remapped_lines=step_remapped_lines,
@@ -3603,12 +3797,17 @@ class QwenDirectLiveAgent:
                         next_inspect_focus, \
                         recalled_frame, \
                         blocked_by, \
-                        last_action
+                        last_action, \
+                        step_pixel_changed
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
                     nonlocal turn_model_inspect, sensitive_intent, pending_confirm_for_turn
                     for ev in events:
-                        await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
+                            return
+                        if ev.kind == "ready" and ev.verb not in _SPEECH_SAFE_VERBS:
+                            await self.wait_for_speech()
+                        # response.done may revoke a queued action during the hold.
+                        if self.adapter.last_telemetry.cancelled or self.adapter.last_telemetry.error:
                             return
                         if reason := self._turn_block_reason(turn_authority):
                             blocked_reason = reason
@@ -3780,8 +3979,16 @@ class QwenDirectLiveAgent:
                             "field_value_verified",
                             "clipboard_copied",
                         ):
+                            action_pixel_changed = bool(
+                                self._last_action_pixel_changed
+                                and rcpt in ("dispatched_check_new_frame", "field_value_verified")
+                            )
+                            if action_pixel_changed:
+                                step_pixel_changed = True
                             self.context.remember_action(cmd.raw, rcpt)
                             if cmd.verb in ("click", "double_click", "right_click"):
+                                if "x" in cmd.args and "y" in cmd.args:
+                                    step_click_points.append((int(cmd.args["x"]), int(cmd.args["y"])))
                                 newest = self.s.ring.newest() or self._latest_frame
                                 newer_frame = newest if (newest is not None and newest.seq > raw_frame.seq) else None
                                 after_jpeg = newer_frame.jpeg if newer_frame is not None else None
@@ -3796,6 +4003,7 @@ class QwenDirectLiveAgent:
                                     after_jpeg=after_jpeg,
                                     frame_luma=raw_luma,
                                     after_luma=frame_tile_grid_luma(newer_frame) if newer_frame is not None else None,
+                                    verified_pixel_change=action_pixel_changed,
                                 )
                                 if zone is not None and zone.hits >= 2:
                                     anchor_hash = self._remember_click_anchor(
@@ -3816,10 +4024,6 @@ class QwenDirectLiveAgent:
                                         hits=zone.hits,
                                         generation=_turn_write_gen(),
                                     )
-                                if progress.consume_inspect_flag():
-                                    next_tier = "inspect"
-                                    next_inspect_src = "click_loop"
-                                    next_inspect_focus = None
                         elif control == "failed" or (
                             not (control == "observe" and rcpt == "stale_target")
                             and rcpt.startswith(
@@ -3871,13 +4075,10 @@ class QwenDirectLiveAgent:
                                 hits=hit_count,
                                 generation=_turn_write_gen(),
                             )
-                            if progress.consume_inspect_flag():
-                                if control == "failed":
-                                    self._inspect_next_turn = True
-                                    self._inspect_next_reason = "click_loop"
-                                next_tier = "inspect"
-                                next_inspect_src = "click_loop"
-                                next_inspect_focus = None
+                            if control == "failed" and (request := progress.consume_inspect_flag()):
+                                reason, focus = request
+                                if reason == "click_loop" and focus is not None:
+                                    self._inspect_next_turn = _PendingClickInspect(focus, raw_frame)
                         if control == "blocked":
                             # Keep the visual annotations and any explicit observation step.
                             blocked_by = "read_only_display" if rcpt == "read_only_display" else "readonly"
@@ -4054,8 +4255,7 @@ class QwenDirectLiveAgent:
                         backoff_s = 0.15 if ws_retry_count == 1 else 0.4
                         if not await self._sleep_cancelable(backoff_s):
                             break
-                        next_tier = "cruise"
-                        next_inspect_src = "none"
+                        next_tier, next_inspect_src, next_inspect_focus = "cruise", "none", None
                         continue
                     _log.warning(
                         "qwen_direct_turn_error turn=%s step=%s transient=%s exc_type=%s err=%s",
@@ -4211,8 +4411,7 @@ class QwenDirectLiveAgent:
                         backoff_s = 0.15 if ws_retry_count == 1 else 0.4
                         if not await self._sleep_cancelable(backoff_s):
                             break
-                        next_tier = "cruise"
-                        next_inspect_src = "none"
+                        next_tier, next_inspect_src, next_inspect_focus = "cruise", "none", None
                         continue
                     _log.warning(
                         "qwen_direct_telemetry_error turn=%s step=%s tel_error=%s cancelled=%s",
@@ -4371,6 +4570,8 @@ class QwenDirectLiveAgent:
                     page_key=self._current_page_key(),
                     novel_note_written=step_novel_note,
                     verified_write=step_verified_write,
+                    verified_pixel_change=step_pixel_changed,
+                    click_points=step_click_points,
                     had_failure=False,
                     is_pure_observe=is_pure_observe,
                 )
@@ -4591,6 +4792,19 @@ class QwenDirectLiveAgent:
                 changed = latest
         return True, fg_key, changed
 
+    def _inspect_at_limit(self, frame: Frame, edge: int) -> bool:
+        """Can a fresh capture succeed without increasing the long edge?"""
+        if edge >= INSPECT_CAPTURE_MAX_EDGE:
+            return True
+        region = frame.meta.get("region")
+        if region is None:
+            region = shared_frame_bounds(self.s, frame)
+        size = physical_region_size(region, frame.meta.get("scale"))
+        if size is not None:
+            # Mapping.alignedFrameSize truncates physical pixels before tiling.
+            return int(max(size)) <= edge
+        return edge < Config.max_edge and not is_cruise_size(frame.width, frame.height)
+
     async def _request_inspect_frame(
         self,
         prev_frame: Frame,
@@ -4610,14 +4824,13 @@ class QwenDirectLiveAgent:
         self.stats["hires_requests"] += 1
         await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE)
         prev_edge = max(prev_frame.width, prev_frame.height)
+        at_limit = self._inspect_at_limit(prev_frame, prev_edge)
         wait_task = asyncio.create_task(
             self.s.ring.wait_for(
                 lambda f: (
                     f.seq > prev_frame.seq
                     and f.meta.get("meta_received")
-                    and (
-                        prev_edge < 1280 or prev_edge >= INSPECT_CAPTURE_MAX_EDGE or max(f.width, f.height) > prev_edge
-                    )
+                    and (at_limit or max(f.width, f.height) > prev_edge)
                 ),
                 INSPECT_FRAME_WAIT_S,
             )
@@ -4744,8 +4957,7 @@ class QwenDirectLiveAgent:
                 )
                 is not None
             ):
-                self._inspect_next_turn = True
-                self._inspect_next_reason = "click_loop"
+                self._inspect_next_turn = _PendingClickInspect((int(cmd.args["x"]), int(cmd.args["y"])), raw_frame)
                 return "loop_blocked_same_zone", "failed"
 
         # Pre-click `<0.1 ms` zero-decode ROI mutation guard: consume Metal 32x32 RGB tile grid first.
@@ -4786,14 +4998,7 @@ class QwenDirectLiveAgent:
         mode = self.s.mode
         # Enforce display read-only from ground-truth display topology even in pure-audio turns
         # where no user transcript text is available.
-        inbox = getattr(self.s, "display_inbox", None)
-        frame_disp = raw_frame.meta.get("display")
-        if (
-            inbox is not None
-            and frame_disp is not None
-            and inbox.foreground is not None
-            and frame_disp != inbox.foreground
-        ):
+        if self._frame_is_readonly_display(raw_frame):
             display_readonly = True
             readonly = True
         ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly)
@@ -4835,6 +5040,7 @@ class QwenDirectLiveAgent:
             if self.replay:
                 step.command_observer = self.replay.command
             self._clicked_field = None
+            self._last_action_pixel_changed = False
             key = line.casefold() if parsed.verb == "open" else line
             norm_key = _replay_norm_key(cmd)
             if confirm_token is None and (
@@ -4850,184 +5056,104 @@ class QwenDirectLiveAgent:
                     self._redundant_open_forgiven = True
                     return "already_open_foreground", "observe"
                 return "effect_unknown", "failed"
-            began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
+            pointer_before = self._physical_pointer_norm(raw_frame)
+            verified_local_pixel_diff = False
+            strong_click_evidence = True
+            self._awaiting_action_effect = True
             try:
-                await self.s.live_act([line], step=step)
-            finally:
-                self.stats["commands_dispatched"] += int(step.sent)
-                actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
-                if began_ai:
-                    self._finish_ai_pointer_move(parsed.verb, parsed.args, raw_frame, sent=actually_moved)
-                elif actually_moved:
-                    self._mark_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
-                # Cancellation can land during the ACK or subsequent frame
-                # wait. Only unknown/delivered outcomes poison replay; an explicit
-                # client zero-delivery refusal (`via == "none"`) posted no OS input.
-                if step.sent and not step.not_executed and parsed.verb in MUTATING:
-                    self._unknown_lines.add(key)
-                    if norm_key is not None:
-                        self._unknown_norm_keys.add(norm_key)
-                    self._unconfirmed = f"{cmd.verb}->effect_unknown"
-            acknowledged_at = step.acknowledged_at
-            if acknowledged_at is None:
-                if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
-                    return reason, "authority_blocked"
-                if step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
-                    tok, summary = step.confirm_pending
-                    self._pending_confirm = _PendingConfirm(
-                        token=tok,
-                        summary=summary,
-                        cmd=cmd,
-                        line=line,
-                        mode=mode,
-                        sensitive_intent=bool(sensitive_intent),
-                        goal_text=self.context.active_primary_goal_text,
-                        created_at=time.monotonic(),
-                    )
-                    self._checkpoint_paused = True
-                    self._pending_ask_options = ["允许本次", "取消"]
-                    self._unconfirmed = ""
-                    self._discard_queued_turns("superseded")
-                    if self.duplex:
-                        self.duplex.mailbox.clear_all()
-                    self.context._queue_checkpoint(generation=generation)
-                    await self._emit_reply(
-                        f"{summary}\n可直接说「允许」或点击下方按钮确认。",
-                        text_input=text_input,
-                        kind="question",
-                        options=["允许本次", "取消"],
-                    )
-                    return "local_ax_guard_confirm", "confirm_handoff"
-                if confirm_token is not None:
-                    return ("confirm_target_changed" if step.error == "stale_target" else step.error), "failed"
-                if parsed.verb == "open" and step.error in ("open_not_found", "open_needs_location"):
-                    # Client explicitly confirmed no app was launched and no input was posted.
-                    # Keep `key` in `_unknown_lines` so the same open is never retried, and let
-                    # the model observe the refusal and fall back (e.g. open a browser).
-                    self._unknown_lines.add(key)
-                    self._unconfirmed = ""
-                    return step.error, "observe"
-                if (
-                    (not step.sent or step.not_executed)
-                    and step.error in ("stale_target", "stale_context")
-                    and getattr(self, "_stale_observe_count", 0) < 2
-                ):
-                    # Pre-send pixel/focus/gate verification blocked before any OS input was posted
-                    # (e.g., a newly opened app was settling or an inspect frame alternated with cruise).
-                    # Wait briefly for a newer frame so the re-observe step sees updated pixels instead
-                    # of planning again on the already-stale frame_seq.
-                    self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
-                    fresh = await self.s.ring.wait_for(
-                        lambda f: f.seq > raw_frame.seq and self.s.frame_hold(f) is None,
-                        min(self.heartbeat_s, 0.5),
-                    )
-                    if fresh is None:
-                        return step.error, "failed"
-                    self._unconfirmed = ""
-                    return step.error, "observe"
-                return step.error, "failed"
-            if parsed.verb not in MUTATING:
-                return "dispatched", "continue"
-            if parsed.verb == "copy" and step.clipboard_verified:
-                self._stale_observe_count = 0
-                self._no_change_observe_count = 0
-                self._unknown_lines.discard(key)
-                if norm_key is not None:
-                    self._unknown_norm_keys.discard(norm_key)
-                self._unconfirmed = ""
-                self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=raw_frame.seq)
-                return "clipboard_copied", "observe"
-            if parsed.verb == "open":
-                if not step.opened:
-                    return "effect_unknown", "failed"
-                name, bundle = step.opened
-                self._opened = (name or parsed.args["text"], bundle)
-                self._opened_windows_fg = None
-            if step.text_target or step.text_verified:
-                # A bound field may look identical even after AX readback. Still
-                # require a fresh frame before the model can issue another action.
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + self.heartbeat_s
-                changed = await self.s.ring.wait_for(
-                    lambda f: (
-                        f.seq > raw_frame.seq
-                        and shows_after(f, acknowledged_at, step.client_at)
-                        and (step.client_at is None or f.meta.get("meta_received"))
-                    ),
-                    self.heartbeat_s,
-                )
-                # Several unrelated paints can precede the focus outline or
-                # edited text. Recheck each distinct frame against the original
-                # field without restarting the action's observation deadline.
-                field = step.text_target
-                while changed is not None and self.s.frame_hold(raw_frame) is None:
-                    if isinstance(field, WindowsField) and await field.focus_unchanged(self.s, changed):
-                        prefer_after = field.ready_at
-                    elif (
-                        step.readback_at is not None
-                        and isinstance(step.after_click, WindowsField)
-                        and await step.after_click.edit_unpainted(raw_frame, changed)
+                began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
+                try:
+                    await self.s.live_act([line], step=step)
+                finally:
+                    self.stats["commands_dispatched"] += int(step.sent)
+                    actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
+                    if began_ai:
+                        self._finish_ai_pointer_move(parsed.verb, parsed.args, raw_frame, sent=actually_moved)
+                    elif actually_moved:
+                        self._mark_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
+                    # Cancellation can land during the ACK or subsequent frame
+                    # wait. Only unknown/delivered outcomes poison replay; an explicit
+                    # client zero-delivery refusal (`via == "none"`) posted no OS input.
+                    if step.sent and not step.not_executed and parsed.verb in MUTATING:
+                        self._unknown_lines.add(key)
+                        if norm_key is not None:
+                            self._unknown_norm_keys.add(norm_key)
+                        self._unconfirmed = f"{cmd.verb}->effect_unknown"
+                acknowledged_at = step.acknowledged_at
+                if acknowledged_at is None:
+                    if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
+                        return reason, "authority_blocked"
+                    if step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
+                        tok, summary = step.confirm_pending
+                        self._pending_confirm = _PendingConfirm(
+                            token=tok,
+                            summary=summary,
+                            cmd=cmd,
+                            line=line,
+                            mode=mode,
+                            sensitive_intent=bool(sensitive_intent),
+                            goal_text=self.context.active_primary_goal_text,
+                            created_at=time.monotonic(),
+                        )
+                        self._checkpoint_paused = True
+                        self._pending_ask_options = ["允许本次", "取消"]
+                        self._unconfirmed = ""
+                        self._discard_queued_turns("superseded")
+                        if self.duplex:
+                            self.duplex.mailbox.clear_all()
+                        self.context._queue_checkpoint(generation=generation)
+                        await self._emit_reply(
+                            f"{summary}\n可直接说「允许」或点击下方按钮确认。",
+                            text_input=text_input,
+                            kind="question",
+                            options=["允许本次", "取消"],
+                        )
+                        return "local_ax_guard_confirm", "confirm_handoff"
+                    if confirm_token is not None:
+                        return ("confirm_target_changed" if step.error == "stale_target" else step.error), "failed"
+                    if parsed.verb == "open" and step.error in ("open_not_found", "open_needs_location"):
+                        # Client explicitly confirmed no app was launched and no input was posted.
+                        # Keep `key` in `_unknown_lines` so the same open is never retried, and let
+                        # the model observe the refusal and fall back (e.g. open a browser).
+                        self._unknown_lines.add(key)
+                        self._unconfirmed = ""
+                        return step.error, "observe"
+                    if (
+                        (not step.sent or step.not_executed)
+                        and step.error in ("stale_target", "stale_context")
+                        and getattr(self, "_stale_observe_count", 0) < 2
                     ):
-                        # UIA can read the new value before the first repaint.
-                        # Neither the old draft nor its blinking caret is a repaint.
-                        prefer_after = step.readback_at
-                    else:
-                        break
-                    later = await self.s.ring.wait_for(
-                        lambda f, previous=changed, after=prefer_after: (
-                            f.seq > previous.seq
-                            and f.meta.get("meta_received")
-                            and shows_after(f, acknowledged_at, after)
-                            and f.jpeg != previous.jpeg
-                            and (field is not None or f.jpeg != raw_frame.jpeg)
-                        ),
-                        min(PRIVATE_CLICK_WAIT_S, max(0, deadline - loop.time())),
-                    )
-                    if later is None:
-                        break
-                    changed = later
-                    if loop.time() >= deadline:
-                        break
-            else:
-                obs_deadline = acknowledged_at + self.heartbeat_s
-
-                async def next_change(seq: int, deadline: float) -> Frame | None:
-                    return await self.s.ring.wait_for(
-                        lambda f: (
-                            f.seq > seq
-                            and f.changed
-                            and shows_after(f, acknowledged_at, step.client_at)
-                            and (step.client_at is None or f.meta.get("meta_received"))
-                        ),
-                        max(0, deadline - self.s.clock.now()),
-                    )
-
-                def click_change(candidate: Frame) -> tuple[bool, bool]:
-                    if parsed.verb not in ("click", "double"):
-                        return True, False
-                    # Zero-decode <0.1ms check: accept immediately if click ROI
-                    # changed or a meaningful fraction of screen tiles changed;
-                    # ignore tiny unrelated noise (e.g. menu-bar clock tick).
-                    roi = check_frame_roi_mutation(
-                        raw_frame,
-                        candidate,
-                        cmd.args["x"],
-                        cmd.args["y"],
-                        mode="post_click",
-                        mean_diff_threshold=4.0,
-                    )
-                    if roi.mutated:
-                        return True, False
-                    ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
-                    if ratio >= self.diff_detector.changed_tile_ratio:
-                        return True, False
-                    # A small change elsewhere in a window (e.g. a result
-                    # digit) may merit observing, but a clock tick cannot.
-                    small = (
-                        ratio >= 0.001
-                        and self.diff_detector.frame_change_ratio(raw_frame, candidate, interior_only=True) >= 0.001
-                    )
-                    return False, small
+                        # Pre-send pixel/focus/gate verification blocked before any OS input was posted
+                        # (e.g., a newly opened app was settling or an inspect frame alternated with cruise).
+                        # Wait briefly for a newer frame so the re-observe step sees updated pixels instead
+                        # of planning again on the already-stale frame_seq.
+                        self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
+                        fresh = await self.s.ring.wait_for(
+                            lambda f: f.seq > raw_frame.seq and self.s.frame_hold(f) is None,
+                            min(self.heartbeat_s, 0.5),
+                        )
+                        if fresh is None:
+                            return step.error, "failed"
+                        self._unconfirmed = ""
+                        return step.error, "observe"
+                    return step.error, "failed"
+                if parsed.verb not in MUTATING:
+                    return "dispatched", "continue"
+                if parsed.verb == "copy" and step.clipboard_verified:
+                    self._stale_observe_count = 0
+                    self._no_change_observe_count = 0
+                    self._unknown_lines.discard(key)
+                    if norm_key is not None:
+                        self._unknown_norm_keys.discard(norm_key)
+                    self._unconfirmed = ""
+                    self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=raw_frame.seq)
+                    return "clipboard_copied", "observe"
+                if parsed.verb == "open":
+                    if not step.opened:
+                        return "effect_unknown", "failed"
+                    name, bundle = step.opened
+                    self._opened = (name or parsed.args["text"], bundle)
+                    self._opened_windows_fg = None
 
                 def is_proven_post_action_frame(f: Frame) -> bool:
                     captured = f.meta.get("captured")
@@ -5041,191 +5167,340 @@ class QwenDirectLiveAgent:
                         and self.s.frame_hold(f) is None
                     )
 
-                def latest_proven_post_action_frame() -> Frame | None:
-                    for cand in reversed(self.s.ring.latest(8)):
-                        if is_proven_post_action_frame(cand):
-                            return cand
-                    return None
-
-                soft_wait = min(self.heartbeat_s, _POST_ACTION_NO_CHANGE_SOFT_WAIT_S)
-                changed = await self.s.ring.wait_change_after(acknowledged_at, soft_wait, step.client_at)
-                if changed is None and latest_proven_post_action_frame() is None:
-                    rem_wait = max(0.0, obs_deadline - self.s.clock.now())
-                    if rem_wait > 0:
-                        changed = await self.s.ring.wait_change_after(acknowledged_at, rem_wait, step.client_at)
-                # Fast-brain path: zero post-click transition settle delay.
-                # Only skip tiny unrelated noise or a reverted flash within the
-                # existing observation budget; never discard a genuine small-area
-                # UI update (such as a single Calculator digit) into effect_unknown.
-                fallback_changed: Frame | None = None
                 saw_reverted_flash = False
-                while changed is not None:
-                    latest = self.s.ring.newest()
-                    if latest is not None and latest.jpeg == raw_frame.jpeg:
-                        saw_reverted_flash = True
-                        fallback_changed = None
-                        changed = await next_change(latest.seq, obs_deadline)
-                        continue
-                    meaningful, small = click_change(changed)
-                    if not meaningful:
-                        if small:
-                            fallback_changed = changed
-                            small_deadline = min(obs_deadline, self.s.clock.now() + 0.45)
-                            changed = await next_change(changed.seq, small_deadline)
-                            continue
-                        fallback_changed = None
-                        changed = await next_change(changed.seq, obs_deadline)
-                        continue
-                    break
-                if changed is None and fallback_changed is not None:
-                    latest = self.s.ring.newest()
-                    if latest is None or latest.jpeg != raw_frame.jpeg:
-                        changed = fallback_changed
-            if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
-                ok, fg_key, changed = await self._verify_windows_open(
-                    step.open_cmd_id, raw_frame, acknowledged_at, step.client_at, changed
-                )
-                if not ok:
-                    return "effect_unknown", "failed"
-                self._opened_windows_fg = fg_key
-                if changed is not None and self.heartbeat_s >= 1.0:
-                    # Let newly opened Windows UWP/WinUI windows finish their short fade-in
-                    # before Step 2 clicks, avoiding an avoidable pre-send stale_target.
-                    settle_cap = min(
-                        self.s.clock.now() + 0.55,
-                        acknowledged_at + self.heartbeat_s,
-                    )
-                    while self.s.clock.now() < settle_cap:
-                        rem = min(0.24, max(0.0, settle_cap - self.s.clock.now()))
-                        if rem <= 0:
-                            break
-                        settled = await self.s.ring.wait_for(
-                            lambda f, prev=changed: (
-                                f.seq > prev.seq
-                                and f.jpeg != prev.jpeg
-                                and (step.client_at is None or f.meta.get("meta_received"))
-                            ),
-                            rem,
-                        )
-                        if settled is None:
-                            break
-                        changed = settled
-            # The Mac reports frontmost identity independently of the JPEG.
-            elif parsed.verb == "open" and not windows_desktop_open(self.s):
-                if changed is not None and not self._target_valid():
-                    first_seq = changed.seq
+                if step.text_target or step.text_verified:
+                    # A bound field may look identical even after AX readback. Still
+                    # require a fresh frame before the model can issue another action.
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + self.heartbeat_s
                     changed = await self.s.ring.wait_for(
-                        lambda f: f.seq >= first_seq and f.jpeg != raw_frame.jpeg and self._target_valid(),
-                        max(0, acknowledged_at + self.heartbeat_s - self.s.clock.now()),
-                        poll=0.02,
+                        lambda f: (
+                            f.seq > raw_frame.seq
+                            and shows_after(f, acknowledged_at, step.client_at)
+                            and (step.client_at is None or f.meta.get("meta_received"))
+                        ),
+                        self.heartbeat_s,
                     )
-                elif changed is None:
-                    # Opening an app that is already frontmost produces no pixel diff;
-                    # verify foreground identity + a live post-action frame before continuing.
-                    rem = max(0.0, acknowledged_at + self.heartbeat_s - self.s.clock.now())
-                    if not self._target_valid() and rem > 0:
-                        await self.s.ring.wait_for(
-                            lambda f: f.seq > raw_frame.seq and self._target_valid(),
-                            rem,
+                    # Several unrelated paints can precede the focus outline or
+                    # edited text. Recheck each distinct frame against the original
+                    # field without restarting the action's observation deadline.
+                    field = step.text_target
+                    while changed is not None and self.s.frame_hold(raw_frame) is None:
+                        if isinstance(field, WindowsField) and await field.focus_unchanged(self.s, changed):
+                            prefer_after = field.ready_at
+                        elif (
+                            step.readback_at is not None
+                            and isinstance(step.after_click, WindowsField)
+                            and await step.after_click.edit_unpainted(raw_frame, changed)
+                        ):
+                            # UIA can read the new value before the first repaint.
+                            # Neither the old draft nor its blinking caret is a repaint.
+                            prefer_after = step.readback_at
+                        else:
+                            break
+                        later = await self.s.ring.wait_for(
+                            lambda f, previous=changed, after=prefer_after: (
+                                f.seq > previous.seq
+                                and f.meta.get("meta_received")
+                                and shows_after(f, acknowledged_at, after)
+                                and f.jpeg != previous.jpeg
+                                and (field is not None or f.jpeg != raw_frame.jpeg)
+                            ),
+                            min(PRIVATE_CLICK_WAIT_S, max(0, deadline - loop.time())),
+                        )
+                        if later is None:
+                            break
+                        changed = later
+                        if loop.time() >= deadline:
+                            break
+                else:
+                    full_obs_deadline = acknowledged_at + self.heartbeat_s
+                    obs_deadline = full_obs_deadline
+                    min_post_seq = raw_frame.seq
+
+                    def click_change(candidate: Frame) -> tuple[bool, bool]:
+                        nonlocal verified_local_pixel_diff, strong_click_evidence
+                        if parsed.verb == "open":
+                            return True, False
+                        if not shows_after(candidate, acknowledged_at, step.client_at):
+                            return False, False
+                        # Fast <0.1ms lossless client diff_tiles path (0 JPEG decode).
+                        post_frames = [
+                            f
+                            for f in self.s.ring.latest(16)
+                            if min_post_seq < f.seq <= candidate.seq
+                            and shows_after(f, acknowledged_at, step.client_at)
+                            and self.s.frame_hold(f) is None
+                        ]
+                        if (
+                            shows_after(candidate, acknowledged_at, step.client_at)
+                            and self.s.frame_hold(candidate) is None
+                            and not any(f.seq == candidate.seq for f in post_frames)
+                        ):
+                            post_frames.append(candidate)
+                        is_click = parsed.verb in ("click", "double")
+                        classified = self.pixel_diff.classify_change(
+                            post_frames,
+                            now=self.s.clock.now(),
+                            click_norm=(cmd.args["x"], cmd.args["y"]) if is_click else None,
+                            pointer_before_norm=pointer_before if is_click else None,
+                            raw_frame=raw_frame,
+                        )
+                        if classified is not None:
+                            meaningful_pd, strong_pd = classified
+                            if meaningful_pd:
+                                verified_local_pixel_diff = True
+                                strong_click_evidence = strong_pd
+                            return meaningful_pd, False
+                        if not is_click:
+                            return True, False
+                        # Prefer client grids when present. The JPEG fallback still
+                        # checks the click area before considering changes elsewhere.
+                        roi = check_frame_roi_mutation(
+                            raw_frame,
+                            candidate,
+                            cmd.args["x"],
+                            cmd.args["y"],
+                            mode="post_click",
+                            mean_diff_threshold=4.0,
+                        )
+                        if roi.mutated:
+                            strong_click_evidence = True
+                            return True, False
+                        meaningful_tile, small_tile = self.diff_detector.post_click_change(raw_frame, candidate)
+                        if meaningful_tile:
+                            strong_click_evidence = True
+                            return True, False
+                        if small_tile:
+                            verified_local_pixel_diff = True
+                            strong_click_evidence = False
+                            return False, True
+                        return False, False
+
+                    async def next_observation(seq: int) -> Frame | None:
+                        remaining = max(0.0, obs_deadline - self.s.clock.now())
+                        # Without a client clock, only a change can advance observation.
+                        if step.client_at is None and seq == raw_frame.seq:
+                            return await self.s.ring.wait_change_after(acknowledged_at, remaining)
+                        return await self.s.ring.wait_observation_after(
+                            acknowledged_at,
+                            remaining,
+                            step.client_at,
+                            after_seq=seq,
+                            accept_quiet=is_proven_post_action_frame,
+                        )
+
+                    # A quiet capture proves liveness, not success. Give it and
+                    # small off-target paints one shared window for a late redraw.
+                    fallback_changed: Frame | None = None
+                    seq = raw_frame.seq
+                    changed = None
+                    while (candidate := await next_observation(seq)) is not None:
+                        seq = candidate.seq
+                        if candidate.changed:
+                            latest = self.s.ring.newest()
+                            if (
+                                latest is not None
+                                and latest.seq > min_post_seq
+                                and shows_after(latest, acknowledged_at, step.client_at)
+                                and self.s.frame_hold(latest) is None
+                            ):
+                                post_ring = [
+                                    f
+                                    for f in self.s.ring.latest(16)
+                                    if min_post_seq < f.seq <= latest.seq
+                                    and shows_after(f, acknowledged_at, step.client_at)
+                                    and self.s.frame_hold(f) is None
+                                ]
+                                had_distinct_post_jpeg = any(
+                                    f.jpeg != raw_frame.jpeg for f in post_ring if f.seq < latest.seq
+                                )
+                                latest_tiles, latest_overflow = frame_diff_tiles(latest)
+                                latest_has_lossless_diff = bool(latest_tiles) or latest_overflow
+                                if latest.jpeg == raw_frame.jpeg and (
+                                    had_distinct_post_jpeg or not latest_has_lossless_diff
+                                ):
+                                    min_post_seq = max(min_post_seq, latest.seq)
+                                    saw_reverted_flash = True
+                                    obs_deadline = full_obs_deadline
+                                    fallback_changed = None
+                                    seq = latest.seq
+                                    continue
+                                for f in post_ring:
+                                    if f.seq < latest.seq and f.jpeg == raw_frame.jpeg:
+                                        ftiles, fover = frame_diff_tiles(f)
+                                        if not (ftiles or fover):
+                                            min_post_seq = max(min_post_seq, f.seq)
+                                if latest.seq > candidate.seq and (
+                                    step.client_at is None or latest.meta.get("meta_received")
+                                ):
+                                    candidate = latest
+                                    seq = latest.seq
+                            meaningful, small = click_change(candidate)
+                            if meaningful:
+                                changed = candidate
+                                break
+                            if not small:
+                                fallback_changed = None
+                                continue
+                            fallback_changed = candidate
+                        elif parsed.verb == "open" or step.after_click is not None or saw_reverted_flash:
+                            continue
+                        obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_LATE_PAINT_S)
+                    if changed is None and fallback_changed is not None:
+                        latest = self.s.ring.newest()
+                        if latest is None or latest.jpeg != raw_frame.jpeg:
+                            changed = fallback_changed
+                if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
+                    ok, fg_key, changed = await self._verify_windows_open(
+                        step.open_cmd_id, raw_frame, acknowledged_at, step.client_at, changed
+                    )
+                    if not ok:
+                        return "effect_unknown", "failed"
+                    self._opened_windows_fg = fg_key
+                    if changed is not None and self.heartbeat_s >= 1.0:
+                        # Let newly opened Windows UWP/WinUI windows finish their short fade-in
+                        # before Step 2 clicks, avoiding an avoidable pre-send stale_target.
+                        settle_cap = min(
+                            self.s.clock.now() + 0.55,
+                            acknowledged_at + self.heartbeat_s,
+                        )
+                        while self.s.clock.now() < settle_cap:
+                            rem = min(0.24, max(0.0, settle_cap - self.s.clock.now()))
+                            if rem <= 0:
+                                break
+                            settled = await self.s.ring.wait_for(
+                                lambda f, prev=changed: (
+                                    f.seq > prev.seq
+                                    and f.jpeg != prev.jpeg
+                                    and (step.client_at is None or f.meta.get("meta_received"))
+                                ),
+                                rem,
+                            )
+                            if settled is None:
+                                break
+                            changed = settled
+                # The Mac reports frontmost identity independently of the JPEG.
+                elif parsed.verb == "open" and not windows_desktop_open(self.s):
+                    if changed is not None and not self._target_valid():
+                        first_seq = changed.seq
+                        changed = await self.s.ring.wait_for(
+                            lambda f: f.seq >= first_seq and f.jpeg != raw_frame.jpeg and self._target_valid(),
+                            max(0, acknowledged_at + self.heartbeat_s - self.s.clock.now()),
                             poll=0.02,
                         )
-                    if self._target_valid() and self.s.frame_hold(raw_frame) is None:
-                        post_open = next(
-                            (
-                                f
-                                for f in reversed(self.s.ring.latest(8))
-                                if f.seq > raw_frame.seq
-                                and shows_after(f, acknowledged_at, step.client_at)
-                                and (step.client_at is None or bool(f.meta.get("meta_received")))
-                                and self.s.frame_hold(f) is None
-                            ),
-                            None,
-                        )
-                        if post_open is not None:
-                            self._stale_observe_count = 0
-                            self._no_change_observe_count = 0
-                            self._unconfirmed = ""
-                            if self.flywheel is not None:
-                                self.flywheel.record_image(
-                                    "evidence", self.context.step_count, post_open.seq, post_open.jpeg
-                                )
-                            self._trace(
-                                "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_open.seq
+                    elif changed is None:
+                        # Opening an app that is already frontmost produces no pixel diff;
+                        # verify foreground identity + a live post-action frame before continuing.
+                        rem = max(0.0, acknowledged_at + self.heartbeat_s - self.s.clock.now())
+                        if not self._target_valid() and rem > 0:
+                            await self.s.ring.wait_for(
+                                lambda f: f.seq > raw_frame.seq and self._target_valid(),
+                                rem,
+                                poll=0.02,
                             )
-                            return "already_open_foreground", "observe"
-            # Recovery can make the new frame usable while invalidating the action’s original view.
-            if (
-                (self._opened and not self._target_valid())
-                or self.s.frame_hold(raw_frame) is not None
-                or (changed is not None and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None))
-            ):
-                return "effect_unknown", "failed"
-            if changed is None:
-                # Only treat an unchanged screen as a live no-visual-change step when:
-                # 1. Not a bound background `after_click` type that failed AX readback,
-                # 2. Not a reverted transient flash, and
-                # 3. The client proved on its own clock (`captured > client_at`, `meta_received`)
-                #    that a fresh frame arrived strictly after OS dispatch.
-                post_frame = None
-                if step.after_click is None and not locals().get("saw_reverted_flash", False):
-                    post_frame = next(
-                        (
-                            f
-                            for f in reversed(self.s.ring.latest(8))
-                            if f.seq > raw_frame.seq
-                            and step.client_at is not None
-                            and bool(f.meta.get("meta_received"))
-                            and isinstance(f.meta.get("captured"), (int, float))
-                            and not isinstance(f.meta.get("captured"), bool)
-                            and f.meta["captured"] > step.client_at
-                            and self.s.frame_hold(f) is None
-                        ),
-                        None,
+                        if self._target_valid() and self.s.frame_hold(raw_frame) is None:
+                            post_open = next(
+                                (
+                                    f
+                                    for f in reversed(self.s.ring.latest(8))
+                                    if f.seq > raw_frame.seq
+                                    and shows_after(f, acknowledged_at, step.client_at)
+                                    and (step.client_at is None or bool(f.meta.get("meta_received")))
+                                    and self.s.frame_hold(f) is None
+                                ),
+                                None,
+                            )
+                            if post_open is not None:
+                                self._stale_observe_count = 0
+                                self._no_change_observe_count = 0
+                                self._unconfirmed = ""
+                                if self.flywheel is not None:
+                                    self.flywheel.record_image(
+                                        "evidence", self.context.step_count, post_open.seq, post_open.jpeg
+                                    )
+                                self._trace(
+                                    "receipt",
+                                    step=self.context.step_count,
+                                    status="dispatched",
+                                    evidence_seq=post_open.seq,
+                                )
+                                return "already_open_foreground", "observe"
+                # Recovery can make the new frame usable while invalidating the action’s original view.
+                if (
+                    (self._opened and not self._target_valid())
+                    or self.s.frame_hold(raw_frame) is not None
+                    or (
+                        changed is not None
+                        and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None)
                     )
-                if post_frame is None:
-                    if parsed.verb in ("click", "double"):
-                        self._inspect_next_turn = True
-                        self._inspect_next_reason = "click_loop"
-                        self._unconfirmed = (
-                            f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
-                        )
+                ):
                     return "effect_unknown", "failed"
-                self._stale_observe_count = 0
-                self._no_change_observe_count += 1
-                self._clicked_field = step.text_target
-                self._unconfirmed = ""
-                if self._no_change_observe_count <= _MAX_NO_CHANGE_OBSERVES:
-                    self._trace(
-                        "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
+                if changed is None:
+                    # Only treat an unchanged screen as a live no-visual-change step when:
+                    # 1. Not a bound background `after_click` type that failed AX readback,
+                    # 2. Not a reverted transient flash, and
+                    # 3. The client proved on its own clock (`captured > client_at`, `meta_received`)
+                    #    that a fresh frame arrived strictly after OS dispatch.
+                    post_frame = None
+                    if step.after_click is None and not saw_reverted_flash:
+                        post_frame = next(
+                            (f for f in reversed(self.s.ring.latest(8)) if is_proven_post_action_frame(f)), None
+                        )
+                    if post_frame is None:
+                        if parsed.verb in ("click", "double"):
+                            self._inspect_next_turn = _PendingClickInspect(
+                                (int(cmd.args["x"]), int(cmd.args["y"])), raw_frame
+                            )
+                            self._unconfirmed = (
+                                f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
+                            )
+                        return "effect_unknown", "failed"
+                    self._stale_observe_count = 0
+                    self._no_change_observe_count += 1
+                    self._clicked_field = step.text_target
+                    self._unconfirmed = ""
+                    if self._no_change_observe_count <= _MAX_NO_CHANGE_OBSERVES:
+                        self._trace(
+                            "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
+                        )
+                        return "dispatched_no_visual_change", "observe"
+                    self._checkpoint_paused = True
+                    self._pending_ask_options = ["继续"]
+                    self.context._queue_checkpoint(generation=generation)
+                    await self._emit_reply(
+                        "连续动作已发送，但画面未见明显变化，已先暂停。你可以核对页面后说「继续」或给出新的指令。",
+                        text_input=text_input,
+                        kind="question",
+                        options=["继续"],
                     )
-                    return "dispatched_no_visual_change", "observe"
-                self._checkpoint_paused = True
-                self._pending_ask_options = ["继续"]
-                self.context._queue_checkpoint(generation=generation)
-                await self._emit_reply(
-                    "连续动作已发送，但画面未见明显变化，已先暂停。你可以核对页面后说「继续」或给出新的指令。",
-                    text_input=text_input,
-                    kind="question",
-                    options=["继续"],
-                )
-                return "dispatched_no_visual_change", "pause_no_change"
-            self._stale_observe_count = 0
-            self._no_change_observe_count = 0
-            self._clicked_field = step.text_target
-            # Unrelated pixels can change after launch or typing. Neither
-            # authorizes replay of the same line in a model continuation.
-            if parsed.verb != "open" and (parsed.verb != "type" or step.text_verified):
-                self._unknown_lines.discard(key)
-                if norm_key is not None:
-                    self._unknown_norm_keys.discard(norm_key)
-            self._unconfirmed = ""
-            if self.flywheel is not None:
-                self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)
-            if step.text_verified:
-                self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=changed.seq)
-                return "field_value_verified", "observe"
-            self._trace("receipt", step=self.context.step_count, status="dispatched", evidence_seq=changed.seq)
-            return "dispatched_check_new_frame", "observe"
+                    return "dispatched_no_visual_change", "pause_no_change"
+                self._stale_observe_count = 0
+                self._no_change_observe_count = 0
+                self._clicked_field = step.text_target
+                # Unrelated pixels can change after launch or typing, and a small
+                # remote-only pixel change outside the clicked region is enough to
+                # observe a new frame without authorizing replay of the exact same click.
+                if (
+                    parsed.verb != "open"
+                    and (parsed.verb != "type" or step.text_verified)
+                    and (parsed.verb not in ("click", "double") or strong_click_evidence)
+                ):
+                    self._unknown_lines.discard(key)
+                    if norm_key is not None:
+                        self._unknown_norm_keys.discard(norm_key)
+                self._unconfirmed = ""
+                if self.flywheel is not None:
+                    self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)
+                self._last_action_pixel_changed = verified_local_pixel_diff
+                if step.text_verified:
+                    self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=changed.seq)
+                    return "field_value_verified", "observe"
+                self._trace("receipt", step=self.context.step_count, status="dispatched", evidence_seq=changed.seq)
+                return "dispatched_check_new_frame", "observe"
+            finally:
+                self._awaiting_action_effect = False
+                self.pixel_diff.note_action_finished(self.s.clock.now())
 
         # Only the isolated 2048 benchmark opts into its keyboard bridge.
         self.s.serial += 1

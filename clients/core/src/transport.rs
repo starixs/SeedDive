@@ -6,6 +6,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,11 @@ pub enum Incoming {
 pub trait Transport {
     fn send_text(&mut self, text: String) -> Result<(), String>;
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String>;
+    /// Send `media.frame.meta` associated with the most recently enqueued video frame.
+    /// Transports without media/control separation simply forward to `send_text`.
+    fn send_frame_meta(&mut self, text: String) -> Result<(), String> {
+        self.send_text(text)
+    }
     /// None when nothing arrived within `timeout`.
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String>;
     /// The reason the brain gave when it closed the connection, if any.
@@ -145,7 +151,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new(tcp: TcpStream) -> io::Result<Pipe> {
+    fn new(tcp: TcpStream, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> io::Result<Pipe> {
         let mut reader = tcp.try_clone()?;
         let (tx, rx) = sync_channel(PIPE_CHUNKS);
         std::thread::Builder::new()
@@ -159,7 +165,11 @@ impl Pipe {
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e) => (Err(e), true),
                     };
-                    if tx.send(msg).is_err() || last {
+                    let send_err = tx.send(msg).is_err();
+                    if let Some(ref notify) = wake {
+                        notify();
+                    }
+                    if send_err || last {
                         return; // the transport is gone, or the socket is done
                     }
                 }
@@ -267,14 +277,46 @@ pub struct WsTransport {
 
 impl WsTransport {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
+        Self::connect_with_wake(url, timeout, None)
+    }
+
+    pub(crate) fn connect_with_wake(
+        url: &str,
+        timeout: Duration,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
         let addrs = loopback_addrs(url)?;
         let stream = connect_loopback(&addrs, timeout, TcpStream::connect_timeout)?;
         stream.set_nodelay(true).ok();
-        let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
+        let mut pipe = Pipe::new(stream, wake).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
         ws.get_mut().block_until = None;
         Ok(WsTransport { ws, close_reason: None })
+    }
+
+    /// Non-blocking single-step read for prioritized I/O loops. Never blocks on the socket.
+    pub(crate) fn try_recv(&mut self) -> Result<Option<Incoming>, String> {
+        loop {
+            return match self.ws.read() {
+                Ok(Message::Text(t)) => Ok(Some(Incoming::Text(t.as_str().to_string()))),
+                Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
+                Ok(Message::Close(frame)) => {
+                    self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
+                    let socket = &self.ws.get_ref().tcp;
+                    if socket.set_write_timeout(Some(Duration::from_millis(100))).is_ok() {
+                        let _ = self.ws.flush();
+                    }
+                    Ok(Some(Incoming::Closed))
+                }
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                    Ok(Some(Incoming::Closed))
+                }
+                Err(e) => Err(e.to_string()),
+            };
+        }
     }
 }
 

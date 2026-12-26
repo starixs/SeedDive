@@ -15,16 +15,22 @@ import json
 import ssl
 from collections import deque
 from typing import Any, AsyncIterator, Sequence
-from urllib.parse import urlencode
 
 import certifi
-from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from ..config import ws_proxy
-from ..providers.base import ProviderError
-from ..types import Frame, ToolSpec
-from .base import LiveEvent, MissingLiveKey, Usage
+from freefall.config import ws_proxy
+from freefall.providers._http import (
+    WS_CLOSE_TIMEOUT_S,
+    WS_SEND_TIMEOUT_S,
+    no_redirect_ws_connect as connect,
+    ws_aexit_bounded,
+    ws_send_bounded,
+)
+from freefall.providers.base import ProviderError
+from freefall.providers.openai_realtime import _validated_ws_url
+from freefall.types import Frame, ToolSpec
+from freefall.live.base import LiveEvent, MissingLiveKey, Usage
 
 
 def usage_from(u: dict[str, Any]) -> Usage:
@@ -88,7 +94,7 @@ class OpenAIRealtimeBackend:
         self._last_audio = 0
 
     def url(self) -> str:
-        return self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
+        return _validated_ws_url(self.base_url, self.model)
 
     def session_update(self, system: str, tools: Sequence[ToolSpec]) -> dict:
         audio_in: dict[str, Any] = {
@@ -119,7 +125,7 @@ class OpenAIRealtimeBackend:
         url = self.url()
         self._cm = connect(
             url,
-            ssl=ssl.create_default_context(cafile=certifi.where()),
+            ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None,
             additional_headers={"Authorization": f"Bearer {self._key}"},
             max_size=16 << 20,
             proxy=ws_proxy(url),
@@ -131,10 +137,11 @@ class OpenAIRealtimeBackend:
         self.prefers_crops = False  # no full screen in the new conversation yet
 
     async def _send(self, payload: dict) -> None:
-        if self._ws is None:
-            raise ProviderError("Realtime WebSocket is not connected")
         async with self._lock:
-            await self._ws.send(json.dumps(payload))
+            ws = self._ws
+            if ws is None:
+                raise ProviderError("Realtime WebSocket is not connected")
+            await ws_send_bounded(ws, json.dumps(payload), timeout_s=WS_SEND_TIMEOUT_S)
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         from .base import resample_pcm16
@@ -268,12 +275,9 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
 
     async def close(self) -> None:
-        cm, self._cm, self._ws = self._cm, None, None
+        cm, ws, self._cm, self._ws = self._cm, self._ws, None, None
         if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+            await ws_aexit_bounded(cm, ws, timeout_s=WS_CLOSE_TIMEOUT_S)
 
 
 def create(model: str, config, **kw) -> OpenAIRealtimeBackend:

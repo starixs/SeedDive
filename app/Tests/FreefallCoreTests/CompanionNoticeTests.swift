@@ -81,6 +81,44 @@ import Testing
         #expect(CompanionNotice.error(code: "error", message: quoted).full.hasSuffix(tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")))
     }
 
+    @Test func screenHoldNoticesFitAndDoNotClaimThatAnUnknownFieldIsAPassword() {
+        let focus = "frame held: the focused element may be a password field and could not be checked"
+        let page = "frame held: the focused field in a web page could not be checked"
+        let prefix = "Task failed: the app stopped sending the screen: "
+        let n = CompanionNotice.error(code: "error", message: prefix + focus)
+        #expect(n.short == tr("焦点无法核实，已暂停共享", "Sharing paused. Can't verify focus."))
+        #expect(n.full.contains(tr("无法判断", "couldn't check whether")))
+        let cases = [focus, page, "frame held: focused password field has no bounds",
+                     "frame held: Accessibility is off, so password fields cannot be hidden",
+                     "frame held: the web page is too large to check for password fields",
+                     "frame held: the web page shows no content to Accessibility",
+                     "waiting for a fresh frame after capture resumed"]
+        let labels = cases.map { CompanionNotice.error(code: "error", message: prefix + $0).short }
+        #expect(Set(labels).count == cases.count)
+        #expect(labels.allSatisfy { !$0.isEmpty && $0.count <= CompanionNotice.limit && !$0.contains("…") })
+        #expect(labels.last == tr("暂停已解除，尚未收到新画面", "No fresh frame after sharing resumed."))
+    }
+
+    @Test func screenHoldEnvelopesDoNotEchoOrClassifyUntrustedFocusText() {
+        let unknown = "frame held: sensitive-marker HTTP 401"
+        let cases = [
+            ("error", "Task failed: the app stopped sending the screen: \(unknown)"),
+            ("stopped", "Task stopped: the app stopped sending the screen: \(unknown)"),
+            ("instant", "Nothing was done: the app stopped sending the screen (\(unknown))."),
+            ("unverified", "Task ended without verification: model said done but the app held the screen until the deadline (\(unknown)), so it was not checked")
+        ]
+        for (code, message) in cases {
+            let n = CompanionNotice.error(code: code, message: message)
+            #expect(n.short == tr("屏幕共享已暂停", "Screen sharing paused."))
+            #expect(!n.full.contains("sensitive-marker") && !n.full.contains("401"))
+        }
+        let quoted = "Model call failed (fixture): HTTP 401. " + cases[0].1
+        #expect(CompanionNotice.error(code: "error", message: quoted).short
+                == tr("模型拒绝了当前密钥", "The model refused the key"))
+        #expect(CompanionNotice.error(code: "audio", message: cases[0].1).short
+                == tr("未能识别语音", "I could not hear that"))
+    }
+
     @Test func aShortErrorIsShownAsItIs() {
         let n = CompanionNotice.error(code: "audio_empty", message: "No audio: hold the talk keys")
         #expect(n.short == tr("未能识别语音", "No audio: hold the talk keys") && n.full == n.short)

@@ -280,7 +280,7 @@ def test_hub_and_spoke_research_allowed_when_novel_notes_recorded(monkeypatch):
     asyncio.run(run())
 
 
-def test_empty_ab_oscillation_triggers_watchdog_inspect_then_halts_early(monkeypatch):
+def test_empty_ab_oscillation_keeps_watchdog_full_screen_then_halts_early(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -298,7 +298,8 @@ def test_empty_ab_oscillation_triggers_watchdog_inspect_then_halts_early(monkeyp
             assert agent.stats["watchdog_fires"] >= 1
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in txt and "震荡" in txt for txt in adapter.seen_texts)
-            assert "inspect" in adapter.seen_tiers
+            assert adapter.seen_tiers[2] == "cruise"
+            assert agent.stats["auto_inspect_steps"] == 0
             say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
             assert len(say_msgs) == 1
             assert "停滞" in say_msgs[0]["text"] and "循环" in say_msgs[0]["text"]

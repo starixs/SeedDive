@@ -11,9 +11,10 @@ from __future__ import annotations
 import re
 import sys
 from datetime import datetime, timezone
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
-from .modes import VALID_MODES
+from freefall.modes import VALID_MODES
+from freefall.redact import batch_redactor, redact
 
 PREFIX = "agent.trace"
 MAX_LINE_LEN = 400
@@ -576,11 +577,13 @@ def _scrub_diagnostic_line(
     secrets: Sequence[str] = (),
     home: str = "",
     line_limit: int = DEFAULT_LINE_LIMIT,
+    redactor: Callable[[str], str] | None = None,
 ) -> str:
     t = line
     for secret in secrets:
         if secret and len(secret) >= 4:
             t = t.replace(secret, "[redacted]")
+    t = (redactor or redact)(t)
     t = _GENERIC_SECRET_RE.sub("[redacted]", t)
     if home and home not in ("/", "\\"):
         t = t.replace(home, "~")
@@ -632,6 +635,7 @@ def filter_diagnostic_log_lines(
     kept: list[str] = []
     left = 0
     in_traceback = False
+    redactor = batch_redactor()
     for raw in text.replace("\r\n", "\n").split("\n"):
         if not raw:
             continue
@@ -646,14 +650,22 @@ def filter_diagnostic_log_lines(
             continue
         if in_traceback:
             if line.startswith((" ", "\t")):
-                kept.append(_scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit))
+                kept.append(
+                    _scrub_diagnostic_line(
+                        line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor
+                    )
+                )
                 continue
             in_traceback = False
-            kept.append(_scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit))
+            kept.append(
+                _scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor)
+            )
             continue
         safe = _allowed_diagnostic_line(line)
         if safe is not None:
-            kept.append(_scrub_diagnostic_line(safe, secrets=secrets, home=home, line_limit=line_limit))
+            kept.append(
+                _scrub_diagnostic_line(safe, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor)
+            )
         else:
             left += 1
     if len(kept) > limit:

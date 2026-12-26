@@ -98,8 +98,8 @@ pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::FRAME_REQUEST,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Capabilities supported by the Rust client core.
+pub const CAPABILITIES: [&str; 4] = ["ax.query", "ax.elements", "live", "voice.out"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -189,6 +189,8 @@ pub struct SessionCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<brain::Capture>,
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -226,6 +228,10 @@ pub struct FrameMeta {
     pub tile_diff_ratio: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_rgb_diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_tiles: Option<Vec<[u32; 5]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_tile_overflow: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -565,6 +571,22 @@ pub struct InkDraw {
     pub id: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveActivity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_actions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -577,6 +599,9 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(brain::LiveState),
+    LiveTranscript(brain::LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -637,6 +662,16 @@ impl BrainEvent {
                             cmd.sensitive_intent.get_or_insert(si);
                         }
                     }
+                    // Batch-level safety locks are strictly monotonic (ADR 0001): once set to
+                    // true on the batch, they apply to every command (including guarded
+                    // private clicks, bound-type after_click, and single_window arrows) and
+                    // cannot be relaxed by a per-command `false`.
+                    if batch.readonly_mode == Some(true) {
+                        cmd.readonly_mode = Some(true);
+                    }
+                    if batch.sensitive_intent == Some(true) {
+                        cmd.sensitive_intent = Some(true);
+                    }
                 }
                 BrainEvent::Commands(batch)
             }
@@ -646,6 +681,9 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -771,5 +809,85 @@ mod tests {
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
         );
+    }
+
+    #[test]
+    fn batch_readonly_and_sensitive_tighten_monotonically_across_all_command_kinds() {
+        use serde_json::json;
+        let packet = json!({
+            "type": "computer.commands",
+            "id": "e",
+            "session": "s",
+            "ts": 1.0,
+            "data": {
+                "frame_seq": 4,
+                "readonly_mode": true,
+                "sensitive_intent": true,
+                "cmds": [
+                    {"cmd_id": "reg", "line": "click 10 20", "readonly_mode": false, "sensitive_intent": false},
+                    {"cmd_id": "sw", "line": "press left", "mode": "background", "seq": 4, "frame_seq": 4, "single_window": true, "readonly_mode": false},
+                    {"cmd_id": "pc", "line": "click 10 20", "mode": "background", "seq": 3, "frame_seq": 3, "private_click_seq": 4},
+                    {"cmd_id": "ac", "line": "type \"hi\"", "mode": "background", "seq": 4, "frame_seq": 4, "after_click": "pc"},
+                    {"cmd_id": "pc_bad", "line": "click 10 20", "mode": "background", "seq": 3, "frame_seq": 3, "private_click_seq": 4, "ax_only": true}
+                ]
+            }
+        });
+        let BrainEvent::Commands(batch) = BrainEvent::parse(&packet.to_string()).unwrap() else {
+            panic!("expected commands")
+        };
+        for cmd in &batch.cmds {
+            assert_eq!(cmd.readonly_mode, Some(true), "cmd {}", cmd.cmd_id);
+            assert_eq!(cmd.sensitive_intent, Some(true), "cmd {}", cmd.cmd_id);
+        }
+        // Strict raw-JSON whitelist for guarded commands remains intact.
+        assert_eq!(batch.cmds[2].private_click_seq, Some(json!(4)));
+        assert_eq!(batch.cmds[3].after_click.as_deref(), Some("pc"));
+        assert_eq!(batch.cmds[4].private_click_seq, Some(Value::Null));
+
+        // Batch false never relaxes per-command true.
+        let relaxed = json!({
+            "type": "computer.commands",
+            "id": "e2",
+            "session": "s",
+            "ts": 1.0,
+            "data": {
+                "readonly_mode": false,
+                "sensitive_intent": false,
+                "cmds": [
+                    {"cmd_id": "keep", "line": "click 10 20", "readonly_mode": true, "sensitive_intent": true}
+                ]
+            }
+        });
+        let BrainEvent::Commands(kept) = BrainEvent::parse(&relaxed.to_string()).unwrap() else {
+            panic!("expected commands")
+        };
+        assert_eq!(kept.cmds[0].readonly_mode, Some(true));
+        assert_eq!(kept.cmds[0].sensitive_intent, Some(true));
+    }
+
+    #[test]
+    fn live_activity_decodes_full_and_partial_payloads() {
+        let full = r#"{"type":"live.activity","id":"e1","session":"s","ts":1.0,"data":{"who":"agent","active":false,"interrupted":true,"cancel_actions":true,"epoch":7}}"#;
+        match BrainEvent::parse(full).unwrap() {
+            BrainEvent::LiveActivity(a) => {
+                assert_eq!(a.who.as_deref(), Some("agent"));
+                assert_eq!(a.active, Some(false));
+                assert_eq!(a.interrupted, Some(true));
+                assert_eq!(a.cancel_actions, Some(true));
+                assert_eq!(a.epoch, Some(7));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let minimal = r#"{"type":"live.activity","data":{"interrupted":true}}"#;
+        match BrainEvent::parse(minimal).unwrap() {
+            BrainEvent::LiveActivity(a) => {
+                assert_eq!(a.who, None);
+                assert_eq!(a.active, None);
+                assert_eq!(a.interrupted, Some(true));
+                assert_eq!(a.cancel_actions, None);
+                assert_eq!(a.epoch, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

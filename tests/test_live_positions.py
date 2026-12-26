@@ -240,6 +240,96 @@ def test_a_link_before_the_buttons_does_not_count_as_a_button(target):
     assert match_ax(target, [row(0, "AXLink", "下载"), *rows])[0] is rows[6]
 
 
+@pytest.mark.parametrize(
+    "target, expected",
+    [
+        ("第二个按钮", 3),
+        ("点击第二个下载按钮", 3),
+        ("第2个下载按钮", 3),
+        ("倒数第二个下载按钮", 1),
+        ("倒数第2个按钮", 1),
+        ("第二个下载链接", 2),
+    ],
+)
+def test_chinese_position_counts_only_the_requested_role_even_when_it_is_outnumbered(target, expected):
+    roles = ["AXLink", "AXButton", "AXLink", "AXButton", "AXLink"]
+    rows = [row(i, role, "下载") for i, role in enumerate(roles)]
+    for controls in (rows, rows[::-1]):
+        assert match_ax(target, controls)[0] is rows[expected]
+
+
+def test_chinese_position_keeps_role_aliases_and_disabled_rows_during_recheck():
+    controls = [row(i, role, "下载") for i, role in enumerate(["button", "AXLink", "AXButton", "AXButton"])]
+    target = "第二个下载按钮"
+    resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=AsyncMock())
+
+    async def run():
+        saved = await resolver.find(target, wait_s=0)
+        assert saved is not None and saved.y == controls[2]["y"] + controls[2]["h"] // 2
+        assert await resolver.recheck(target, saved, candidates=controls[::-1]) is saved
+        controls[2]["enabled"] = False
+        assert await resolver.find(target, wait_s=0) is None
+        assert await resolver.recheck(target, saved, candidates=controls) is None
+        resolver.chooser.decide.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_ordinal_in_an_english_button_name_keeps_the_requested_role():
+    link = row(0, "AXLink", "7th Avenue")
+    button = row(1, "AXButton", "7th Avenue")
+    assert match_ax("button named 7th Avenue", [link]) is None
+    assert match_ax("button named 7th Avenue", [link, button])[0] is button
+
+
+@pytest.mark.parametrize("target", ["第二个下载按钮", "第2个下载按钮", "倒数第二个下载按键"])
+def test_count_visible_action_names_before_selecting_a_chinese_position(target):
+    rows = [row(i, "AXButton", name) for i, name in enumerate(["取消下载", "下载", "下载", "下载", "删除下载"])]
+    assert match_ax(target, rows[::-1])[0] is rows[2]
+
+
+@pytest.mark.parametrize("other", ["取消下载", "下载记录", "删除下载"])
+def test_a_missing_numbered_button_does_not_fall_back_to_a_link_or_different_action(other):
+    rows = [row(0, "AXLink", "下载"), row(1, "AXLink", "下载", enabled=False)]
+    chooser, grounder = AsyncMock(), AsyncMock()
+    grounder.locate.return_value = (50, 6)
+    for controls in (rows, rows + [row(2, "AXButton", other), row(3, "AXButton", other)]):
+        resolver = Resolver(AsyncMock(return_value=controls), grounder, lambda: object(), chooser=chooser)
+        assert asyncio.run(resolver.find("第二个下载按钮", wait_s=0)) is None
+    chooser.decide.assert_not_awaited()
+    grounder.locate.assert_not_awaited()
+
+
+def test_a_chinese_button_position_can_wait_for_the_next_ax_reply():
+    links = [row(i, "AXLink", "下载") for i in range(3)]
+    buttons = [row(i, "AXButton", "下载") for i in (3, 4)]
+    query = AsyncMock(side_effect=[links + buttons[:1], links + buttons])
+    resolver = Resolver(query, None, lambda: None, chooser=AsyncMock())
+    resolver._wait_for_retry = AsyncMock()
+    found = asyncio.run(resolver.find("第二个下载按钮"))
+    assert found is not None and found.role == "AXButton" and found.y == 86
+    assert query.await_count == 2
+    resolver.chooser.decide.assert_not_awaited()
+
+
+def test_recheck_does_not_reuse_a_visual_point_against_a_different_control_type():
+    target = "第二个下载按钮"
+    grounder = AsyncMock()
+    grounder.name = "fixture"
+    grounder.locate.return_value = (50, 6)
+    resolver = Resolver(AsyncMock(return_value=[]), grounder, lambda: object())
+
+    async def run():
+        saved = await resolver.find(target, wait_s=0)
+        assert saved is not None and saved.via == "grounder:fixture"
+        assert await resolver.recheck(target, saved, candidates=[]) is saved
+        links = [row(i, "AXLink", "下载") for i in range(2)]
+        assert await resolver.recheck(target, saved, candidates=links) is None
+        grounder.locate.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("label", ["7th 上海按钮", "7th 上海"])
 def test_attached_chinese_role_keeps_the_number_in_the_visible_name(label):
     rows = [row(i, "AXButton", "上海") for i in range(8)]

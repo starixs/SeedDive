@@ -41,28 +41,30 @@ if (-not $Brain) {
 $brainDir = (Resolve-Path -LiteralPath $Brain).Path
 if (!(Test-Path -LiteralPath "$brainDir/python/python.exe")) { throw "Expected the bundled Windows brain folder at $brainDir" }
 
-# Pin speaker models with exact SHA-256 digests matching src/freefall/audio/windows_speaker.py.
-# Auto-downloads into $SpeakerModels when missing so clean CI runners and dev machines match identically.
-$SpeakerSpecs = @(
+# Pin FireRedVAD streaming weights with exact SHA-256 digests matching src/freefall/audio/speaker_embedding.py.
+# ERes2NetV2 speaker verification weights (68.1 MB) are downloaded on demand only when the user enrolls a voiceprint.
+$VadSpecs = @(
     @{
-        Name = '3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'
-        Sha256 = 'e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25'
+        Name = 'firered_vad.onnx'
+        Sha256 = 'e91eb229a5f7c91d76976b186d89fa0798141abd473bcc06113a67ccfcf401f6'
         Urls = @(
-            'https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx',
-            'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'
+            'https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/firered_vad.onnx',
+            'https://hf-mirror.com/Mazino0/fire-red-streaming-vad-onnx/resolve/main/firered_vad.onnx',
+            'https://huggingface.co/Mazino0/fire-red-streaming-vad-onnx/resolve/main/firered_vad.onnx'
         )
     },
     @{
-        Name = 'silero_vad.onnx'
-        Sha256 = '2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f'
+        Name = 'cmvn.json'
+        Sha256 = 'f3dabbc5d611fd2d73edadb0730909b4f03ac93538cff75c6a43c23f4cd771b4'
         Urls = @(
-            'https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/silero_vad.onnx',
-            'https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx'
+            'https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/cmvn.json',
+            'https://hf-mirror.com/Mazino0/fire-red-streaming-vad-onnx/resolve/main/cmvn.json',
+            'https://huggingface.co/Mazino0/fire-red-streaming-vad-onnx/resolve/main/cmvn.json'
         )
     }
 )
 New-Item -ItemType Directory -Force -Path $SpeakerModels | Out-Null
-foreach ($spec in $SpeakerSpecs) {
+foreach ($spec in $VadSpecs) {
     $file = Join-Path $SpeakerModels $spec.Name
     $ok = $false
     if (Test-Path -LiteralPath $file) {
@@ -87,24 +89,7 @@ foreach ($spec in $SpeakerSpecs) {
                 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             }
         }
-        if (-not $ok) { throw "Failed to fetch verified speaker model $($spec.Name)" }
-    }
-}
-$sileroLicense = Join-Path $SpeakerModels 'SILERO-LICENSE.txt'
-if (-not (Test-Path -LiteralPath $sileroLicense)) {
-    foreach ($url in @(
-        'https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/SILERO-LICENSE.txt',
-        'https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/LICENSE'
-    )) {
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $sileroLicense -UseBasicParsing -TimeoutSec 30
-            if ((Get-Item -LiteralPath $sileroLicense).Length -gt 50) { break }
-        } catch {
-            Remove-Item -LiteralPath $sileroLicense -Force -ErrorAction SilentlyContinue
-        }
-    }
-    if (-not (Test-Path -LiteralPath $sileroLicense)) {
-        Set-Content -LiteralPath $sileroLicense -Encoding utf8 -Value "MIT License - Silero VAD (https://github.com/snakers4/silero-vad/blob/v5.1.2/LICENSE)"
+        if (-not $ok) { throw "Failed to fetch verified FireRedVAD asset $($spec.Name)" }
     }
 }
 
@@ -177,18 +162,17 @@ $manifestObj = @{
 } | ConvertTo-Json -Depth 4
 [IO.File]::WriteAllText("$dest/brain/manifest.json", ($manifestObj + "`n"), [Text.UTF8Encoding]::new($false))
 
-$assets = "$dest/brain/python/Lib/site-packages/freefall/audio/speaker_models"
-New-Item -ItemType Directory -Force -Path $assets | Out-Null
-foreach ($name in @('3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx', 'silero_vad.onnx')) {
-    Copy-Item -LiteralPath (Join-Path $SpeakerModels $name) -Destination $assets
+# Bundle FireRedVAD into brain/models/firered-vad/ so speaker_embedding.bundled_vad_dirs() discovers it
+# automatically and brain hotfixes (boot.py) never lose the pinned ONNX weights.
+$vadDest = "$dest/brain/models/firered-vad"
+New-Item -ItemType Directory -Force -Path $vadDest | Out-Null
+foreach ($name in @('firered_vad.onnx', 'cmvn.json')) {
+    Copy-Item -LiteralPath (Join-Path $SpeakerModels $name) -Destination $vadDest
 }
-Copy-Item -LiteralPath $sileroLicense -Destination "$dest/LICENSES/"
 
-& "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.audio.windows_speaker import Speaker, detector; Speaker(); detector()"
-if ($LASTEXITCODE) { throw 'Could not load speaker models' }
-# The independent dictation/Seed filter only bundles its VAD. Enrollment models are opt-in.
-& "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.audio.windows_frontend import model, BUNDLED; model(BUNDLED, 'silero_vad.onnx', download=True)"
-if ($LASTEXITCODE) { throw 'Voice activity detector installation failed' }
+# Build-time strict FireRedVAD smoke assertion (mirrors scripts/dmg_brain.py zero-degradation gate).
+& "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.audio.silero import SileroDetector; v = SileroDetector(require_firered=True); assert v.available and v.backend == 'firered', v.reason; assert 0.0 <= v.feed(bytes(640)) <= 1.0"
+if ($LASTEXITCODE) { throw 'Bundled FireRedVAD strict smoke check failed' }
 & "$dest/brain/python/python.exe" -I -B -X utf8 "$dest/brain/boot.py" -m freefall.cli --version
 if ($LASTEXITCODE) { throw 'Could not boot the bundled Python service via boot.py' }
 & "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.config import RAIXIS_SEED; from freefall.server import windows_ui; print(RAIXIS_SEED)"

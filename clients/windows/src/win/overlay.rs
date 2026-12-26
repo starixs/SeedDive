@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
@@ -58,19 +58,19 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow,
-    GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MSG,
+    PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::draw::{
-    DrawBoard, DrawItem, Pt, RectF, Rgba, arrow_control, catmull_rom_segments, edge_point, label_anchor_rect,
-    place_card, sample_catmull_rom, sample_ellipse_clockwise, sample_rounded_rect, swallowtail_head, trim_polyline,
-    trim_quad_bezier,
+    DrawBoard, DrawItem, PointerFrame, PointerSpec, PointerState, Pt, RectF, Rgba, arrow_control, catmull_rom_segments,
+    edge_point, label_anchor_rect, place_card, sample_catmull_rom, sample_ellipse_clockwise, sample_rounded_rect,
+    swallowtail_head, trim_polyline, trim_quad_bezier,
 };
 
 macro_rules! d2d_pt {
@@ -434,6 +434,18 @@ impl NativeOverlay {
     /// Render the board at animation timestamp `now_s` (Mac `DrawLayerContent`
     /// parity: progressive stroke-in, fade-in, fade-out, connector lines).
     pub fn render_at(&self, board: &DrawBoard, now_s: f64, reduce_motion: bool) -> Result<f64, String> {
+        self.render_at_with_pointer(board, None, now_s, reduce_motion)
+    }
+
+    /// Render annotations together with an optional native glass-cursor / wake /
+    /// click-ripple pointer overlay in the same DirectComposition GPU frame.
+    pub fn render_at_with_pointer(
+        &self,
+        board: &DrawBoard,
+        pointer: Option<&PointerFrame>,
+        now_s: f64,
+        reduce_motion: bool,
+    ) -> Result<f64, String> {
         let t0 = Instant::now();
         let bounds = RectF::new(0.0, 0.0, self.width as f32, self.height as f32);
         unsafe {
@@ -475,6 +487,10 @@ impl NativeOverlay {
                     self.draw_card_item(item, now_s, reduce_motion, bounds)?;
                 }
             }
+            // Pass 3: native glass cursor, icy wake ribbon & click arrival ripple.
+            if let Some(pf) = pointer {
+                self.draw_pointer_overlay(pf)?;
+            }
 
             self.d2d_ctx
                 .EndDraw(None, None)
@@ -490,6 +506,112 @@ impl NativeOverlay {
                 .map_err(|e| format!("DComposition::Commit: {e}"))?;
         }
         Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    unsafe fn draw_pointer_overlay(&self, pf: &PointerFrame) -> Result<(), String> {
+        unsafe {
+            // 1. Tapered icy wake trail.
+            if pf.wake.len() >= 2 {
+                for seg in pf.wake.windows(2) {
+                    let (a, _) = seg[0];
+                    let (b, alpha) = seg[1];
+                    if alpha <= MIN_FRAME_ALPHA {
+                        continue;
+                    }
+                    let outer = self.brush(Rgba::new(0.28, 0.35, 0.85, 0.34 * alpha))?;
+                    let mid = self.brush(Rgba::new(0.19, 0.85, 1.0, 0.78 * alpha))?;
+                    let core = self.brush(Rgba::new(0.95, 0.99, 1.0, 0.85 * alpha))?;
+                    let w_base = (1.5 + 4.5 * alpha).clamp(1.2, 6.0);
+                    self.d2d_ctx.DrawLine(
+                        d2d_pt!(a.x, a.y),
+                        d2d_pt!(b.x, b.y),
+                        &outer,
+                        w_base * 1.9,
+                        Some(&self.round_stroke),
+                    );
+                    self.d2d_ctx.DrawLine(
+                        d2d_pt!(a.x, a.y),
+                        d2d_pt!(b.x, b.y),
+                        &mid,
+                        w_base,
+                        Some(&self.round_stroke),
+                    );
+                    self.d2d_ctx.DrawLine(
+                        d2d_pt!(a.x, a.y),
+                        d2d_pt!(b.x, b.y),
+                        &core,
+                        (w_base * 0.42).max(1.0),
+                        Some(&self.round_stroke),
+                    );
+                }
+            }
+
+            // 2. Click arrival ripple (only emitted after verified click ack).
+            if let Some((center, progress)) = pf.ripple {
+                let ease = 1.0 - (1.0 - progress).powi(3);
+                let fade = (1.0 - progress).clamp(0.0, 1.0) * pf.alpha;
+                let radius = 10.0 + 34.0 * ease;
+                let glow = self.brush(Rgba::new(0.18, 0.78, 1.0, 0.22 * fade))?;
+                let ring = self.brush(Rgba::new(0.45, 0.94, 1.0, 0.92 * fade))?;
+                let halo = self.brush(Rgba::new(1.0, 1.0, 1.0, 0.88 * fade))?;
+                let ell = D2D1_ELLIPSE {
+                    point: d2d_pt!(center.x, center.y),
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.d2d_ctx.FillEllipse(&ell, &glow);
+                self.d2d_ctx.DrawEllipse(&ell, &halo, 3.6, None);
+                self.d2d_ctx.DrawEllipse(&ell, &ring, 2.0, None);
+            }
+
+            // 3. Faceted glass cursor arrow anchored strictly at the click hotspot.
+            let scale = 1.0 - 0.1 * pf.press;
+            let sx = if pf.flip_x { -scale } else { scale };
+            let sy = if pf.flip_y { -scale } else { scale };
+            let map = |dx: f32, dy: f32| d2d_pt!(pf.pos.x + dx * sx, pf.pos.y + dy * sy);
+
+            let arrow_pts = [
+                map(0.0, 0.0),
+                map(29.0, 18.5),
+                map(18.5, 21.5),
+                map(24.5, 34.5),
+                map(18.5, 38.0),
+                map(10.5, 25.5),
+                map(2.0, 33.5),
+            ];
+            let geo: ID2D1PathGeometry = self
+                .d2d_factory
+                .CreatePathGeometry()
+                .map_err(|e| format!("CreatePathGeometry(pointer): {e}"))?
+                .into();
+            let sink = geo.Open().map_err(|e| format!("PathGeometry::Open(pointer): {e}"))?;
+            sink.BeginFigure(arrow_pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            for pt in &arrow_pts[1..] {
+                sink.AddLine(*pt);
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().map_err(|e| format!("PathGeometry::Close(pointer): {e}"))?;
+
+            let body = self.brush(Rgba::new(0.24, 0.62, 0.95, 0.90 * pf.alpha))?;
+            let dark_rim = self.brush(Rgba::new(0.03, 0.14, 0.32, 0.85 * pf.alpha))?;
+            let bright_rim = self.brush(Rgba::new(0.95, 1.0, 1.0, 0.96 * pf.alpha))?;
+            let dot = self.brush(Rgba::new(0.72, 0.97, 1.0, 0.95 * pf.alpha))?;
+
+            self.d2d_ctx
+                .DrawGeometry(&geo, &dark_rim, 3.8, Some(&self.round_stroke));
+            self.d2d_ctx.FillGeometry(&geo, &body, None);
+            self.d2d_ctx
+                .DrawGeometry(&geo, &bright_rim, 1.6, Some(&self.round_stroke));
+
+            // Crisp hotspot beacon at tip.
+            let tip = D2D1_ELLIPSE {
+                point: d2d_pt!(pf.pos.x, pf.pos.y),
+                radiusX: 2.5,
+                radiusY: 2.5,
+            };
+            self.d2d_ctx.FillEllipse(&tip, &dot);
+            Ok(())
+        }
     }
 
     unsafe fn brush(&self, c: Rgba) -> Result<ID2D1SolidColorBrush, String> {
@@ -1090,15 +1212,23 @@ pub fn foreground_hwnd_raw() -> isize {
 /// Command sent to the persistent background DirectComposition overlay thread.
 enum OverlayMsg {
     Draw(crate::draw::RawDrawEvent, mpsc::SyncSender<bool>),
+    PointerStart(PointerSpec),
+    PointerFinish {
+        serial: u64,
+        ok: bool,
+        verb: String,
+    },
+    PointerClear,
     SetExcludeCapture(bool),
     Clear,
     #[allow(dead_code)]
     Shutdown,
 }
 
-/// Thread-safe handle to a persistent, zero-focus DirectComposition overlay
-/// running on a dedicated Win32 + GPU thread (0% CPU while empty, 60Hz while
-/// animating or expiring items).
+/// Thread-safe, cheaply cloneable handle to a single persistent, zero-focus
+/// DirectComposition overlay running on a dedicated Win32 + GPU thread
+/// (0% CPU while empty, 60Hz while animating annotations or pointer feedback).
+#[derive(Clone)]
 pub struct NativeOverlayService {
     tx: mpsc::Sender<OverlayMsg>,
 }
@@ -1123,7 +1253,26 @@ impl NativeOverlayService {
         ack_rx.recv_timeout(Duration::from_millis(2500)).unwrap_or(false)
     }
 
-    /// Clear all drawings and hide the overlay window without activating anything.
+    /// Start a native DirectComposition glass-cursor / click-dot / wake flight.
+    pub fn begin_pointer(&self, spec: PointerSpec) {
+        let _ = self.tx.send(OverlayMsg::PointerStart(spec));
+    }
+
+    /// Finalize an active pointer flight and show a click arrival ripple on `ok`.
+    pub fn finish_pointer(&self, serial: u64, ok: bool, verb: impl Into<String>) {
+        let _ = self.tx.send(OverlayMsg::PointerFinish {
+            serial,
+            ok,
+            verb: verb.into(),
+        });
+    }
+
+    /// Clear any active pointer animation without waiting for fade-out.
+    pub fn clear_pointer(&self) {
+        let _ = self.tx.send(OverlayMsg::PointerClear);
+    }
+
+    /// Clear all drawings and pointer indicators and hide the overlay window.
     pub fn clear(&self) {
         let _ = self.tx.send(OverlayMsg::Clear);
     }
@@ -1136,17 +1285,26 @@ impl NativeOverlayService {
 
 /// [`freefall_client_core::backend::Overlay`] backed by Windows DirectComposition,
 /// advertising `ink.norm1000` and double-checking annotation staleness via [`FinalReviewGate`].
+#[cfg(feature = "client-core")]
 pub struct WinOverlay {
     service: NativeOverlayService,
     gate: Option<std::sync::Arc<freefall_client_core::final_gate::FinalReviewGate>>,
 }
 
+#[cfg(feature = "client-core")]
 impl WinOverlay {
     pub fn new(exclude_capture: bool) -> Self {
         Self {
             service: NativeOverlayService::spawn(exclude_capture, 0),
             gate: None,
         }
+    }
+
+    /// Share an already-spawned [`NativeOverlayService`] (e.g. Tauri's single
+    /// process-wide overlay) so Stop, capture-stealth toggles, `ink.draw`, and
+    /// pointer ripples all render onto one DirectComposition surface.
+    pub fn from_service(service: NativeOverlayService) -> Self {
+        Self { service, gate: None }
     }
 
     pub fn with_gate(
@@ -1160,6 +1318,7 @@ impl WinOverlay {
     }
 }
 
+#[cfg(feature = "client-core")]
 impl freefall_client_core::backend::Overlay for WinOverlay {
     fn supports_norm1000(&self) -> bool {
         true
@@ -1183,6 +1342,35 @@ impl freefall_client_core::backend::Overlay for WinOverlay {
         if let Ok(ev) = crate::draw::RawDrawEvent::from_ink_draw(ink, region, frame) {
             let _ = self.service.draw(ev);
         }
+    }
+
+    fn begin_pointer(
+        &mut self,
+        serial: u64,
+        region: [f64; 4],
+        frame: [u32; 2],
+        x: f64,
+        y: f64,
+        verb: &str,
+        live: bool,
+    ) {
+        self.service.begin_pointer(PointerSpec {
+            serial,
+            region: region.map(|v| v as f32),
+            frame: [frame[0].max(1) as f32, frame[1].max(1) as f32],
+            target_x: x as f32,
+            target_y: y as f32,
+            verb: verb.to_string(),
+            live,
+        });
+    }
+
+    fn finish_pointer(&mut self, serial: u64, ok: bool, verb: &str) {
+        self.service.finish_pointer(serial, ok, verb);
+    }
+
+    fn clear_pointer(&mut self) {
+        self.service.clear_pointer();
     }
 
     fn clear(&mut self) {
@@ -1233,15 +1421,23 @@ impl PendingFrame {
     }
 }
 
+fn sample_os_cursor_global() -> Option<(f32, f32)> {
+    let mut pt = POINT::default();
+    // SAFETY: valid out-pointer to Win32 `GetCursorPos`.
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x as f32, pt.y as f32))
+}
+
 fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool, indicator: isize) {
     let t0 = Instant::now();
     let mut board = DrawBoard::new([0.0, 0.0, 1920.0, 1080.0]);
+    let mut pointer = PointerState::default();
     let mut overlay: Option<NativeOverlay> = None;
     let mut pending = PendingFrame::default();
 
     loop {
         let now_s = t0.elapsed().as_secs_f64();
-        let active = board.any_animating(now_s, false);
+        let active = board.any_animating(now_s, false) || pointer.is_active();
         let timeout = if active {
             FRAME_INTERVAL
         } else if board.has_expiring() {
@@ -1267,10 +1463,32 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
 
         let mut quit = false;
         for msg in msgs {
+            let msg_now = t0.elapsed().as_secs_f64();
             match msg {
                 OverlayMsg::Draw(ev, ack) => {
                     pending.draw(&mut board, ev, ack, t0.elapsed());
                     dirty = true;
+                }
+                OverlayMsg::PointerStart(spec) => {
+                    let live_cur = if spec.live { sample_os_cursor_global() } else { None };
+                    if pointer.begin(spec, msg_now, live_cur) {
+                        dirty = true;
+                    }
+                }
+                OverlayMsg::PointerFinish { serial, ok, verb } => {
+                    let live_cur = if pointer.needs_live_cursor() {
+                        sample_os_cursor_global()
+                    } else {
+                        None
+                    };
+                    pointer.finish(serial, ok, &verb, msg_now, live_cur);
+                    dirty = true;
+                }
+                OverlayMsg::PointerClear => {
+                    if pointer.is_active() {
+                        pointer.clear();
+                        dirty = true;
+                    }
                 }
                 OverlayMsg::SetExcludeCapture(exclude) => {
                     exclude_capture = exclude;
@@ -1280,6 +1498,7 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
                 }
                 OverlayMsg::Clear => {
                     board.items.clear();
+                    pointer.clear();
                     dirty = true;
                 }
                 OverlayMsg::Shutdown => {
@@ -1292,14 +1511,23 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
         }
 
         let t_now = t0.elapsed().as_secs_f64();
+        if pointer.needs_live_cursor() {
+            pointer.update_live_cursor(sample_os_cursor_global(), t_now);
+            dirty = true;
+        }
+        let pointer_frame = pointer.sample_at(t_now, 1.0);
+        if pointer_frame.is_some() {
+            dirty = true;
+        }
         if board.expire(t_now) {
             dirty = true;
         }
 
-        if board.items.is_empty() {
+        let has_content = !board.items.is_empty() || pointer_frame.is_some();
+        if !has_content {
             if let Some(ref ov) = overlay {
                 if ov.is_visible() {
-                    let _ = ov.render_at(&board, t_now, false);
+                    let _ = ov.render_at_with_pointer(&board, None, t_now, false);
                     ov.hide();
                 }
                 ov.pump_messages();
@@ -1311,11 +1539,16 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
             continue;
         }
 
+        let active_region = if !board.items.is_empty() {
+            board.region
+        } else {
+            pointer.region().unwrap_or(board.region)
+        };
         let desired = (
-            board.region[0].round() as i32,
-            board.region[1].round() as i32,
-            (board.region[2].round() as u32).max(1),
-            (board.region[3].round() as u32).max(1),
+            active_region[0].round() as i32,
+            active_region[1].round() as i32,
+            (active_region[2].round() as u32).max(1),
+            (active_region[3].round() as u32).max(1),
         );
         let recreate = overlay.as_ref().is_none_or(|ov| ov.region() != desired);
         if recreate {
@@ -1342,8 +1575,12 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
                 dirty = true;
             }
             ov.pump_messages();
-            if dirty || board.any_animating(t_now, false) {
-                ov.render_at(&board, t_now, false).is_ok()
+            if dirty || board.any_animating(t_now, false) || pointer_frame.is_some() {
+                let matching_pointer = pointer_frame
+                    .as_ref()
+                    .filter(|_| pointer.region().is_none_or(|r| r == active_region));
+                ov.render_at_with_pointer(&board, matching_pointer, t_now, false)
+                    .is_ok()
             } else {
                 true
             }
@@ -1355,7 +1592,10 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
         if pending.finish(&mut board, t_now, ok)
             && let Some(ov) = &overlay
         {
-            ok = !board.items.is_empty() && ov.render_at(&board, t_now, false).is_ok();
+            ok = (!board.items.is_empty() || pointer_frame.is_some())
+                && ov
+                    .render_at_with_pointer(&board, pointer_frame.as_ref(), t_now, false)
+                    .is_ok();
         }
         if !ok {
             // A failed draw can leave the D2D context between BeginDraw and EndDraw.

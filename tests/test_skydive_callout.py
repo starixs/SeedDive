@@ -28,7 +28,7 @@ VALIDATOR = jsonschema.Draft202012Validator(
         (Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text(encoding="utf-8")
     )
 )
-# Shapes accepted by clients/windows-app/ui/ink.js.
+# Shapes accepted by the legacy Windows desktop ink handler (pre-DComp WS ink.norm1000).
 WINDOWS_INK_SHAPES = {
     "clear",
     "erase",
@@ -308,6 +308,39 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
         finally:
             await a_mac.close()
             await a_win.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("visible", [False, True])
+def test_windows_ink_skips_segments_that_round_to_one_pixel(monkeypatch, streaming, visible):
+    def show(*_, shape, args, **geometry):
+        # RawDrawEvent rejects a line that has no extent on the capture.
+        return shape != "line" or (args["x1"], args["y1"]) != (args["x2"], args["y2"])
+
+    async def run():
+        s, ask = _windows_session(monkeypatch)
+        ask.side_effect = show
+        chunks = ["draw_ink 100 101 100 102 "]
+        if visible:
+            chunks += ["200 201 200 202 ", "300 301 300 302 "]
+        chunks.append("\ndone ok\n")
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE, stream_dsl_deltas=streaming)
+        agent.adapter = _ChunkedAdapter(chunks)
+        await agent.start()
+        try:
+            s.ring.push(Frame(_jpeg(1280, 720), 1280, 720, s.clock.now(), meta={"region": [-1280, 0, 1280, 720]}))
+            await agent._run_utterance(bytes(640))
+            expected = [dict(x1=128, y1=73, x2=256, y2=145), dict(x1=256, y1=145, x2=384, y2=217)] if visible else []
+            assert [(c.kwargs["shape"], c.kwargs["args"]) for c in ask.await_args_list] == [
+                ("line", segment) for segment in expected
+            ]
+            assert agent.stats["draws_emitted"] == len(expected)
+            assert agent.stats["last_error"] == ("" if visible else "draw_failed")
+            assert not agent._streaming_ink_active
+        finally:
+            await agent.close()
 
     asyncio.run(run())
 
@@ -598,3 +631,39 @@ def test_frame_hold_rejects_new_overlay_but_keeps_clear(monkeypatch, case):
 
     for platform in ("mac", "windows"):
         asyncio.run(run(platform))
+
+
+def test_windows_norm1000_streams_ws_ink_draw_and_clear_without_desktop():
+    async def run():
+        s, ws = _mac_session("drive")
+        s.platform = "windows"
+        s.owner = True
+        s.desktop = None
+        s.capabilities.update({"draw", "ink.norm1000"})
+        chunks = [
+            'callout 420 280 tone=warn "正在',
+            '确认"\n',
+            'box 100 200 300 100 tone=ok "目标"\n',
+            "clear\n",
+            "done ok\n",
+        ]
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_ChunkedAdapter(chunks), stream_dsl_deltas=True)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
+            await agent._run_utterance(bytes(640))
+            inks = _valid_inks(ws.messages)
+            shapes = [m["data"]["shape"] for m in inks]
+            assert shapes == ["text", "text", "rect", "clear"]
+            for msg in inks[:-1]:
+                assert msg["data"]["coord_space"] == "norm_1000"
+                assert msg["data"]["frame_seq"] == 1
+            assert inks[0]["data"]["params"]["x"] == 420 and inks[0]["data"]["params"]["y"] == 280
+            assert inks[0]["data"]["params"]["id"] == inks[1]["data"]["params"]["id"]
+            assert inks[1]["data"]["params"]["text"] == "⚠ 正在确认"
+            assert inks[2]["data"]["params"] == {"x": 100, "y": 200, "w": 300, "h": 100, "label": "目标"}
+            assert inks[3]["data"] == {"shape": "clear", "params": {}}
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

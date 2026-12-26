@@ -361,14 +361,18 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
         s.media(HEADER.pack(1, 0.1, 1) + _frame(1).jpeg)
         try:
             assert agent.context.store.path == str(tmp_path / "fastbrain-memory.sqlite")
-            # 1. live_context() (Memory preferences + AppNotes) reached session.update instructions!
+            # Preferences and AppNotes belong to the current user turn.
             assert not peer1.sent
             await agent._run_utterance(None, "检查当前画面", text_input=True)
             session_upd = next(ev for ev in peer1.sent if ev.get("type") == "session.update")
             instructions = session_upd["session"]["instructions"]
-            assert MEMORY_START in instructions
-            assert "默认用中文简洁回复" in instructions
-            assert "签名统一写 Best, Xinlei" in instructions
+            assert MEMORY_START not in instructions and "签名统一写 Best, Xinlei" not in instructions
+            first_text = next(
+                ev["item"]["content"][0]["text"] for ev in peer1.sent if ev["type"] == "conversation.item.create"
+            )
+            assert MEMORY_START in first_text
+            assert "默认用中文简洁回复" in first_text
+            assert "签名统一写 Best, Xinlei" in first_text
 
             # 1b. Updating preference on a warm WS delivers the new preference on the next turn.
             s.set_memory("Stated preferences: 偏好乙-仅要点列表")
