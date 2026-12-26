@@ -2671,7 +2671,11 @@ class SessionBrain(Brain):
     async def _folder_result(self, result):
         route = getattr(self.executor, "screen_directory", None)
         if route and route.token and self._observing:
+            if self._folder_stopped(result):
+                return True
             opened = await route.opened()
+            if self._folder_stopped(result):
+                return True
             if opened is None and self._named_folder and not self._verify_only:
                 return await super()._folder_result(result)
             if opened:

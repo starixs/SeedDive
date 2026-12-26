@@ -406,6 +406,54 @@ def test_drive_screen_checks_a_fresh_folder_view_before_finishing(score, expecte
     assert [t.command for t in result.timings] == ["double 170 118"]
 
 
+@pytest.mark.parametrize("mode", ["drive", "background"])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("stop", ["takeover", "esc", "deadline"])
+def test_screen_folder_stops_during_visual_check(monkeypatch, mode, explicit, stop):
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+
+    judge = FakeDecider({"risk": 0, "step_done": 0.97})
+    script = "double 170 118\n" + ('done "attempted"\n' if explicit else "")
+    brain, provider, *_ = make(
+        [script, "double 170 118\n"], platform="macos", app_client=True, mode=mode, decider=judge
+    )
+    execute, decide = brain.executor.execute, judge.decide
+    checks = []
+
+    async def navigate(cmd, frame):
+        receipt = await execute(cmd, frame)
+        if cmd.verb == "double":
+            brain.ring.push(Frame(b"new view", 1280, 831, brain.clock.now()))
+        return receipt
+
+    async def interrupt(questions, **kwargs):
+        if any(q.name == "step_done" for q in questions):
+            checks.append("step_done")
+            if stop == "takeover":
+                brain.interrupt("user input")
+            elif stop == "esc":
+                brain.killswitch.trigger("Esc pressed twice")
+            else:
+                deadline = brain._deadline
+                assert deadline is not None
+                monkeypatch.setattr(brain.clock, "now", lambda: deadline)
+        return await decide(questions, **kwargs)
+
+    brain.executor.execute = navigate
+    judge.decide = interrupt
+    try:
+        result = asyncio.run(brain.run("请帮我打开归档文件夹。"))
+        assert result.status == ("timeout" if stop == "deadline" else "stopped")
+        if stop == "esc":
+            assert result.summary == "Esc pressed twice"
+        assert checks == ["step_done"]
+        assert len(provider.calls) == 1
+        assert [t.command for t in result.timings if t.command.startswith("double ")] == ["double 170 118"]
+    finally:
+        brain.tasks.close()
+
+
 @pytest.mark.parametrize("mode", ["background", "drive"])
 @pytest.mark.parametrize("opened", [True, False])
 def test_screen_navigation_rechecks_changed_view_without_new_input(mode, opened):
