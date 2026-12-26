@@ -677,7 +677,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             # Never reuse a partial response. Reconnect only on the next request.
             if not completed and self._ws is ws:
                 self._recovery_allowed = recoverable_drop
-                await self._retire_socket(preserve_goal=recoverable_drop)
+                # LazyTransport owns prefix-checked turns. Once detached, its
+                # cancellation path can no longer abort a stalled close handshake.
+                await self._retire_socket(abort=required_prefix_bytes is not None, preserve_goal=recoverable_drop)
 
     async def _stream(
         self,

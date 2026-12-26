@@ -1391,16 +1391,14 @@ def test_qwen_duplex_reset_candidate_preserving_finishing_releases_dropped_begin
             c1 = qwen_duplex.Speech(agent._capture_authority(), (0, "1"), 1.0, busy=True)
             c1.eou.on_frame(voiced=True, chunk_ms=20, pcm_chunk=b"\x10\x00" * 320, now_ts=1.0, epoch=1, frame_ts=1.0)
             c1.eou.commit()
-            duplex.holds.add(1)
-            agent._speech_ready.clear()
+            duplex._hold(c1)
             duplex.current = c1
             finish_task = asyncio.create_task(duplex.finish(c1))
             await asyncio.wait_for(asr_started.wait(), timeout=1.0)
 
             # Queue a second busy speech ("begin") that adds hold=2 and clears _speech_ready.
             c2 = qwen_duplex.Speech(agent._capture_authority(), (0, "2"), 1.2, busy=True)
-            duplex.holds.add(2)
-            agent._speech_ready.clear()
+            duplex._hold(c2)
             duplex.events.put_nowait(("begin", c2))
 
             # Reset candidate while preserving finishing: MUST discard hold=2 from the dropped begin!
