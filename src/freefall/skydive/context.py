@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ..redact import MARK as REDACT_MARK, batch_redactor, redact as _redact_secrets
+from ..redact import MARK as REDACT_MARK, batch_redactor, mask_after_prefix, redact as _redact_secrets
 from .vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
@@ -107,10 +107,10 @@ def sanitize_memory_text(
     if not text:
         return text
     cleaned = scrub(text)
-    cleaned = _SENSITIVE_KV_RE.sub(r"\1" + REDACT_MARK, cleaned)
-    cleaned = _SENSITIVE_SPACED_RE.sub(r"\1" + REDACT_MARK, cleaned)
+    cleaned = _SENSITIVE_KV_RE.sub(mask_after_prefix, cleaned)
+    cleaned = _SENSITIVE_SPACED_RE.sub(mask_after_prefix, cleaned)
     if redact_type_lines:
-        cleaned = _TYPE_LINE_RE.sub(r"\1" + REDACT_MARK, cleaned)
+        cleaned = _TYPE_LINE_RE.sub(mask_after_prefix, cleaned)
     return cleaned
 
 
@@ -350,6 +350,15 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
     if length <= 0:
         return b""
     digest = hmac.digest
+    # SDENC1 already uses a random binary key and HMAC-SHA256 on nonce ||
+    # big-endian uint32 counter. RFC 8018 §5.2, U1 is exactly that operation
+    # for counters 1..N. Keep block 0 explicit and batch the remaining blocks
+    # in the native library, which releases the GIL. This is not password
+    # stretching. Changing the count would break existing SDENC1 records.
+    bulk = getattr(hashlib, "pbkdf2_hmac", None)
+    if length >= 256 and bulk is not None:
+        first = digest(key, nonce + bytes(4), "sha256")
+        return first + bulk("sha256", key, nonce, 1, dklen=length - 32)
     blocks = (length + 31) // 32
     chunks = [digest(key, nonce + ctr.to_bytes(4, "big"), "sha256") for ctr in range(blocks)]
     return b"".join(chunks)[:length]
@@ -800,6 +809,40 @@ class TurnRecord:
     recalled_frame: ScaledFrame | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CheckpointSnapshot:
+    """Copy only immutable records on the owner loop. Encode on the writer."""
+
+    step_counter: int
+    primary: PrimaryGoal | None
+    steering: tuple[SteeringNote, ...]
+    failures: tuple[FailureRecord, ...]
+    actions: tuple[str, ...]
+
+    def encode(self, scrub: Callable[[str], str] | None = None) -> str:
+        # Scrub values before JSON escaping. A rotated credential may itself
+        # contain quotes, and replacing text in serialized JSON can break keys.
+        def record(item: PrimaryGoal | SteeringNote | FailureRecord) -> dict[str, Any]:
+            values = item.to_dict()
+            if scrub is not None:
+                for name, value in values.items():
+                    if isinstance(value, str) and name in ("text", "raw", "reason"):
+                        values[name] = scrub(value)
+            return values
+
+        return json.dumps(
+            {
+                "version": 1,
+                "step_counter": self.step_counter,
+                "primary_goal": record(self.primary) if self.primary else None,
+                "steering_notes": [record(note) for note in self.steering],
+                "failures": [record(failure) for failure in self.failures],
+                "live_actions": [scrub(action) for action in self.actions] if scrub is not None else self.actions,
+            },
+            ensure_ascii=False,
+        )
+
+
 class ColdMemoryStore:
     """Local 4-table SQLite cold store matching the Skydive memory schema.
 
@@ -823,6 +866,8 @@ class ColdMemoryStore:
         max_memory_items: int = DEFAULT_MAX_MEMORY_ITEMS,
     ) -> None:
         self.path = str(path)
+        self._managed_clear_marker: Path | None = None
+        self._managed_clear_recorded = False
         self.max_db_bytes = max_db_bytes
         self.ttl_seconds = ttl_seconds
         self.max_memory_frames = max_memory_frames
@@ -1083,9 +1128,17 @@ class ColdMemoryStore:
             if not self._wal_hardened:
                 self._harden_db_files()
 
-    def upsert_task(self, task_id: str, title: str, status: str = "active", meta: dict[str, Any] | None = None) -> None:
+    def upsert_task(
+        self,
+        task_id: str,
+        title: str,
+        status: str = "active",
+        meta: dict[str, Any] | None = None,
+        *,
+        scrub: Callable[[str], str] = _redact_secrets,
+    ) -> None:
         now = time.time()
-        safe_title = sanitize_memory_text(title)
+        safe_title = sanitize_memory_text(title, scrub=scrub)
         safe_meta = _sanitize_meta(meta or {})
         stored_title = self._seal_text(safe_title)
         stored_meta = self._seal_text(json.dumps(safe_meta, ensure_ascii=False))
@@ -1157,8 +1210,11 @@ class ColdMemoryStore:
             if not self._wal_hardened:
                 self._harden_db_files()
 
-    def append_note(self, path: str, line: str) -> None:
-        safe_line = redact_memory_text(line).strip()
+    def write_checkpoint(self, path: str, snapshot: CheckpointSnapshot) -> None:
+        self.write_file(path, snapshot.encode(batch_redactor()), redact=False)
+
+    def append_note(self, path: str, line: str, *, scrub: Callable[[str], str] = _redact_secrets) -> None:
+        safe_line = redact_memory_text(line, scrub=scrub).strip()
         with self._lock:
             existing = self.read_file(path) or ""
             updated = (existing + "\n" + safe_line).strip() if existing else safe_line
@@ -1321,7 +1377,7 @@ class ColdMemoryStore:
                 self._delete_orphan_media_blobs()
         return deleted_items
 
-    def _archive_turn(self, turn: TurnRecord, prefix: str) -> int:
+    def _archive_turn(self, turn: TurnRecord, prefix: str, *, scrub: Callable[[str], str] | None = None) -> int:
         # One transaction per step. A failed receipt must not leave its media
         # behind, or publish a reference that a later turn could reuse.
         refs = self._frame_refs
@@ -1332,7 +1388,8 @@ class ColdMemoryStore:
         sensitive = _contains_sensitive_intent(turn.user_text)
         # Take a fresh snapshot on the writer, separate from the enqueue
         # pass. Avoid repeated environment and proxy lookups for each field.
-        scrub = batch_redactor()
+        if scrub is None:
+            scrub = batch_redactor()
         safe_user = redact_memory_text(turn.user_text, limit=200, scrub=scrub)
         safe_assistant = sanitize_memory_text(turn.assistant_text, redact_type_lines=sensitive, scrub=scrub)
         safe_assistant = "\n".join(
@@ -1742,16 +1799,17 @@ class ContextManager:
             return True
         return False
 
+    def _checkpoint_snapshot(self) -> CheckpointSnapshot:
+        return CheckpointSnapshot(
+            self._step_counter,
+            self._primary_goal,
+            tuple(self._steering_notes),
+            tuple(self._failures),
+            tuple(self._live_actions),
+        )
+
     def checkpoint_payload(self) -> str:
-        payload = {
-            "version": 1,
-            "step_counter": self._step_counter,
-            "primary_goal": self._primary_goal.to_dict() if self._primary_goal is not None else None,
-            "steering_notes": [n.to_dict() for n in self._steering_notes],
-            "failures": [f.to_dict() for f in self._failures],
-            "live_actions": list(self._live_actions),
-        }
-        return json.dumps(payload, ensure_ascii=False)
+        return self._checkpoint_snapshot().encode()
 
     def _persist_checkpoint(self) -> None:
         if not self._stable_scope or not self._persistence_enabled or self.store.path == ":memory:":
@@ -1922,7 +1980,7 @@ class ContextManager:
         persist: bool = True,
     ) -> Literal["new_goal", "steering", "correction"]:
         """Classify and record user intent without letting mid-task steering erase PrimaryGoal."""
-        cleaned = redact_memory_text((text or "").strip(), limit=600)
+        cleaned = redact_memory_text((text or "").strip(), limit=600, scrub=self._memory_scrubber())
         if not cleaned:
             return "steering" if self.active_primary_goal_text else "new_goal"
         sid = self._step_counter if step_id is None else step_id
@@ -1985,9 +2043,10 @@ class ContextManager:
         self._durable_rev += 1
 
     def remember_action(self, line: str, receipt: str) -> None:
-        safe_line = sanitize_memory_text(line, redact_type_lines=self._current_turn_sensitive())
-        safe_line = sanitize_action_for_memory(safe_line)
-        safe_receipt = redact_memory_text(receipt, limit=64)
+        scrub = self._memory_scrubber()
+        safe_line = sanitize_memory_text(line, redact_type_lines=self._current_turn_sensitive(), scrub=scrub)
+        safe_line = sanitize_action_for_memory(safe_line, scrub=scrub)
+        safe_receipt = redact_memory_text(receipt, limit=64, scrub=scrub)
         if not safe_line:
             return
         self._live_actions.append(f"[step {self.step_count}] {safe_line[:120]} -> {safe_receipt[:64]}")
@@ -2010,11 +2069,12 @@ class ContextManager:
         avoid_radius_px: int = 16,
         persist: bool = True,
     ) -> FailureRecord:
+        scrub = self._memory_scrubber()
         rec = FailureRecord(
             step_id=self.step_count,
             verb=verb,
-            raw=sanitize_action_for_memory(raw) or verb,
-            reason=redact_memory_text(reason, limit=80),
+            raw=sanitize_action_for_memory(raw, scrub=scrub) or verb,
+            reason=redact_memory_text(reason, limit=80, scrub=scrub),
             x_norm=x_norm,
             y_norm=y_norm,
             x_px=x_px,
@@ -2135,6 +2195,9 @@ class ContextManager:
             return "actions:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
         return "frames"
 
+    def _memory_scrubber(self) -> Callable[[str], str]:
+        return _redact_secrets
+
     def _record_goal(
         self,
         step_id: int,
@@ -2143,7 +2206,7 @@ class ContextManager:
         audio_wav: bytes | None = None,
         append_text: bool = False,
     ) -> None:
-        cleaned = sanitize_memory_text(user_text.strip())
+        cleaned = sanitize_memory_text(user_text.strip(), scrub=self._memory_scrubber()) if user_text else ""
         if not cleaned and not audio_wav:
             return
         if self._goal is not None and self._goal[0] == step_id:
@@ -2234,7 +2297,7 @@ class ContextManager:
     def append_turn_user_text(self, text: str) -> None:
         """Append late-arriving text (e.g. ASR transcript) onto the current open turn."""
         if self._window_turns and text:
-            safe = sanitize_memory_text(text)
+            safe = sanitize_memory_text(text, scrub=self._memory_scrubber())
             cur = self._window_turns[-1]
             cur.user_text = f"{cur.user_text}\n{safe}" if cur.user_text else safe
             self._record_goal(cur.step_id, user_text=safe, append_text=True)

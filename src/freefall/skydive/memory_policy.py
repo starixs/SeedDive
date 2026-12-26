@@ -11,8 +11,12 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
+import hmac
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import sys
 from typing import Any
 
 from freefall.raixis_auth import _while_shared
@@ -42,6 +46,92 @@ def open_managed_cold_store(
     except sqlite3.DatabaseError:
         _unlink_corrupt_sqlite_files(disk_path)
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
+
+
+def _clear_marker(store: ColdMemoryStore) -> Path:
+    """Identify this owner's managed file, not a replacement at the same path."""
+    path = Path(store.path)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not store._enc_key or path.name != MANAGED_DB_FILENAME:
+        raise OSError("invalid managed memory store")
+    birth = getattr(info, "st_birthtime", 0)
+    identity = f"managed-clear-v1:{info.st_dev}:{info.st_ino}:{birth}".encode("ascii")
+    tag = hmac.digest(store._enc_key, identity, "sha256").hex()
+    return path.with_name(f".{path.name}.clear-{tag}")
+
+
+def _has_clear_marker(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+        raise OSError("unexpected memory clear marker")
+    return True
+
+
+def clear_managed_workspace(store: ColdMemoryStore, *, vacuum: bool, resume: bool = False) -> None:
+    """Keep a content-free, exclusive marker through failures and process restarts."""
+    marker = store._managed_clear_marker
+    if marker is None or marker != _clear_marker(store):
+        raise OSError("managed store replaced during clear")
+    # Distinguish an interrupted clear from one still running in a different
+    # session. Never block the new client or create a second deletion request
+    # if the first writer completed while we were opening its marker.
+    exists = _has_clear_marker(marker)
+    if resume and not exists:
+        # The other owner finished. Recreating the marker would erase
+        # records written after that successful clear.
+        return
+    store._managed_clear_recorded = exists
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if not exists:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(marker, flags, 0o600)
+    try:
+        store._managed_clear_recorded = True
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not _has_clear_marker(marker) or not os.path.samestat(os.fstat(fd), marker.lstat()):
+            raise OSError("managed clear already retired")
+        store.purge_scope("", vacuum=vacuum)
+        if sys.platform != "win32":
+            marker.unlink()
+    finally:
+        os.close(fd)
+    if sys.platform == "win32":  # Windows requires the handle to be closed before unlink.
+        marker.unlink(missing_ok=True)
+
+
+def purge_before_hydration(store: ColdMemoryStore, *, session: Any = None, pending: bool = False) -> bool:
+    """A revoked store must be cleared before any workspace can be loaded."""
+    # Once recorded, only the marker on this exact file can authorize
+    # recovery. Another connection may already have completed the clear.
+    if session is not None:
+        pending = bool(getattr(session, "_pending_fastbrain_purge", False)) and not getattr(
+            session, "_fastbrain_clear_recorded", False
+        )
+    try:
+        marker = store._managed_clear_marker = _clear_marker(store)
+        resume = _has_clear_marker(marker)
+        if pending or resume:
+            clear_managed_workspace(store, vacuum=False, resume=resume)
+    except Exception:
+        if session is not None:
+            session._fastbrain_clear_recorded = store._managed_clear_recorded
+        with suppress(Exception):
+            store.close()
+        return False
+    if session is not None:
+        session._pending_fastbrain_purge = False
+        session._fastbrain_clear_recorded = False
+    return True
 
 
 @dataclass(frozen=True)
@@ -79,6 +169,20 @@ def resolve_managed_memory_policy(
         bool(getattr(session, "owner", False)) and bool(getattr(session, "memory_on", False)) and bool(data_dir)
     )
     if authorized:
+        # A live -> text transition can outlast the bounded writer drain.
+        # Never read through a second connection while a clear is outstanding.
+        agents = (
+            getattr(session, "live", None),
+            getattr(session, "_qwen_text_agent", None),
+            *getattr(session, "_retiring_live_agents", ()),
+        )
+        if any(
+            getattr(agent, "_managed_disk_db", False)
+            and not getattr(agent, "_writer_closing_store", False)
+            and getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
+            for agent in agents
+        ):
+            return ManagedMemoryPolicy(False, False, ":memory:", False)
         disk_path = Path(data_dir).expanduser() / MANAGED_DB_FILENAME
         return ManagedMemoryPolicy(
             use_disk=True,
@@ -101,6 +205,7 @@ def upgrade_context_to_managed_disk(
     disk_path: Path,
     scope_key: str,
     pending_purge: bool = False,
+    session: Any = None,
 ) -> tuple[ColdMemoryStore, bool]:
     """Safely upgrade a live `:memory:` context onto the encrypted managed SQLite store.
 
@@ -113,11 +218,9 @@ def upgrade_context_to_managed_disk(
     """
     old_store: ColdMemoryStore = context.store
     new_store = open_managed_cold_store(disk_path, encrypt=True, reuse_frames=True)
-    purged = False
-    if pending_purge:
-        with suppress(Exception):
-            new_store.purge_scope("", vacuum=False)
-            purged = True
+    if not purge_before_hydration(new_store, pending=pending_purge, session=session):
+        # Keep RAM and its queue intact, including the current generation.
+        return old_store, False
 
     # Drain any pending writes that captured `old_store` (`:memory:` writes run
     # synchronously on the event loop, never in a worker thread, so draining
@@ -231,4 +334,4 @@ def upgrade_context_to_managed_disk(
     if shutdown_pending:
         context.writes.put_nowait(None)
 
-    return old_store, purged
+    return old_store, pending_purge or new_store._managed_clear_recorded

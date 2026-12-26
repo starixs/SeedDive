@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Iterable
+from functools import lru_cache
 
 MARK = "[redacted]"
 
@@ -50,14 +52,25 @@ def _scrub_url_credentials(match: re.Match[str]) -> str:
     return token[:start] + "://" + MARK + token[at:]
 
 
-_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+def mask_after_prefix(match: re.Match[str]) -> str:
+    """Keep the field name or command prefix and mask its value."""
+    return match[1] + MARK
+
+
+def _mask_scheme(match: re.Match[str]) -> str:
+    return match[1] + " " + MARK
+
+
+# Callables avoid preparing backreference templates on every field, even
+# when the line contains no credentials. The matching rules stay identical.
+_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # Authorization: Bearer <token>, Basic <token>
-    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), r"\1 " + MARK),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme),
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
     (
         re.compile(r"(authorization[\"']?\s*+[:=]\s*+[\"']?" + _AUTH_SCHEMES + r"\s++)[^\s\"',;&}]{6,}", re.I),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Authorization: a scheme not listed above. An unknown scheme cannot be
     # told apart from the token, so nothing of the value survives (checking
@@ -68,7 +81,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(?!\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # ?key=... &api_key=... &access_token=..., and the signature of a signed
     # URL (?sig=... in Azure SAS, X-Amz-Signature / X-Goog-Signature): anyone
@@ -81,7 +94,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"[^&\s\"'<>]+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Cookie / Set-Cookie headers and JSON/Python dict entries (values often hold spaces/semicolons).
     (
@@ -89,7 +102,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(\b(?:set[_-]?cookie|cookie)[\"']?\s*+[:=]\s*+[\"']?)[^\r\n\"'}]+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # api-key: ..., x-api-key=..., "api_key": "...", 'refresh_token': '...', Authorization: <raw token>
     (
@@ -99,7 +112,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Signature=... outside a query (AWS SigV4 "Authorization: ... Signature=<hex>"
     # quoted in a message), and Azure connection-string secrets: AccountKey=,
@@ -110,7 +123,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)[\"']?\s*+=\s*+[\"']?)[^\s\"',;&}]{6,}",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
@@ -148,21 +161,72 @@ def remember_env(name: str) -> None:
         _extra_envs.add(name)
 
 
-def _secret_env_names() -> set[str]:
+# On POSIX the native string and byte views are synchronized. Do not use
+# the byte view after a caller has replaced os.environ with a custom mapping.
+def _native_environment_views() -> (
+    tuple[weakref.ReferenceType[Iterable[str]], weakref.ReferenceType[Iterable[bytes]]] | None
+):
+    binary = getattr(os, "environb", None)
+    if binary is None:
+        return None
+    try:
+        return weakref.ref(os.environ), weakref.ref(binary)
+    except TypeError:
+        return None
+
+
+_native_views = _native_environment_views()
+
+
+@lru_cache(maxsize=1)
+def _credential_names(
+    names: tuple[str | bytes, ...], registered: frozenset[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Only classify names. A rename or a new custom registration invalidates the match."""
+    if os.name == "nt":
+        registered = frozenset(n.upper() for n in registered)
+    keys, proxies = [], []
+    for key in names:
+        name = os.fsdecode(key) if isinstance(key, bytes) else key
+        upper = name.upper()
+        if name in registered or upper.endswith(_SECRET_SUFFIXES):
+            keys.append(name)
+        if upper.endswith("_PROXY"):
+            proxies.append(name)
+    return tuple(keys), tuple(proxies)
+
+
+def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     from .config import DEFAULT_KEY_ENVS
 
-    names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
-    names |= {k for k in os.environ if k.upper().endswith(_SECRET_SUFFIXES)}
-    return names
+    registered = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
+    # Compare raw names on Unix, decoding only when the set of names
+    # changes. Values still come from the current string environment.
+    binary = getattr(os, "environb", None)
+    names: tuple[str | bytes, ...]
+    if _native_views and _native_views[0]() is os.environ and _native_views[1]() is binary and binary is not None:
+        # CPython's native POSIX views share one dict. Snapshot its keys
+        # directly in C when available, avoiding a Python generator yield
+        # per variable per field group. No raw values enter the name cache.
+        data = getattr(binary, "_data", None)
+        names = tuple(data) if data is getattr(os.environ, "_data", None) and type(data) is dict else tuple(binary)
+    else:
+        names = tuple(os.environ)
+    keys, proxies = _credential_names(names, frozenset(registered))
+    # A key or URL can rotate without any change to its name. The cache
+    # must never retain its value, even between writes in the same frame.
+    values = {os.environ.get(name, "") for name in keys}
+    if proxy_urls is not None:
+        proxy_urls.extend(os.environ.get(name, "") for name in proxies)
+    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
+    values |= {value.strip() for value in values}
+    values |= {value.strip(_PASTE_EDGES) for value in values}
+    return {v for v in values if len(v) >= _MIN_SECRET_LEN}
 
 
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
-    values = {os.environ.get(n, "") for n in _secret_env_names()}
-    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
-    values |= {value.strip() for value in values}
-    values |= {value.strip(_PASTE_EDGES) for value in values}
-    return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
+    return sorted(_environment_values(), key=len, reverse=True)
 
 
 def proxy_passwords() -> list[str]:
@@ -170,21 +234,30 @@ def proxy_passwords() -> list[str]:
     else the macOS system setting), raw and percent-decoded, so an error that
     quotes one outside a URL is still scrubbed."""
     import urllib.request
-    from urllib.parse import unquote, urlsplit
 
     try:
         proxies = urllib.request.getproxies()
     except Exception:
         return []
+    return sorted(_proxy_passwords_from(proxies.values()))
+
+
+def _proxy_passwords_from(urls: Iterable[str]) -> set[str]:
+    from urllib.parse import unquote, urlsplit
+
     out: set[str] = set()
-    for url in proxies.values():
+    for url in urls:
+        # Userinfo requires a literal @. Avoid parsing or caching a whole
+        # NO_PROXY list and ordinary hosts on each frame.
+        if "@" not in url:
+            continue
         try:
             password = urlsplit(url if "://" in url else f"//{url}").password
         except ValueError:
             continue
         if password:
             out |= {password, unquote(password)}
-    return sorted(out)
+    return out
 
 
 def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
@@ -195,7 +268,9 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     return batch_redactor(extra)(text)
 
 
-def batch_redactor(extra: tuple[str, ...] | list[str] = ()) -> Callable[[str], str]:
+def batch_redactor(
+    extra: tuple[str, ...] | list[str] = (), *, proxy_snapshot: tuple[str, ...] | None = None
+) -> Callable[[str], str]:
     """Take one environment/proxy snapshot for a synchronous group of related fields.
 
     Keep the returned function local to one operation. New turns and concurrent
@@ -203,10 +278,18 @@ def batch_redactor(extra: tuple[str, ...] | list[str] = ()) -> Callable[[str], s
     """
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
-    candidates = (*proxy_passwords(), *extra)
-    values = sorted(
-        {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
-    )
+    if proxy_snapshot is None:
+        secrets = _environment_values()
+        proxies = proxy_passwords()
+    else:
+        # Live producers already sampled OS proxy settings off the event
+        # loop. Read the mutable environment once on every call, including
+        # credentials added or rotated since that sample.
+        urls: list[str] = []
+        secrets = _environment_values(urls)
+        proxies = [*proxy_snapshot, *_proxy_passwords_from(urls)]
+    secrets.update(v for v in (*proxies, *extra) if v and len(v) >= _MIN_SECRET_LEN)
+    values = sorted(secrets, key=len, reverse=True)
 
     def scrub(text: str) -> str:
         text = text[:MAX_SCAN]

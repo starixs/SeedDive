@@ -642,6 +642,7 @@ class Session:
         self.desktop_memory = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
+        self._fastbrain_clear_recorded = False
         self._retiring_live_agents: set = set()
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
@@ -2066,6 +2067,7 @@ class Session:
         from pathlib import Path
 
         db_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
+        self._fastbrain_clear_recorded = False
         if not db_path.exists() or db_path.is_symlink():
             self._pending_fastbrain_purge = False
             return
@@ -2096,23 +2098,22 @@ class Session:
             log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
             return
 
+        # Row deletion is committed. A delayed space-reclamation failure
+        # cannot authorize deletion of later writes or clear a newer request.
+        self._pending_fastbrain_purge = False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
                 _vacuum_disk()
-                self._pending_fastbrain_purge = False
             except Exception as exc:
-                self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
             return
 
         async def _bg_vacuum() -> None:
             try:
                 await asyncio.to_thread(_vacuum_disk)
-                self._pending_fastbrain_purge = False
             except Exception as exc:
-                self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
 
         task = loop.create_task(_bg_vacuum(), name="fastbrain-db-vacuum")
@@ -4459,6 +4460,10 @@ class Session:
                         CLOSE_DRAIN_WRITES_TIMEOUT_S,
                     )
                     break
+                # gather can complete synchronously for already-finished
+                # tasks. Their scheduled discard callbacks cannot run while
+                # this loop spins. Retire only the batch we actually drained.
+                self._live_writes.difference_update(pending)
 
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
