@@ -407,6 +407,41 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(poster.log.isEmpty)
     }
 
+    @Test("A matching token is spent on the first attempt, even on an early return",
+          arguments: ["evicted", "readonly", "mode", "wait", "differentFolder", "otherWait"])
+    func noReplayAfterEarlyCompletion(kind: String) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "立即支付")) }
+        let request = try await send([
+            "cmd_id": "issue", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        let token = try #require(request.observed["confirm_token"])
+        var attempt: [String: JSONValue] = [
+            "cmd_id": "attempt", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 1, "confirm_token": .string(token),
+        ]
+        switch kind {
+        case "evicted": attempt["frame_seq"] = 99
+        case "readonly": attempt["readonly_mode"] = true
+        case "mode": attempt["mode"] = "background"
+        case "differentFolder": attempt["open_folder"] = .object(["table": "dir_other", "n": 1])
+        default:
+            attempt["line"] = "wait 10"
+            if kind == "otherWait" { attempt.removeValue(forKey: "confirm_token") }
+        }
+        let first = try await send(attempt, to: s)
+        #expect(first.ok == (kind == "otherWait"))
+        #expect(poster.log.isEmpty)
+        let replay = try await send([
+            "cmd_id": "replay", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 2, "confirm_token": .string(token),
+        ], to: s)
+        #expect(!replay.ok && replay.error == "stale_target")
+        #expect(poster.log.isEmpty)
+    }
+
     @Test("AX timeout recovery revealing a high-risk control refuses confirm_token")
     func timeoutRecoveryRevealingHighRiskControlRefusesToken() async throws {
         let poster = RecordingPoster()

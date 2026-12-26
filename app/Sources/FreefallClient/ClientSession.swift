@@ -397,6 +397,8 @@ public final class ClientSession {
         let mode: InputMode
         let heldKeys: Set<String>
         let line: String
+        let displayID: UInt32?
+        let folder: WireCommand.ElementRef?
         let globalPoint: CGPoint?
         let dropPoint: CGPoint?
         let surface: UUID
@@ -423,6 +425,14 @@ public final class ClientSession {
             default:
                 return false
             }
+        }
+
+        func matchesPoints(_ point: CGPoint?, drop: CGPoint?) -> Bool {
+            guard let point, let globalPoint, hypot(point.x - globalPoint.x, point.y - globalPoint.y) <= 2.5 else {
+                return false
+            }
+            guard let drop, let dropPoint else { return drop == nil && dropPoint == nil }
+            return hypot(drop.x - dropPoint.x, drop.y - dropPoint.y) <= 2.5
         }
     }
     private var _pendingConfirmApproval: PendingConfirmApproval?
@@ -2914,6 +2924,17 @@ public final class ClientSession {
         waitingForDisplay = nil
         let cmd = queue.removeFirst()
         inFlight = cmd
+        // Spend a matching one-shot approval before any veto, fast return
+        // or alternative dispatch path. A wrong token cannot steal it.
+        let preApproved: PendingConfirmApproval? = generationLock.withLock {
+            if let token = cmd.confirm_token {
+                guard let pending = _pendingConfirmApproval, pending.token == token else { return nil }
+                _pendingConfirmApproval = nil
+                return pending
+            }
+            _pendingConfirmApproval = nil
+            return nil
+        }
         overlay?.model.cancelPreview(commandID: cmd.cmd_id)
         busy = true
         events.commandBegan(cmd)
@@ -2952,6 +2973,19 @@ public final class ClientSession {
             if case .rejected(let r)? = parsed?.result { reason = r }
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
+        }
+        if cmd.confirm_token != nil {
+            guard let claimed = preApproved,
+                  cmd.confirm_handoff != true, command.element == nil, cmd.element == nil,
+                  cmd.open_folder == claimed.folder, mapping?.display.id == claimed.displayID,
+                  claimed.heldKeys == Set(backend.held.keys),
+                  claimed.isCurrent(at: clock.now(), mode: backend.mode, surface: surfaceEpoch),
+                  claimed.isClick ? claimed.matchesGesture(command) :
+                    (command == claimed.command && cmd.line == claimed.line) else {
+                finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
         }
         // Fail-closed: never silently fall back to `latest` mapping when a command
         // carries an explicit `frame_seq` that has been evicted from `frames`.
@@ -3202,48 +3236,10 @@ public final class ClientSession {
             let snap = AXTargetSnapshot(role: f.role, title: f.title, dialog: f.context)
             return LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: isReturnSubmit) != nil
         }()
-        let preApproved: PendingConfirmApproval?
-        if let incomingToken = cmd.confirm_token {
-            let claimed: PendingConfirmApproval? = generationLock.withLock {
-                guard let p = _pendingConfirmApproval, p.token == incomingToken else { return nil }
-                _pendingConfirmApproval = nil
-                return p
-            }
-            guard let claimed,
-                  cmd.confirm_handoff != true,
-                  claimed.heldKeys == Set(backend.held.keys),
-                  claimed.isCurrent(at: clock.now(), mode: backend.mode, surface: surface) else {
-                finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
-                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-                return
-            }
-            let commandMatches: Bool
-            if claimed.isClick {
-                if claimed.matchesGesture(command), let p = point, let orig = claimed.globalPoint {
-                    let primaryMatches = hypot(p.x - orig.x, p.y - orig.y) <= 2.5
-                    let dropMatches: Bool
-                    if let d1 = dragDropPoint, let d2 = claimed.dropPoint {
-                        dropMatches = hypot(d1.x - d2.x, d1.y - d2.y) <= 2.5
-                    } else {
-                        dropMatches = (dragDropPoint == nil && claimed.dropPoint == nil)
-                    }
-                    commandMatches = primaryMatches && dropMatches
-                } else {
-                    commandMatches = false
-                }
-            } else {
-                commandMatches = command == claimed.command && cmd.line == claimed.line
-            }
-            guard commandMatches else {
-                finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
-                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-                return
-            }
-            preApproved = claimed
-        } else {
-            // Any new non-token desktop command supersedes a prior unanswered confirmation token.
-            pendingConfirmApproval = nil
-            preApproved = nil
+        if let preApproved, preApproved.isClick, !preApproved.matchesPoints(point, drop: dragDropPoint) {
+            finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
         }
         if checkPatch {
             guard let seq = cmd.frame_seq, let original, original.display == latest?.display, framesHeld == nil,
@@ -3382,6 +3378,8 @@ public final class ClientSession {
                         mode: backend.mode,
                         heldKeys: Set(backend.held.keys),
                         line: cmd.line,
+                        displayID: mapping?.display.id,
+                        folder: cmd.open_folder,
                         globalPoint: point,
                         dropPoint: dragDropPoint,
                         surface: surface,
