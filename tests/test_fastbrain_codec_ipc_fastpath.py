@@ -115,6 +115,144 @@ def test_inspect_skips_interleaved_cruise_unless_already_at_source_size(mac, reg
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "display,scale,region,windows,previous,cruise,inspect",
+    [
+        ((1512, 982), 2, None, None, (2048, 1330), (1088, 704), (2048, 1330)),
+        ((1080, 1920), 1, None, None, (1080, 1920), (640, 1152), (1080, 1920)),
+        ((1920, 1080), 1, None, 1, (1920, 1080), (1152, 640), (1920, 1080)),
+        ((1512, 982), 2, [8, 8, 400, 300], 1, (800, 600), (768, 576), (800, 600)),
+        ((1512, 982), 2, [8, 8, 80, 60], 1, (256, 192), (256, 192), (160, 120)),
+        ((1512, 982), 1.25, [8, 8, 794, 328], 1, (992, 416), (992, 416), (993, 410)),
+        ((1512, 982), 1.5, [8, 8, 1131, 128], 2, (1696, 192), (1696, 192), (1697, 192)),
+        (None, 2, None, None, (2048, 1280), (1088, 672), (2048, 1280)),
+    ],
+)
+def test_inspect_waits_for_snapshot_dimensions(
+    mac, monkeypatch, display, scale, region, windows, previous, cruise, inspect
+):
+    from test_qwen_direct_session import _StubAdapter
+
+    mac.capabilities.add("frame.inspect")
+    if display:
+        mac.displays[1] = {"origin": [0, 0], "width_pt": display[0], "height_pt": display[1], "scale": scale}
+    if windows:
+        mac.capture_mode, mac.target_app = "app", "FixtureApp"
+    meta = dict(meta_received=True, display=1, scale=scale, region=region, windows=windows)
+
+    def push(size):
+        return mac.ring.push(Frame(b"", *size, t=1.0, meta=meta.copy()))
+
+    async def reply(kind, **data):
+        assert kind == "frame.request" and data == {"max_edge": 2048}
+        push(cruise)
+        push(inspect)
+
+    async def run():
+        agent = qwen_direct.QwenDirectLiveAgent(mac, adapter=_StubAdapter([]), db_path=":memory:")
+        monkeypatch.setattr(mac, "emit", reply)
+        try:
+            frame = await agent._request_inspect_frame(push(previous))
+            assert frame is not None and frame.seq == 3
+            assert (frame.width, frame.height) == inspect
+            assert agent._last_hires_status == "ok"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["queued", "late_metadata", "other_surface", "no_layout"])
+def test_inspect_selects_a_new_snapshot_from_the_requested_surface(mac, monkeypatch, phase):
+    from test_qwen_direct_session import _StubAdapter
+
+    mac.capabilities.add("frame.inspect")
+    mac.capture_mode, mac.target_app = "app", "FixtureApp"
+    meta = dict(meta_received=True, display=1, scale=2, region=[8, 8, 400, 300], windows=1)
+
+    def push(size=(800, 600), display=1):
+        return mac.ring.push(Frame(b"", *size, t=1.0, meta=dict(meta, display=display)))
+
+    async def run():
+        agent = qwen_direct.QwenDirectLiveAgent(mac, adapter=_StubAdapter([]), db_path=":memory:")
+        if phase == "no_layout":
+            meta.pop("region")
+        previous = push()
+
+        def report():
+            if phase == "late_metadata":
+                previous.meta.update(meta)
+                mac.ring.notify()
+                push((768, 576))
+            elif phase in {"other_surface", "no_layout"}:
+                push(display=2)
+            if phase != "queued":
+                push()
+
+        async def request(*args, **kwargs):
+            asyncio.get_running_loop().call_soon(report)
+
+        monkeypatch.setattr(mac, "emit", request)
+        if phase == "queued":
+            push()  # Already buffered before this request, no later images.
+            monkeypatch.setattr(qwen_direct, "INSPECT_FRAME_WAIT_S", 0)
+        elif phase == "late_metadata":
+            previous.meta.clear()  # JPEG precedes frame.meta on the wire.
+        try:
+            frame = await agent._request_inspect_frame(previous)
+            if phase == "queued":
+                assert frame is None and agent._last_hires_status == "timeout"
+            else:
+                assert frame is not None and frame.seq == 3
+                assert agent._last_hires_status == "ok"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["hold", "scope"])
+def test_inspect_rechecks_authority_before_resizing_the_reply(mac, monkeypatch, change):
+    from test_qwen_direct_session import _StubAdapter
+
+    mac.capabilities.add("frame.inspect")
+    scaled = []
+
+    def record(*args, **kwargs):
+        scaled.append(kwargs["tier"])
+        return scale_frame(*args, **kwargs)
+
+    def show(seq, size):
+        mac.media(packet(seq, size))
+        mac.ring.newest().meta.update(meta_received=True, display=1, scale=2)
+        mac.ring.notify()
+
+    async def send(raw):
+        if json.loads(raw)["type"] == "frame.request":
+            show(2, (2048, 1280))
+            if change == "hold":
+                mac.note_frames_held("paused")
+            else:
+                mac.display = 2
+
+    async def run():
+        mac.ws.send.side_effect = send
+        monkeypatch.setattr(qwen_direct, "scale_frame", record)
+        adapter = _StubAdapter(["inspect\n", "done ok\n"])
+        agent = mac.live = qwen_direct.QwenDirectLiveAgent(mac, adapter=adapter, db_path=":memory:")
+        await agent.start()
+        try:
+            show(1, (1280, 800))
+            await agent._run_utterance(None, "查看右上角的图标", text_input=True)
+            assert agent.stats["last_error"] == ("frame_held" if change == "hold" else "scope_changed")
+            assert len(adapter.turn_texts) == 1
+            assert "inspect" not in scaled
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_aligned_cruise_after_inspect_preserves_the_same_surface_only(mac):
     mac.media(packet(1, (2048, 1330)))
     mac.ring.newest().meta.update(meta_received=True, scale=2)
