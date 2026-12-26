@@ -2159,10 +2159,12 @@ pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    // DPAPI requires a valid input pointer even when cbData is zero.
+    let mut empty = 0u8;
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plain.len()).map_err(|_| "DPAPI 数据过大".to_string())?,
         pbData: if plain.is_empty() {
-            std::ptr::null_mut()
+            &raw mut empty
         } else {
             plain.as_ptr() as *mut u8
         },
