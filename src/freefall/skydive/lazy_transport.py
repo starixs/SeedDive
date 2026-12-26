@@ -318,10 +318,14 @@ class LazyTransport:
             was_connected = getattr(self._adapter, "_ws", None) is not None
             warmup, self._warmup = self._warmup, None
             if warmup is not None:
-                same_turn = (warmup.epoch, warmup.utterance_id) == t.key
-                if same_turn:
-                    await warmup.task
-                elif not warmup.task.done():
+                # QwenDuplex calls prewarm(wire_epoch, uid) before bumping wire_epoch += 1
+                # on the same utterance's first send()/stream(). Treat an uncancelled
+                # prewarm for the same utterance_id within that +1 handoff as the same turn
+                # so a terminal refusal (e.g. 401/402/403) fails fast without double-dialing.
+                same_turn = (
+                    warmup.utterance_id == t.key[1] and warmup.epoch > self._cancelled and t.key[0] <= warmup.epoch + 1
+                )
+                if same_turn or not warmup.task.done():
                     try:
                         async with asyncio.timeout_at(t.deadline) as cm:
                             await asyncio.shield(warmup.task)
@@ -330,6 +334,8 @@ class LazyTransport:
                             warmup.task.cancel("superseded_timeout")
                             await asyncio.gather(warmup.task, return_exceptions=True)
                             raise TimeoutError("handshake expired") from None
+                        if same_turn:
+                            raise
                         _log.warning(
                             "lazy_transport_stale_prewarm_ignored warmup_key=%s turn_key=%s exc_type=TimeoutError",
                             (warmup.epoch, warmup.utterance_id),
@@ -343,6 +349,8 @@ class LazyTransport:
                             raise
                         self._check(t)
                     except Exception as exc:
+                        if same_turn:
+                            raise
                         _log.warning(
                             "lazy_transport_stale_prewarm_ignored warmup_key=%s turn_key=%s exc_type=%s",
                             (warmup.epoch, warmup.utterance_id),
