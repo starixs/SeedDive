@@ -486,7 +486,8 @@ def test_update_ignores_test_feed_and_keys_in_official_or_app_mode(monkeypatch, 
         ("http://evil.example.com/notes", False),
         ("https://evil.example.com/notes", False),
         ("https://github.com.evil.com/notes", False),
-        ("https://user:pass@github.com/starixs/StarDive", False),
+        # Add synthetic URL credentials to an otherwise approved destination.
+        ("https://github.com/starixs/StarDive".replace("://", "://user:pass@"), False),
     ],
 )
 def test_update_parse_manifest_validates_notes_url(notes_url, valid):
@@ -668,8 +669,12 @@ def test_raixis_cross_process_refresh_lock_serializes_concurrent_processes(tmp_p
             "print(tok)"
         )
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
-        p1 = subprocess.Popen([sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        p2 = subprocess.Popen([sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+        )
         out1, err1 = p1.communicate(timeout=15)
         out2, err2 = p2.communicate(timeout=15)
         assert p1.returncode == 0, err1
@@ -994,6 +999,7 @@ def test_qwen_duplex_send_waits_for_draining_and_catches_audio_gate_error(monkey
     async def run():
         s = Session(Config(provider="fake", decider="fake"))
         try:
+
             async def fake_emit(kind, **data):
                 emitted.append((kind, data))
 
@@ -1117,6 +1123,7 @@ def test_keychain_non_44_raises_and_qwen_direct_degrades_cleanly_to_memory_only(
 
     # Non-44 (e.g. rc=36 locked, rc=128 denied, rc=None timeout) raises KeychainUnavailableError, never writes file.
     for rc in (36, 128, None):
+
         def _runner(argv, *, _rc=rc, **kwargs):
             if _rc is None:
                 raise subprocess.TimeoutExpired(argv, 10)
@@ -1278,4 +1285,3 @@ def test_qwen_direct_local_fast_lane_retires_via_duplex_not_raw_clear():
             s.tasks.close()
 
     asyncio.run(run())
-

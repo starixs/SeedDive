@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
-from ..platforms import PLATFORM_NAMES, local_platform, resolve_platform
+from ..platforms import local_platform, resolve_platform
 from ..types import Frame
 
 # Sequences in a user's note that could pass for prompt structure: code fences,

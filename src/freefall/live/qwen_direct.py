@@ -2236,9 +2236,10 @@ class QwenDirectLiveAgent:
             self.stats["last_error"] = step.error or "denied"
             if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
                 denied_msg = _failure_reply_message(step.error)
-            elif (
-                any(isinstance(r, str) and "denied" in r.lower() for r in results)
-                or step.error in ("denied", "readonly_mode", "skipped:readonly_mode")
+            elif any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
+                "denied",
+                "readonly_mode",
+                "skipped:readonly_mode",
             ):
                 denied_msg = (
                     _failure_reply_message("readonly_mode")

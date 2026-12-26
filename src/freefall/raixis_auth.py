@@ -900,10 +900,7 @@ def _refresh_locked(
         reloaded = cred_store.load()
         if (
             reloaded is not None
-            and (
-                reloaded.refresh_token != session.refresh_token
-                or reloaded.access_token != session.access_token
-            )
+            and (reloaded.refresh_token != session.refresh_token or reloaded.access_token != session.access_token)
             and (failed_access_token is None or reloaded.access_token != failed_access_token)
             and not reloaded.is_expired(now=now, skew_s=skew_s)
         ):

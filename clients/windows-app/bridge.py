@@ -2471,7 +2471,7 @@ def validate_feedback_qr_url(raw):
     if port not in (None, 443):
         return None
     host_raw = parsed.hostname
-    netloc_host = (parsed.netloc.split(":", 1)[0] if parsed.netloc else "")
+    netloc_host = parsed.netloc.split(":", 1)[0] if parsed.netloc else ""
     if not host_raw or "%" in netloc_host:
         return None
     stripped = host_raw[:-1] if host_raw.endswith(".") else host_raw
@@ -2480,7 +2480,10 @@ def validate_feedback_qr_url(raw):
     host = stripped.lower()
     labels = host.split(".")
     if not labels or any(
-        not lb or lb.startswith("-") or lb.endswith("-") or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
+        not lb
+        or lb.startswith("-")
+        or lb.endswith("-")
+        or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
         for lb in labels
     ):
         return None

@@ -417,7 +417,11 @@ def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
         await drive(s, ws, sent, lambda ev: ev["type"] == "task.updated" and ev["data"]["state"] in ("done", "stopped"))
         # A gated action in background mode for a target-bound client: confirm.request, then denial.
         # (Deleting asks; holding keys no longer does.)
-        s.mode, s.modes, s.target_app = ExecutionMode.BACKGROUND, {ExecutionMode.DRIVE, ExecutionMode.BACKGROUND}, "FixtureApp"
+        s.mode, s.modes, s.target_app = (
+            ExecutionMode.BACKGROUND,
+            {ExecutionMode.DRIVE, ExecutionMode.BACKGROUND},
+            "FixtureApp",
+        )
         used.append(confirmed_combo(s))
         work = asyncio.create_task(s.call("act", lines=[used[-1]]))
         await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")

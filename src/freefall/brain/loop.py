@@ -831,8 +831,7 @@ class Brain:
                 else:
                     why = "in Private mode system shortcuts and screenshots are not sent"
                 self.feedback.append(
-                    f"{cmd.as_written} refused: {why}. Work inside the shared app. "
-                    "The rest of that turn was skipped."
+                    f"{cmd.as_written} refused: {why}. Work inside the shared app. The rest of that turn was skipped."
                 )
                 self.print(f"  REFUSED {cmd.raw}: private mode")
                 self._log("private_refused", line=cmd.raw)
@@ -1189,9 +1188,7 @@ class Brain:
         The move back and release still run after a stop."""
         return not self._releasing and (self.killswitch.stopped or self.interrupted.is_set() or self._out_of_time())
 
-    def _restore_gate_state(
-        self, held: set[str] | None = None, line_before: tuple[str, bool] | None = None
-    ) -> None:
+    def _restore_gate_state(self, held: set[str] | None = None, line_before: tuple[str, bool] | None = None) -> None:
         if held is not None and held != self.gate.held:
             # finalize counted a hold (or a release) that never reached the OS.
             self.gate.held.clear()

@@ -351,7 +351,11 @@ def check_frame_roi_mutation(
             )
         # Honor caller-supplied non-default mean_diff_threshold as a sensitivity multiplier.
         scale = 1.0
-        if mean_diff_threshold > 0 and abs(float(mean_diff_threshold) - 22.0) > 1e-6 and abs(float(mean_diff_threshold) - 28.0) > 1e-6:
+        if (
+            mean_diff_threshold > 0
+            and abs(float(mean_diff_threshold) - 22.0) > 1e-6
+            and abs(float(mean_diff_threshold) - 28.0) > 1e-6
+        ):
             scale = max(0.5, min(3.0, float(mean_diff_threshold) / 22.0))
         return check_tile_grid_roi_mutation(
             gb,
