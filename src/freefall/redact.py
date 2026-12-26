@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 MARK = "[redacted]"
 
@@ -135,21 +135,30 @@ def remember_env(name: str) -> None:
         _extra_envs.add(name)
 
 
-def _secret_env_names() -> set[str]:
+def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     from .config import DEFAULT_KEY_ENVS
 
     names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
-    names |= {k for k in os.environ if k.upper().endswith(_SECRET_SUFFIXES)}
-    return names
+    if os.name == "nt":
+        names = {n.upper() for n in names}
+    values = set()
+    for name in os.environ:
+        upper = name.upper()
+        if name in names or upper.endswith(_SECRET_SUFFIXES):
+            values.add(os.environ.get(name, ""))
+        if proxy_urls is not None and upper.endswith("_PROXY"):
+            # Include all casings, even when another variable overrides one
+            # for routing. Either spelling may have appeared in an error.
+            proxy_urls.append(os.environ.get(name, ""))
+    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
+    values |= {value.strip() for value in values}
+    values |= {value.strip(_PASTE_EDGES) for value in values}
+    return {v for v in values if len(v) >= _MIN_SECRET_LEN}
 
 
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
-    values = {os.environ.get(n, "") for n in _secret_env_names()}
-    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
-    values |= {value.strip() for value in values}
-    values |= {value.strip(_PASTE_EDGES) for value in values}
-    return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
+    return sorted(_environment_values(), key=len, reverse=True)
 
 
 def proxy_passwords() -> list[str]:
@@ -157,21 +166,26 @@ def proxy_passwords() -> list[str]:
     else the macOS system setting), raw and percent-decoded, so an error that
     quotes one outside a URL is still scrubbed."""
     import urllib.request
-    from urllib.parse import unquote, urlsplit
 
     try:
         proxies = urllib.request.getproxies()
     except Exception:
         return []
+    return sorted(_proxy_passwords_from(proxies.values()))
+
+
+def _proxy_passwords_from(urls: Iterable[str]) -> set[str]:
+    from urllib.parse import unquote, urlsplit
+
     out: set[str] = set()
-    for url in proxies.values():
+    for url in urls:
         try:
             password = urlsplit(url if "://" in url else f"//{url}").password
         except ValueError:
             continue
         if password:
             out |= {password, unquote(password)}
-    return sorted(out)
+    return out
 
 
 def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
@@ -182,7 +196,9 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     return batch_redactor(extra)(text)
 
 
-def batch_redactor(extra: tuple[str, ...] | list[str] = ()) -> Callable[[str], str]:
+def batch_redactor(
+    extra: tuple[str, ...] | list[str] = (), *, proxy_snapshot: tuple[str, ...] | None = None
+) -> Callable[[str], str]:
     """Take one environment/proxy snapshot for a synchronous group of related fields.
 
     Keep the returned function local to one operation. New turns and concurrent
@@ -190,10 +206,18 @@ def batch_redactor(extra: tuple[str, ...] | list[str] = ()) -> Callable[[str], s
     """
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
-    candidates = (*proxy_passwords(), *extra)
-    values = sorted(
-        {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
-    )
+    if proxy_snapshot is None:
+        secrets = _environment_values()
+        proxies = proxy_passwords()
+    else:
+        # Live producers already sampled OS proxy settings off the event
+        # loop. Read the mutable environment once on every call, including
+        # credentials added or rotated since that sample.
+        urls: list[str] = []
+        secrets = _environment_values(urls)
+        proxies = [*proxy_snapshot, *_proxy_passwords_from(urls)]
+    secrets.update(v for v in (*proxies, *extra) if v and len(v) >= _MIN_SECRET_LEN)
+    values = sorted(secrets, key=len, reverse=True)
 
     def scrub(text: str) -> str:
         text = text[:MAX_SCAN]

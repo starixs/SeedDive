@@ -1,0 +1,153 @@
+"""Control the slow path directly. The 25-frame wall-clock contract remains a separate test."""
+
+import asyncio
+import threading
+import urllib.request
+
+from freefall.config import Config
+from freefall.server.session import Session
+from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS, _table_counts
+
+
+def _agent(tmp_path):
+    ws = _RecordingWS()
+    session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+    session.owner = True
+    session.memory = "offline"
+    session.platform = "macos"
+    session.live = _new_hosted_agent(session)
+    return session.live
+
+
+def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    loop_thread = threading.get_ident()
+    lookups = []
+    active = False
+    password = "synthetic-proxy-pass"
+
+    def settings():
+        lookups.append((threading.get_ident() == loop_thread, active))
+        return {"https": "http://demo:" + password + "@localhost:8000"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", settings)
+
+    async def run():
+        nonlocal active
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+            for i in range(25):
+                active = True
+                turn = ctx.start_turn(user_text=f"step {i} {password}", frame=None)
+                ctx.queue_turn(turn, f"click {i} 10", "ok")
+                ctx.queue_note(f"step {i} {password}")
+                active = False
+                assert password not in turn.user_text
+                assert password not in ctx._live_notes
+                await asyncio.sleep(0)
+            await ctx.writes.join()
+            assert agent.stats["write_failures"] == 0
+            assert ctx.compactions >= 2
+            assert lookups.count((True, True)) == 0
+            assert any(not on_loop for on_loop, _ in lookups)
+        finally:
+            await agent.close()
+        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["history_items"] == 25
+
+    asyncio.run(run())
+
+
+def test_live_redaction_refreshes_credentials_and_keeps_producer_and_writer_independent(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    os_password = "system-pass-alpha"
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://demo:" + os_password + "@localhost"})
+
+    async def run():
+        nonlocal os_password
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+            # Rotation in the same task, without yielding or changing the number of env names.
+            for index, suffix in enumerate(["alpha", "beta"], 1):
+                api_value = "fixture-rotating-" + suffix
+                raw = "fixture/" + suffix
+                encoded = raw.replace("/", "%2F")
+                monkeypatch.setenv("TEST_WRITE_API_KEY", " '" + api_value + "' ")
+                monkeypatch.setenv("https_proxy", "http://demo:" + encoded + "@localhost")
+                text = f"fixture {os_password} {api_value} {raw} {encoded}"
+                ctx.queue_goal(text, "active")
+                rec = ctx.start_turn(user_text=text, frame=None)
+                ctx.queue_turn(rec, text, text)
+                ctx.queue_note(text)
+                ctx.remember_action(text, text)
+                ctx.queue_failure("click", text, text)
+                state = [rec.user_text, rec.assistant_text, rec.receipt, ctx._live_notes, ctx.checkpoint_payload()]
+                for secret in (api_value, raw, encoded, os_password):
+                    assert all(secret not in field for field in state)
+                assert all("[redacted]" in field for field in state)
+                assert rec.step_id == index
+
+            monkeypatch.delenv("TEST_WRITE_API_KEY")
+            monkeypatch.delenv("https_proxy")
+            safe = "fixture-rotating-beta"
+            assert ctx._memory_scrubber()(safe) == safe
+            os_password = "system-pass-next"
+            await agent._prepare_memory_redaction()
+            ctx.queue_note(os_password)
+            assert os_password not in ctx._live_notes
+
+            # A write already queued must also honor a secret registered before
+            # persistence, independently of the producer's earlier snapshot.
+            fresh = "newly-configured-secret"
+            rec = ctx.start_turn(user_text=fresh, frame=None)
+            ctx.queue_turn(rec, "click 5 6", "ok")
+            monkeypatch.setenv("TEST_WRITE_API_KEY", fresh)
+            await ctx.writes.join()
+            assert agent.stats["write_failures"] == 0
+            history = ctx.store.list_history(prefix=ctx._prefix)
+            assert len(history) == 3
+            assert fresh not in str(history)
+        finally:
+            await agent.close()
+        assert ctx._proxy_snapshot is None
+
+    asyncio.run(run())
+
+
+def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop_thread = threading.get_ident()
+
+        def blocked_settings():
+            if threading.get_ident() == loop_thread:
+                raise AssertionError("OS proxy lookup must run off the event loop")
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(5)
+            return {"https": "http://demo:discard-this-fixture@localhost"}
+
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(urllib.request, "getproxies", blocked_settings)
+                task = asyncio.create_task(agent._prepare_memory_redaction())
+                try:
+                    async with asyncio.timeout(5):
+                        await entered.wait()
+                    agent.context.revoke_all(writer_active=True)
+                finally:
+                    release.set()
+                    await task
+                assert agent.context._proxy_snapshot is None
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
