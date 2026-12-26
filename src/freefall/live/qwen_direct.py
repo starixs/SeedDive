@@ -1367,7 +1367,6 @@ class QwenDirectLiveAgent:
             pending_writes.add(writer)
             writer.add_done_callback(pending_writes.discard)
         self._closed = True
-        self.context._proxy_snapshot = None
         stopping = self.cancel_tools()
         if self._revoke_close_task is not None and not self._revoke_close_task.done():
             stopping.append(self._revoke_close_task)
@@ -1380,6 +1379,10 @@ class QwenDirectLiveAgent:
         finally:
             # The last turn can still queue a history item in its cancellation
             # handler. Retire the writer after it, even if live.stop was cancelled.
+            # It needs the prepared OS settings until then. The RAM writer
+            # also uses them for its backlog. A revoke still clears immediately.
+            if writer is None or writer.done() or self.context.store.path != ":memory:":
+                self.context._proxy_snapshot = None
             if writer is None:
                 self.context.store.close()  # open failed before the writer started
             elif not writer.done() and self._retiring_writer is not writer:
@@ -1506,6 +1509,7 @@ class QwenDirectLiveAgent:
                     await asyncio.sleep(0)
         finally:
             self._writer_closing_store = True
+            self.context._proxy_snapshot = None
             store = self.context.store
             if store.path == ":memory:":
                 store.close()

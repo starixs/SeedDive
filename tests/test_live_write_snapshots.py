@@ -178,3 +178,54 @@ def test_queued_checkpoint_uses_fresh_settings_and_a_stable_snapshot(tmp_path, m
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("memory_only", [False, True])
+def test_shutdown_does_not_reenter_proxy_discovery_on_the_live_loop(tmp_path, monkeypatch, memory_only):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    owner = threading.get_ident()
+    calls = []
+    password = "synthetic-last-reply"
+
+    def settings():
+        calls.append(threading.get_ident() == owner)
+        return {"https": "http://demo:" + password + "@localhost"}
+
+    async def run():
+        if memory_only:
+            ws = _RecordingWS()
+            s = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+            s.owner, s.platform = True, "macos"
+            agent = s.live = _new_hosted_agent(s)
+        else:
+            agent = _agent(tmp_path)
+        monkeypatch.setattr(urllib.request, "getproxies", settings)
+        await agent.start()
+        ctx = agent.context
+        assert calls and not any(calls)
+        calls.clear()
+        # Last turn cleanup and the backlog run after stop_stream marks
+        # the agent closed. The writer can still have many pending records.
+        started = asyncio.Event()
+
+        async def last_turn():
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                ctx.queue_goal("last task " + password, "active")
+
+        agent._active_turn = asyncio.create_task(last_turn())
+        await started.wait()
+        for i in range(25):
+            turn = ctx.start_turn(user_text=f"step {i} {password}", frame=None)
+            ctx.queue_turn(turn, "click 20 20", "ok")
+            ctx.queue_note(f"status {i}")
+        await agent.close()
+        assert agent._active_turn.cancelled()
+        assert not any(calls), f"{sum(calls)} OS lookups on shutdown"
+        assert not agent.stats["write_failures"] and ctx.writes.empty()
+        assert ctx._proxy_snapshot is None
+        assert password not in ctx.active_primary_goal_text and "[redacted]" in ctx.active_primary_goal_text
+
+    asyncio.run(run())
