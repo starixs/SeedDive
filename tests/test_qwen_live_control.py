@@ -61,7 +61,7 @@ class Client:
 
 
 @pytest.mark.parametrize("outcome", ["success", "refused", "missing", "takeover", "frozen"])
-def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
+def test_live_input_requires_ack_and_replans_on_latest_screen(outcome, tmp_path):
     async def run():
         client = Client(outcome)
         s = client.session
@@ -101,6 +101,9 @@ def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
             if outcome == "success":
                 assert client.commands == ["click 320 200", 'type "correct"']
                 assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
+            elif outcome == "frozen":
+                assert client.commands == ["click 320 200"] * 2
+                assert client.answers == ["ok"]
             else:
                 assert client.commands == ["click 320 200"]
                 assert "false" not in client.answers
@@ -334,12 +337,12 @@ def test_direct_handshake_failure_closes_socket_and_store(monkeypatch, stage):
     ("outcome", "reason"),
     [
         ("missing", "no_ack"),
-        ("frozen", "effect_unknown"),
+        ("frozen", ""),
         ("refused", "stale_target"),
         ("success", ""),
     ],
 )
-def test_next_spoken_question_gets_the_unconfirmed_result_once(outcome, reason):
+def test_new_spoken_question_does_not_inherit_a_previous_replay_lock(outcome, reason):
     async def run():
         client = Client(outcome)
         s = client.session
@@ -360,9 +363,8 @@ def test_next_spoken_question_gets_the_unconfirmed_result_once(outcome, reason):
             assert client.commands == ["click 320 200"]
             assert "follow-up" in follow and "unexecuted" not in follow
             if reason:
-                assert f"click->{reason}" in follow and "后续指令未执行" in follow
-            else:
-                assert "后续指令未执行" not in follow
+                assert agent.stats["last_error"] == reason
+            assert "后续指令未执行" not in follow
             assert "后续指令未执行" not in other
         finally:
             await agent.close()
@@ -407,7 +409,7 @@ def test_reverted_flash_does_not_establish_a_click_result(delayed_result, tmp_pa
         s = client.session
         agent = s.live = QwenDirectLiveAgent(
             s,
-            adapter=_StubAdapter(["click 500 500\n", "done saved\n"]),
+            adapter=_StubAdapter(["click 500 500\n", "done saved\n" if delayed_result else "ask 是否已保存\n"]),
             heartbeat_s=0.1,
             flywheel_dir=tmp_path,
         )
@@ -430,8 +432,8 @@ def test_reverted_flash_does_not_establish_a_click_result(delayed_result, tmp_pa
             if delayed_result:
                 assert client.answers == ["saved"]
             else:
-                assert "saved" not in client.answers
-                assert agent.stats["last_error"] == "effect_unknown"
+                assert "dispatched_no_visual_change" in agent.adapter.turn_texts[1]
+                assert client.answers == ["是否已保存"]
         finally:
             await agent.close()
         evidence = agent.flywheel.trajectory_path.parent / "frames/evidence_000001.jpg"
@@ -530,7 +532,7 @@ def test_corner_tick_before_dispatch_vetoes_the_stale_click(tmp_path):
     asyncio.run(run())
 
 
-def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_path, monkeypatch):
+def test_unrelated_corner_noise_prompts_inspection_only_in_current_turn(tmp_path, monkeypatch):
     tiers = []
 
     class Adapter(_StubAdapter):
@@ -570,19 +572,10 @@ def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_
             await agent._run_utterance(bytes(640))
             assert client.commands == ["click 320 200"]
             assert observed == [2]
-            assert agent.stats["last_error"] == "effect_unknown"
-            assert "no_visual_change@500,500" in agent._unconfirmed
-            assert "click 320 200" in agent._unknown_lines
-            pending = agent._inspect_next_turn
-            assert pending is not None and pending.focus == (500, 500)
-            assert pending.frame.seq == 1
-            # An unrelated voice turn needs the whole screen and the unconfirmed receipt.
+            assert "dispatched_no_visual_change" in tiers[1][1] and "inspect" in tiers[1][1]
             await agent._run_utterance(bytes(640))
-            assert agent._inspect_next_turn is None
             assert client.commands == ["click 320 200"]
-            assert tiers[0][0] == "cruise"
-            assert tiers[1][0] == "cruise"
-            assert "no_visual_change@500,500" in tiers[1][1]
+            assert tiers[2][0] == "cruise" and "prev_receipt:" not in tiers[2][1]
         finally:
             await agent.close()
 
@@ -1266,7 +1259,9 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
                 assert ("type->field_value_verified" in agent.adapter.turn_texts[-1]) is verified
                 assert ("核对目标输入框" in agent.adapter.turn_texts[-1]) is (not verified)
             else:
-                assert agent.stats["last_error"] == "effect_unknown"
+                assert "type->dispatched_no_visual_change" in agent.adapter.turn_texts[-1]
+                assert "核对目标输入框" in agent.adapter.turn_texts[-1]
+                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
         finally:
             await agent.close()
 
@@ -1554,11 +1549,14 @@ def test_replay_correlates_voice_with_actual_result(tmp_path, outcome, capsys):
     assert "status=verified" not in out
     if outcome == "success":
         assert "status=dispatched evidence_seq=2" in out and "turn_end turn=1 status=done" in out
+    elif outcome == "frozen":
+        assert "receipt turn=1 step=1 status=dispatched" in out
+        assert "evidence_seq=" not in out and "turn_end turn=1 status=done" in out
     elif outcome == "takeover":
         assert "takeover" in out and "turn_end turn=1 status=cancelled" in out
     else:
         assert "turn_end turn=1 status=failed" in out
-        expected = "unknown" if outcome in ("frozen", "missing") else "failed"
+        expected = "unknown" if outcome == "missing" else "failed"
         assert f"receipt turn=1 step=1 status={expected}" in out
 
 
@@ -1823,7 +1821,7 @@ def test_barge_in_streams_directly_without_waiting_for_upstream_asr(without_loca
 
 @pytest.mark.parametrize("text", ["", "嗯。", "改点这里", "停止", "unavailable"])
 @pytest.mark.parametrize("pending", [False, True])
-def test_local_barge_in_holds_unsent_input_and_preserves_receipt(monkeypatch, text, pending):
+def test_local_barge_in_holds_unsent_input_until_a_new_request(monkeypatch, text, pending):
     from freefall.audio import local_speech
     from freefall.live.base import resample_pcm16
     from test_qwen_direct_session import _pcm24k_tone
@@ -1853,7 +1851,7 @@ def test_local_barge_in_holds_unsent_input_and_preserves_receipt(monkeypatch, te
                     yield "click 500 500\ntype wrong\n"
                 else:
                     corrected.set()
-                    # Even an incorrect response cannot repeat an unacknowledged click.
+                    # A new instruction may explicitly request the same click again.
                     yield "click 500 500\n" if pending else "click 250 500\n"
 
         client = Client("takeover" if pending else "missing")
@@ -1900,9 +1898,9 @@ def test_local_barge_in_holds_unsent_input_and_preserves_receipt(monkeypatch, te
                     await agent.turn
                     assert old.cancelled() and len(turns) == 2
                     assert "VOICE BARGE-IN" in turns[1][0] and turns[1][1] == expected
-                    if not pending:
-                        received.append("click 160 200")
+                    received.append("click 320 200" if pending else "click 160 200")
                     assert client.commands == received
+                    assert agent.stats["last_error"] == "no_ack"
                 assert not s.pending and not s.acting
         finally:
             release.set()
@@ -2052,7 +2050,7 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
     asyncio.run(run())
 
 
-def test_correction_evidence_does_not_confirm_the_interrupted_click(without_local_asr):
+def test_correction_starts_a_new_turn_after_an_interrupted_click(without_local_asr):
     from test_qwen_direct_session import _pcm24k_tone
 
     async def run():
@@ -2073,9 +2071,9 @@ def test_correction_evidence_does_not_confirm_the_interrupted_click(without_loca
                 agent.flush_audio()
                 await client.sent.wait()
                 await agent.turn
-                assert old.cancelled() and len(model.turn_texts) == 3
-                assert client.commands == ["click 320 200", "click 160 200"]
-                assert agent.stats["last_error"] == "effect_unknown"
+                assert old.cancelled() and len(model.turn_texts) == 4
+                assert client.commands == ["click 320 200", "click 160 200", "click 320 200"]
+                assert client.answers == ["ok"]
         finally:
             await agent.close()
 

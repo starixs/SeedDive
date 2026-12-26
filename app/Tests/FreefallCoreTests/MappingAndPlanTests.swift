@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import FreefallCore
 
@@ -12,14 +13,19 @@ import Testing
         #expect(w2 == 800 && h2 == 600)
     }
 
-    @Test func cruiseSizeMatchesPythonTileGrid() {
-        for (width, height, scale, w, h) in [
-            (1512, 982, 2, 1088, 704), (1920, 1080, 1, 1152, 640),
-            (2560, 1440, 2, 1152, 640), (1440, 900, 2, 1088, 672),
-            (800, 600, 1, 768, 576), (80, 60, 2, 256, 192),
-        ] {
-            let size = Mapping.alignedFrameSize(widthPt: Double(width), heightPt: Double(height), scale: Double(scale))
-            #expect(size == (w, h))
+    @Test func cruiseSizeMatchesPythonTileGrid() throws {
+        struct GridCase: Decodable {
+            let widthPt, heightPt, scale: Double
+            let width, height: Int
+        }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let file = root.appendingPathComponent("tests/fixtures/tile_grid_parity.json")
+        let cases = try JSONDecoder().decode([GridCase].self, from: Data(contentsOf: file))
+        #expect(cases.count >= 25)
+        for item in cases {
+            let size = Mapping.alignedFrameSize(widthPt: item.widthPt, heightPt: item.heightPt, scale: item.scale)
+            #expect(size == (item.width, item.height), "\(item.widthPt)×\(item.heightPt) @\(item.scale)x")
         }
     }
 

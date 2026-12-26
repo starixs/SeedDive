@@ -18,7 +18,14 @@ from typing import Any, Literal
 
 from PIL import Image
 
-from .vision import TILE_GRID_COLS, TILE_GRID_RGB_BYTES, TILE_GRID_ROWS, frame_tile_grid_rgb
+from .vision import (
+    TILE_GRID_COLS,
+    TILE_GRID_RGB_BYTES,
+    TILE_GRID_ROWS,
+    frame_tile_grid_rgb,
+    matches_capture_sizes,
+    same_surface_geometry,
+)
 
 ROIMode = Literal["pre_click", "post_click"]
 
@@ -372,15 +379,11 @@ def check_frame_roi_mutation(
             )
         aw = int(getattr(frame_after, "width", 0) or 0)
         ah = int(getattr(frame_after, "height", 0) or 0)
-        # Same mapping and aspect ratio, allowing one pixel of capture rounding.
         resampled = (
             (fw, fh) != (aw, ah)
             and min(fw, fh, aw, ah) > 0
-            and abs(fw * ah - aw * fh) <= max(fw, fh, aw, ah)
-            and all(
-                frame_before.meta.get(k) == frame_after.meta.get(k)
-                for k in ("display", "region", "scale", "windows", "hold_generation")
-            )
+            and same_surface_geometry(frame_before, frame_after)
+            and matches_capture_sizes(frame_before, frame_after)
         )
         if resampled and aw * ah > fw * fh:
             # Calibrate for the most diluted icon, independent of frame order.

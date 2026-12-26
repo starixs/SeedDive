@@ -394,7 +394,7 @@ import Testing
     }
 
     @Test func halListenerRemovalFailureRetainsContextAndRetriesOnNextRemoval() {
-        var registeredRefCons: [UnsafeMutableRawPointer] = []
+        var registeredTokens: [AnyObject] = []
         var removeAttempts = 0
         var failFirstRemove = true
         weak var weakBackend: CoreAudioInputBackend?
@@ -403,17 +403,18 @@ import Testing
         autoreleasepool {
             let queue = DispatchQueue(label: "test.hal.listener.retry")
             let backend = CoreAudioInputBackend(
-                addPropertyListener: { _, _, _, refCon in
-                    if let refCon { registeredRefCons.append(refCon) }
-                    return noErr
+                addPropertyListener: { _, _, _, _ in
+                    let token = NSObject()
+                    registeredTokens.append(token)
+                    return (noErr, token)
                 },
-                removePropertyListener: { _, _, _, refCon in
+                removePropertyListener: { _, _, _, token in
                     removeAttempts += 1
                     if failFirstRemove {
                         failFirstRemove = false
                         return kAudioHardwareUnspecifiedError
                     }
-                    if let refCon { registeredRefCons.removeAll { $0 == refCon } }
+                    registeredTokens.removeAll { $0 === token }
                     return noErr
                 },
                 listenerQueue: queue
@@ -427,12 +428,12 @@ import Testing
             )
             #expect(backend.registerHALListener(objectID: AudioObjectID(kAudioObjectSystemObject),
                                                 address: addr, change: .defaultInputChanged, token: 0))
-            // First removal fails: box must stay retained and queued for retry.
+            // First removal fails: listener token must stay retained and queued for retry.
             backend.removeRouteListeners()
-            #expect(removeAttempts == 1 && registeredRefCons.count == 1)
-            // Retry succeeds: HAL registration clears and context releases cleanly.
+            #expect(removeAttempts == 1 && registeredTokens.count == 1)
+            // Retry succeeds: exact same token identity is removed and backend/queue release cleanly.
             backend.removeRouteListeners()
-            #expect(removeAttempts == 2 && registeredRefCons.isEmpty)
+            #expect(removeAttempts == 2 && registeredTokens.isEmpty)
         }
         #expect(weakBackend == nil)
         #expect(weakQueue == nil)

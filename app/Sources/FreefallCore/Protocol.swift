@@ -25,6 +25,8 @@ public enum EventType {
     public static let answerInsert = "answer.insert"
     /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
     public static let drawEvent = "draw.event"
+    /// User interaction or timer callback emitted from an active micro-surface.
+    public static let uiAction = "ui.action"
     // brain -> client
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
@@ -42,6 +44,8 @@ public enum EventType {
     public static let taskUpdated = "task.updated"
     public static let clockReport = "clock.report"
     public static let error = "error"
+    public static let uiSurface = "ui.surface"
+    public static let uiSurfaceClose = "ui.surface.close"
 }
 
 /// `{"type", "id", "session", "ts", "data"}`.
@@ -594,9 +598,14 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var tile_diff_ratio: Double? = nil
     /// Fraction of 32x32 RGB tiles whose max channel delta is >= 12 from the previous emitted frame.
     public var tile_rgb_diff_ratio: Double? = nil
+    /// Sparse lossless 32x32 changed tile summaries: `[tile_idx, changed_px, max_delta, span_w, span_h]`.
+    public var diff_tiles: [[Int]]? = nil
+    /// True when more than 32 tiles changed in this frame (or on initial/resized frame).
+    public var diff_tile_overflow: Bool? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
-                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil) {
+                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
+                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -609,6 +618,8 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.tile_grid = tileGrid
         self.tile_diff_ratio = tileDiffRatio
         self.tile_rgb_diff_ratio = tileRGBDiffRatio
+        self.diff_tiles = diffTiles
+        self.diff_tile_overflow = diffTileOverflow
     }
 }
 
@@ -937,8 +948,60 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     }
 }
 
+public struct UIAction: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var action: String
+    public var epoch: Int?
+    public var context: JSONValue?
+
+    public init(surfaceID: String, action: String, epoch: Int? = nil, context: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.action = action
+        self.epoch = epoch
+        self.context = context
+    }
+}
+
+public struct UISurface: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var op: String          // upsert | patch_data
+    public var placement: String   // island | corner_pill
+    public var lifecycle: String   // ephemeral | pinned
+    public var epoch: Int?
+    public var ttl_ms: Int?
+    public var fallback_text: String
+    public var components: [JSONValue]?
+    public var data: JSONValue?
+
+    public init(surfaceID: String, op: String = "upsert", placement: String, lifecycle: String,
+                epoch: Int? = nil, ttlMs: Int? = nil, fallbackText: String,
+                components: [JSONValue]? = nil, data: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.op = op
+        self.placement = placement
+        self.lifecycle = lifecycle
+        self.epoch = epoch
+        self.ttl_ms = ttlMs
+        self.fallback_text = fallbackText
+        self.components = components
+        self.data = data
+    }
+}
+
+public struct UISurfaceClose: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var include_pinned: Bool?
+    public var reason: String?
+
+    public init(surfaceID: String, includePinned: Bool? = nil, reason: String? = nil) {
+        self.surface_id = surfaceID
+        self.include_pinned = includePinned
+        self.reason = reason
+    }
+}
+
 public enum StarDive {
-    public static let version = "0.0.24"
+    public static let version = "0.0.26"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
