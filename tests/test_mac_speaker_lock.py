@@ -25,6 +25,11 @@ KEY = (1, "one")
 EXPECTED = dict(expected_model_sha256=MODEL_SHA256)
 
 
+@pytest.fixture(autouse=True)
+def _clear_speaker_threshold_env(monkeypatch):
+    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+
+
 def test_manifest_and_install(tmp_path, monkeypatch):
     assert MODEL_SHA256 == "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5"
     assert emb.MODELS[emb.VAD][0] == "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
@@ -92,12 +97,18 @@ def test_quiet_short_speech_survives_trimming():
     encoder = SpeakerEncoder(extractor=lambda _: OWNER)
     soft = np.full(320 * 17, 0.005, dtype=np.float32)
     np.testing.assert_array_equal(encoder.extract_16k(soft, minimum_s=0.28), OWNER)
-    # Quiet consonants leave only 260 ms above the trim threshold.
+    # Quiet consonants leave only 260 ms above the trim threshold: kept only for VAD-gated short segments.
     soft[:640] = soft[-640:] = 0.002
-    np.testing.assert_array_equal(encoder.extract_16k(soft, minimum_s=0.28), OWNER)
-    assert encoder.extract_16k(soft[:3200], minimum_s=0.28) is None
-    assert encoder.extract_16k(np.zeros_like(soft), minimum_s=0.28) is None
-    assert encoder.extract_16k(np.pad(soft[:3200], 1600), minimum_s=0.28) is None
+    assert encoder.extract_16k(soft, minimum_s=0.28) is None
+    np.testing.assert_array_equal(encoder.extract_16k(soft, minimum_s=0.28, allow_untrimmed_short=True), OWNER)
+    # AC zero crossings inside a 250 ms short clip must still pass when allow_untrimmed_short=True.
+    ac = np.sin(np.linspace(0, 40 * np.pi, 4000, dtype=np.float32)) * 0.005
+    ac[0] = ac[-1] = 0.002
+    ac[100::50] = 0.0
+    np.testing.assert_array_equal(encoder.extract_16k(ac, minimum_s=0.25, allow_untrimmed_short=True), OWNER)
+    assert encoder.extract_16k(soft[:3200], minimum_s=0.28, allow_untrimmed_short=True) is None
+    assert encoder.extract_16k(np.zeros_like(soft), minimum_s=0.28, allow_untrimmed_short=True) is None
+    assert encoder.extract_16k(np.pad(soft[:3200], 1600), minimum_s=0.28, allow_untrimmed_short=True) is None
 
 
 @pytest.mark.parametrize("bad", [np.zeros(192), np.ones(191), np.full(192, np.nan), np.full(192, np.inf)])
@@ -217,8 +228,7 @@ def embedding_at(score):
         (60, 0.44, "mismatch"),
     ],
 )
-def test_final_threshold_uses_only_voiced_duration(monkeypatch, frames, score, reason):
-    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+def test_final_threshold_uses_only_voiced_duration(frames, score, reason):
     lock = make_lock(lambda _: embedding_at(score))
     lock.begin_utterance(*KEY)
     prefix = FRAME * 8
@@ -245,8 +255,7 @@ def test_final_threshold_uses_only_voiced_duration(monkeypatch, frames, score, r
         (0.46, "verified", "verified"),
     ],
 )
-def test_short_discount_applies_only_at_final(monkeypatch, score, first, final):
-    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+def test_short_discount_applies_only_at_final(score, first, final):
     lock = make_lock(lambda _: embedding_at(score), verify_window_s=0.85)
     lock.begin_utterance(*KEY)
     assert asyncio.run(lock.feed_16k(*KEY, FRAME * 43, voiced=True)) == first

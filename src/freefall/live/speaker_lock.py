@@ -196,9 +196,18 @@ class SpeakerExecutionLock:
         # Publish the ticket before scheduling extraction so even a queued final frame joins it.
         self._state = ticket = replace(self.state, status="verifying")
         self._inflight_done = done = asyncio.Event()
-        return self._run_verify(ticket, done, bytes(self._speech), final=final, minimum_s=minimum_s)
+        return self._run_verify(
+            ticket,
+            done,
+            bytes(self._speech),
+            voiced_bytes=self._voiced_bytes,
+            final=final,
+            minimum_s=minimum_s,
+        )
 
-    async def _run_verify(self, ticket, done, audio: bytes, *, final: bool, minimum_s: float) -> Decision:
+    async def _run_verify(
+        self, ticket, done, audio: bytes, *, voiced_bytes: int, final: bool, minimum_s: float
+    ) -> Decision:
         t0 = time.perf_counter()
 
         # The worker owns the serial lock until native inference actually ends.
@@ -207,6 +216,13 @@ class SpeakerExecutionLock:
                 if self.state is not ticket:
                     return None
                 try:
+                    if isinstance(self._encoder, SpeakerEncoder):
+                        return await asyncio.to_thread(
+                            self._encoder.extract_16k,
+                            audio,
+                            minimum_s=minimum_s,
+                            allow_untrimmed_short=final,
+                        )
                     return await asyncio.to_thread(self._encoder.extract_16k, audio, minimum_s=minimum_s)
                 except Exception:
                     if self.state is ticket:
@@ -252,7 +268,7 @@ class SpeakerExecutionLock:
                 score = cosine_similarity(self._profile.vector, vector)
             except ValueError:
                 return self._reject("invalid_embedding")
-            short_final = final and self._voiced_bytes < RATE * 2
+            short_final = final and voiced_bytes < RATE * 2
             if score >= (self._short_threshold if short_final else self._threshold):
                 self._speech.clear()
                 self._unvoiced.clear()

@@ -281,7 +281,9 @@ class SpeakerEncoder:
             vad.pop()
         return count
 
-    def extract_16k(self, pcm16: bytes | np.ndarray, *, minimum_s: float = 0.85) -> np.ndarray | None:
+    def extract_16k(
+        self, pcm16: bytes | np.ndarray, *, minimum_s: float = 0.85, allow_untrimmed_short: bool = False
+    ) -> np.ndarray | None:
         np = _numpy()
         samples = _samples(pcm16)
         minimum = minimum_s * RATE
@@ -292,10 +294,13 @@ class SpeakerEncoder:
             return None
         speech = samples[active[0] : active[-1] + 1]
         if len(speech) < minimum:
-            # Keep quiet consonants in short VAD segments, but don't count zero padding.
-            if minimum_s >= 0.85 or np.count_nonzero(samples) < minimum:
+            # Keep quiet consonants in short VAD-gated segments without allowing zero-padded noise.
+            if not allow_untrimmed_short:
                 return None
-            speech = samples
+            nz = np.flatnonzero(samples)
+            if not nz.size or (nz[-1] - nz[0] + 1) < minimum:
+                return None
+            speech = samples[nz[0] : nz[-1] + 1]
         vector = self._extract(speech)
         if vector is None:
             return None
