@@ -108,6 +108,56 @@ async def desktop(monkeypatch, mode="drive", target_app=None, *, capabilities=()
             await d.s.close()
 
 
+@pytest.mark.parametrize("terminal", ["response.done", "response.canceled"])
+@pytest.mark.parametrize("next_turn", ["none", "accepted", "racing", "resume"])
+def test_muted_seed_retires_after_the_last_response(monkeypatch, terminal, next_turn):
+    async def run():
+        async with desktop(monkeypatch, capabilities={"seed.direct"}) as d:
+            agent = d.s.live
+            await until(lambda: agent.backend.response_id == "old")
+            if next_turn == "accepted":
+                d.peer.push(seed._ASR + "completed", transcript="继续")
+                await until(lambda: agent.user_text == "继续")
+            await d.s.receive(control("live.stop", keep_task=True))
+            assert agent.audio_paused and d.s.live is agent
+
+            # Defer the idle check while the backend handles the old reply.
+            async with d.s._mode_change:
+                d.peer.push(terminal, response_id="old")
+                await until(
+                    lambda: any(
+                        k == "live.activity" and v.get("who") == "agent" and not v["active"] for k, v in d.messages
+                    )
+                )
+                if next_turn in ("racing", "resume"):
+                    d.peer.push(seed._ASR + "completed", transcript="继续")
+                    await until(lambda: agent.user_text == "继续")
+                if next_turn == "racing":
+                    d.peer.push("response.created", response_id="next")
+                    await until(lambda: agent.backend.response_id == "next")
+
+            if next_turn != "none":
+                async with d.s._mode_change:
+                    assert d.s.live is agent and agent.is_running_task()
+                    if next_turn == "resume":
+                        # Speech was accepted but its response has not started yet.
+                        assert agent.resume_audio(agent.backend.name)
+                        assert not agent.audio_paused and not d.sent("session.close")
+                        assert agent.pause_audio()
+                if next_turn in ("accepted", "resume"):
+                    d.peer.push("response.created", response_id="next")
+                d.peer.push("response.done", response_id="next")
+
+            await until(lambda: d.sent("session.close"))
+            d.peer.push("session.closed")
+            await until(lambda: any(k == "live.state" and v.get("task_active") is False for k, v in d.messages))
+            states = [v["task_active"] for k, v in d.messages if k == "live.state" and not v["on"]]
+            assert states == [True, False] and d.s.live is None and d.peer.closed
+            assert len(d.sent("session.close")) == 1 and not d.commands
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("trigger", ["user-input", "spoken"])
 def test_takeover_aborts_late_actions_and_can_resume(monkeypatch, trigger):
     async def run():

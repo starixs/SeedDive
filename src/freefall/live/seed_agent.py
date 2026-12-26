@@ -1376,6 +1376,9 @@ class SeedRealtimeAgent(LiveAgent):
             await self.s.emit("live.activity", who="agent", active=False, interrupted=True, cancel_actions=False)
             return
         if ev.kind == "transcript_in" and ev.final:
+            # A queued close can lose to accepted speech before response.created.
+            if self._retiring and self.is_running_task():
+                self._retiring = False
             self.probe.turn += 1
             self._record(
                 "speech_completed",
@@ -1409,6 +1412,9 @@ class SeedRealtimeAgent(LiveAgent):
         if ev.kind == "error":
             self._record("error")
         if ev.kind == "response_started":
+            # A new response can win the race with a queued retirement. The
+            # session rechecks for active work, so allow this turn to retire too.
+            self._retiring = False
             if ev.args.get("from_speech"):
                 self._feedback = _ActionFeedback()
             elif self._feedback.pending:
@@ -1501,6 +1507,10 @@ class SeedRealtimeAgent(LiveAgent):
         await super()._on_event(ev)
         if ev.kind == "turn_complete":
             await self.s.emit("live.activity", who="agent", active=False)
+        elif ev.kind == "interrupted":
+            # A cancelled generation has no turn_complete. Playback-only
+            # interruptions return earlier and keep their pending tool batch.
+            self._maybe_retire_paused()
 
     def _tool_handler(self, name):
         if self.hosted:
