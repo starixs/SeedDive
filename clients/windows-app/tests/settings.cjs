@@ -38,7 +38,6 @@ const assets=path.resolve(__dirname,"../ui");
       const {req}=args||{};
       if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
-      if(name==="confirmation_default")return false;
       if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
       if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
       if(name==="set_voice_shortcut_suspended"){(window.shortcutSuspended??=[]).push(Boolean(args.suspended));return null;}
@@ -229,10 +228,49 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
   assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
-  assert.equal(await page.isChecked("#confirmRisky"),false);
+  assert.equal(await page.isChecked("#confirmRisky"),true);
   assert.equal(await page.inputValue("#tolerance"),"standard");
-  assert.equal(await page.textContent("#countdownValue"),"5 秒");
+  assert.equal(await page.textContent("#countdownValue"),"3 秒");
   await snap("general");
+  const security=async()=>{
+    await page.click('[data-page="2"]');
+    await page.click("#tabs button:last-child");
+    await page.waitForSelector("#confirmRisky");
+  };
+  await security();
+  assert.equal(await page.isVisible(".prefCard #confirmRisky"),true);
+  for(const [button,count] of [["Minus",2],["Plus",9]]){
+    for(let i=0;i<count;i++)await page.click("#countdown"+button);
+    assert.equal(await page.isDisabled("#countdown"+button),true);
+  }
+  await page.uncheck("#confirmRisky");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),false);
+  assert.equal(await page.textContent("#countdownValue"),"10 秒");
+  await page.evaluate(()=>localStorage.prefs=JSON.stringify({confirmRisky:false,confirmTimeout:5}));
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.equal(await page.textContent("#countdownValue"),"5 秒");
+  await snap("confirmation-settings");
+  await page.click("#countdownMinus");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),false);
+  await page.uncheck("#confirmRisky");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmReviewed),true);
+  await page.check("#confirmRisky");
+  await page.reload();
+  await security();
+  assert.equal(await page.textContent("#countdownValue"),"4 秒");
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  await page.evaluate(()=>localStorage.prefs="{corrupt");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.equal(await page.textContent("#countdownValue"),"3 秒");
+  await page.evaluate(()=>localStorage.removeItem("prefs"));
+  await page.reload();
+  await page.waitForSelector("#modes button");
   await page.click('[data-jump="2"]');
   assert.equal(await page.locator("[data-provider]").count(),0);
   assert.equal(await page.locator("#providerKey").count(),0);
@@ -671,8 +709,42 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
   assert.equal(await page.evaluate(()=>calls.includes("feedback_qr")),false);
   await snap("source-about-feedback");
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  await page.uncheck("#confirmRisky");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),false);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),true);
+  await page.evaluate(()=>localStorage.edition="official");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  await page.evaluate(()=>{
+    const original=Storage.prototype.setItem;
+    Storage.prototype.setItem=function(key,value){
+      if(key==="prefs")throw new Error("unavailable");
+      original.call(this,key,value);
+    };
+  });
+  await page.click("#confirmRisky");
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.match(await page.$eval("#confirmRisky",el=>el.validationMessage),/未保存/);
+  await page.evaluate(()=>sessionStorage.failPrefsRead="1");
+  await page.addInitScript(()=>{
+    const original=Storage.prototype.getItem;
+    Storage.prototype.getItem=function(key){
+      if(key==="prefs"&&sessionStorage.failPrefsRead)throw new Error("unavailable");
+      return original.call(this,key);
+    };
+  });
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.equal(await page.textContent("#countdownValue"),"3 秒");
   assert.deepEqual(errors,[]);
   console.log("PASS source build local model, direct keys, disclosure, settings separation and optional account");
+  await page.evaluate(()=>sessionStorage.removeItem("failPrefsRead"));
   // Reinstall on the same PC: old device template and stale island state.
   await page.evaluate(()=>{
     localStorage.clear();

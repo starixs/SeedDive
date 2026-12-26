@@ -1,6 +1,7 @@
 """Only the desktop confirmation path. No model, desktop input, credentials or network."""
 
 import asyncio
+import json
 import os
 import sys
 from dataclasses import replace
@@ -31,8 +32,6 @@ from freefall.types import Frame
 
 
 def test_pointer_events():
-    import json
-
     sample = bridge.Task()
     sample.record = Mock()
     sample.service = NS(
@@ -369,7 +368,98 @@ async def desktop_preference():
     print("PASS Windows attach, local approval policy: messaging exempt, deletion asks on/off, unowned and hard deny")
 
 
+async def ws_approvals():
+    """Exercise the resident session's real future and wire reply resolution without a desktop."""
+    from freefall.safety.gate import TypedLine
+    from freefall.server.session import Session
+
+    class FakeSession(NS):
+        request = Session.request
+        resolve = Session.resolve
+        receive = Session.receive
+
+    async def check_mode(mode):
+        requests = asyncio.Queue()
+        actions = []
+
+        async def emit(kind, *, confirm_id, countdown_s, **kwargs):
+            assert kind == "confirm.request" and countdown_s == 60
+            requests.put_nowait(confirm_id)
+
+        s = FakeSession(
+            platform="windows",
+            mode=mode,
+            desktop=None,
+            owner=True,
+            live=None,
+            pending={},
+            held=set(),
+            cfg=NS(risk_threshold=0.6, risk_timeout_s=1, risk_fast_path=True),
+            label=AsyncMock(),
+            emit=emit,
+            typed_line=TypedLine(),
+            cmd_id="command",
+        )
+        gate = WireGate(s, None)
+
+        async def answer(key, approved):
+            await s.receive(json.dumps({"type": "confirm.reply", "data": {"confirm_id": key, "approved": approved}}))
+
+        async def run(target):
+            if await gate.ask(parse_line("click 45 70"), NS(reason="target is " + target)):
+                actions.append(target)
+
+        for target in ("Send", "Delete"):
+            for case in ("cancel", "timeout", "disconnect", "approve"):
+                actions.clear()
+                job = asyncio.create_task(run(target))
+                key = await asyncio.wait_for(requests.get(), timeout=2)
+                await answer("stale", True)
+                assert not actions and not job.done()
+                if case in ("cancel", "disconnect"):
+                    if case == "cancel":
+                        job.cancel()
+                    else:
+                        s.pending[key].cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+                    assert job.cancelled()
+                else:
+                    await answer(key, case == "approve")
+                    await answer(key, True)
+                    await job
+                await answer(key, True)
+                assert not s.pending and actions == ([target] if case == "approve" else [])
+
+    for mode in ("drive", "background"):
+        await check_mode(mode)
+    print("PASS WS Send/Delete, Drive and Background: stale, cancelled, expired, disconnected 0, approved once")
+
+
+def prompt_deadlines():
+    for req, expected in [
+        ({}, 3),
+        ({"confirmTimeout": False}, 3),
+        ({"confirmTimeout": "10"}, 3),
+        ({"op": "live", "confirmTimeout": 1}, 30),
+        *(({"op": "task", "confirmTimeout": n}, n) for n in (1, 3, 5, 10)),
+    ]:
+        assert bridge.confirmation_limit(req) == expected
+        for requested in (0.75, 60):
+            task = bridge.Task()
+            task.confirm_limit = bridge.confirmation_limit(req)
+            with (
+                patch.object(bridge, "emit"),
+                patch.object(bridge.time, "monotonic", return_value=10),
+                patch.object(bridge.threading, "Thread") as thread,
+            ):
+                task.begin_prompt("delete", {"summary": "Delete", "seconds": requested})
+                assert thread.call_args.kwargs["args"][2] == 10 + min(requested, expected)
+    print("PASS compatibility prompt deadlines for tasks and live calls")
+
+
 async def test():
+    prompt_deadlines()
+    await ws_approvals()
     await desktop_preference()
     await approval_loop()
     test_island_bridge()
@@ -437,9 +527,13 @@ async def test():
     cmd, v = await plan('type "你好"')
     assert cmd.raw == 'type #1 "你好"' and v.fast and v.action == "allow", (cmd, v)
     assert (await plan("press return"))[1].action == "allow"
+    # Start a separate deletion task. The previous message field is not its target.
+    b._focus = None
     assert (await plan("press return", task="删除选中的文件"))[1].action == "confirm"
     assert (await plan('type "你好"'))[1].action == "allow"
-    assert (await plan('type #1 "a\\nb"', task="确认付款下单"))[1].action == "confirm"
+    # A named message field alone is not a payment dialog under target-first policy.
+    with patch.dict(field, dialog="确认付款"):
+        assert (await plan('type #1 "a\\nb"', task="确认付款下单"))[1].action == "confirm"
     with patch.object(table, "truncated", True):
         assert not (await plan('type #1 "hello"'))[1].fast
     print("PASS bound UIA focus and single-line text, messaging exempt, payment/deletion asks")

@@ -6,7 +6,10 @@ const request = (op, options = {}) => invoke("request", {req: sessionOptions(opt
 const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
 const onDevice=p=>p.speech==="local"||p.speech==="local-live";
 // Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
-function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,overlayVisible,voiceShortcut,idlePauseMinutes,...options},op) {return {...options,op};}
+function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,idlePauseMinutes,...options},op) {
+  if(op==="task")options.confirmTimeout=confirmTimeout;
+  return {...options,op};
+}
 const DEFAULT_IDLE_PAUSE_MINUTES=5;
 const IDLE_PAUSE_OPTIONS=[0,1,3,5,10];
 function normalizeIdlePauseMinutes(value){
@@ -125,9 +128,20 @@ let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:false,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES};
-function prefs(raw=localStorage.getItem(prefKey())) {
-  const p={...defaults,...JSON.parse(raw || "{}")};
+  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES};
+function storedPrefs(raw){
+  try{
+    const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
+    if(value&&typeof value==="object"&&!Array.isArray(value))return value;
+  }catch{}
+  return {};
+}
+function prefs(raw) {
+  const saved=storedPrefs(raw);
+  const p={...defaults,...saved};
+  // Old builds persisted their implicit false alongside unrelated preferences.
+  p.reviewPending=saved.confirmRisky===false&&saved.confirmReviewed!==true;
+  p.confirmRisky=saved.confirmRisky!==false||p.reviewPending;
   if(!["drive","background"].includes(p.mode))p.mode="drive";
   delete p.drive;
   p.read=p.read===true;
@@ -135,7 +149,7 @@ function prefs(raw=localStorage.getItem(prefKey())) {
   p.overlayVisible=p.overlayVisible===true;
   p.voiceShortcut=normalizeVoiceShortcut(p.voiceShortcut);
   p.idlePauseMinutes=normalizeIdlePauseMinutes(p.idlePauseMinutes);
-  p.confirmTimeout=Number.isFinite(Number(p.confirmTimeout))?Math.max(1,Math.min(10,Math.round(Number(p.confirmTimeout)))):5;
+  p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
@@ -161,7 +175,10 @@ function prefs(raw=localStorage.getItem(prefKey())) {
   delete p.gatewaySpeak;
   return p;
 }
-function save(p) { localStorage.setItem(prefKey(),JSON.stringify(p)); }
+function save({reviewPending,...p}) {
+  if(reviewPending)p.confirmRisky=false; // Preserve the legacy value until the user reviews it.
+  localStorage.setItem(prefKey(),JSON.stringify(p));
+}
 const localVoices=()=>window.speechSynthesis?.getVoices().filter(v=>v.localService)??[];
 let spoken=null;
 function stopSpeech(){
@@ -577,7 +594,8 @@ function voiceProfile(hooks={}){
 function settings(){
   invoke("journal_enabled").then(value=>{$("journalNotice").hidden=value!==true;}).catch(()=>{});
   const setup=$("onboardingModal"), setupSeen=prefKey()+"-setup-seen";
-  const firstRun=!localStorage.getItem(prefKey())&&!localStorage.getItem(setupSeen);
+  let firstRun=false;
+  try{firstRun=!localStorage.getItem(prefKey())&&!localStorage.getItem(setupSeen);}catch{}
   let signedIn=false, permissionsOnly=false, draftScope=null;
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
   // A previous local choice must never silently start sending audio to the cloud.
@@ -648,7 +666,7 @@ function settings(){
       profileState=st;
       renderSpeakerHint();
       syncSetup();
-      const savedPref=JSON.parse(localStorage.getItem(prefKey())||"{}");
+      const savedPref=storedPrefs();
       if(st.loaded&&st.enrolled&&st.enabled&&!savedPref.speaker&&p.speaker!=="saved"){
         p.speaker="saved";save(p);render();
       }
@@ -705,7 +723,7 @@ function settings(){
   addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")stopPreview();});
   listen("cancel-recording",stopPreview);
   listen("cancel",stopPreview);
-  const legacyPrefs=JSON.parse(localStorage.getItem(prefKey())||"{}");
+  const legacyPrefs=storedPrefs();
   if((legacyPrefs.provider && legacyPrefs.provider!==p.provider) || (legacyPrefs.speech && legacyPrefs.speech!==p.speech) || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
     save({...legacyPrefs,provider:p.provider,speech:p.speech});
@@ -867,6 +885,7 @@ function settings(){
       background:"在共享范围内操作，鼠标留给你。"}[p.mode];
     [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
+    $("confirmRisky").checked=p.confirmRisky;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
     $("countdownMinus").disabled=p.confirmTimeout<=1;
     $("countdownPlus").disabled=p.confirmTimeout>=10;
@@ -903,9 +922,23 @@ function settings(){
       save(p);render();
     };
   }
-  $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1){p.confirmTimeout--;save(p);render();}};
-  $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10){p.confirmTimeout++;save(p);render();}};
-  $("sharingDetailsBtn").onclick=()=>{$("sharingDetails").hidden=!$("sharingDetails").hidden;};
+  function saveConfirmation(changes){
+    try{
+      const next={...p,...changes};
+      save(next);
+      Object.assign(p,next);
+      $("confirmRisky").setCustomValidity("");
+    }catch{
+      $("confirmRisky").setCustomValidity("设置未保存，请检查本机存储后重试。");
+      $("confirmRisky").reportValidity();
+    }
+    render();
+  }
+  $("confirmRisky").onchange=()=>saveConfirmation({
+    confirmRisky:$("confirmRisky").checked,confirmReviewed:true,reviewPending:false
+  });
+  $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1)saveConfirmation({confirmTimeout:p.confirmTimeout-1});};
+  $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10)saveConfirmation({confirmTimeout:p.confirmTimeout+1});};
   $("dailyUpdates").onchange=()=>{p.dailyUpdates=$("dailyUpdates").checked;save(p);};
   if($("overlayVisible")){
     $("overlayVisible").checked=!!p.overlayVisible;
@@ -1035,7 +1068,7 @@ function settings(){
       $("launchNote").textContent=String(e||"无法更改登录启动设置。");
     }
   };
-  for (const id of ["pace","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
+  for (const id of ["pace","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=async()=>{
       voiceCtrl.stop();
@@ -1894,6 +1927,7 @@ function island(){
   const caption=$("caption"), input=$("prompt");
   const pill=caption.closest(".pill");
   let journalId="", paint=0, collapse, draftId="";
+  let activeConfirmId="", confirmTick=null;
   function stamp(stage,id=journalId,seq=0){
     if(!id)return;
     invoke("journal_ui",{id,stage,timestamp:Date.now(),seq}).catch(()=>{});
@@ -1937,6 +1971,7 @@ function island(){
     style.setProperty("--light-y",e.clientY+"px");
   },{passive:true});
   const say=(title,note,stage="")=>{
+    if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     ++paint;
     const split=title.indexOf(" · ");
     caption.firstElementChild.textContent=split<0?title:title.slice(0,split);
@@ -2003,7 +2038,6 @@ function island(){
     pill.classList?.toggle("has-choices",true);
     return true;
   }
-  let activeConfirmId="", confirmTick=null;
   function clearConfirm(matchId=""){
     if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
     activeConfirmId="";
@@ -2016,29 +2050,36 @@ function island(){
     const id=String(m?.confirmId||"").trim();
     const summary=String(m?.summary||"敏感操作").trim();
     const scope=String(m?.scope||"").trim();
-    let left=Math.max(1,Math.min(60,Math.round(Number(m?.countdownS)||15)));
+    // Account for delayed delivery and throttled timers. Rust owns the deadline.
+    const shown=performance.now();
+    const budget=Math.min(m.remainingMs,m.expiresAtMs-Date.now());
+    const remaining=()=>Number.isFinite(budget)?Math.max(0,budget-(performance.now()-shown)):0;
     const bar=$("confirmBar");
     if(!id||!bar||!bar.replaceChildren||typeof document.createElement!=="function")return;
     clearChoices();
     clearConfirm();
-    activeConfirmId=id;
     let settled=false;
     const textEl=document.createElement("span");
     textEl.className="confirm-text";
-    const renderText=()=>{
-      const head=summary.length>42?summary.slice(0,42)+"…":summary;
-      textEl.textContent=`${head}（${left}s · 默认拒绝）`;
-      textEl.title=scope?`${scope}\n${summary}`:summary;
-    };
-    renderText();
+    textEl.textContent=summary;
+    textEl.title=scope?scope+"\n"+summary:summary;
     const actions=document.createElement("span");
     actions.className="confirm-actions";
-    const sendDecision=approved=>async event=>{
-      if(!event?.isTrusted||settled||activeConfirmId!==id)return;
+    const timer=document.createElement("span");
+    timer.setAttribute("role","timer");
+    const finish=async(approved,expired=false)=>{
+      if(settled||activeConfirmId!==id)return;
       settled=true;
       clearConfirm(id);
-      say(approved?"已允许本步":"已拒绝操作",summary);
-      try{await invoke("confirm_reply",{confirmId:id,approved});}catch{}
+      say(expired?"确认已超时":approved?"正在提交确认":"已拒绝操作",summary);
+      try{await invoke("confirm_reply",{confirmId:id,approved});}
+      catch{if(!activeConfirmId)say("确认回传失败","请核对任务状态，不会自动重试");}
+    };
+    const sendDecision=approved=>event=>{
+      if(!event?.isTrusted||settled||activeConfirmId!==id)return;
+      if(!remaining())return finish(false,true);
+      if(approved&&performance.now()-shown<500)return;
+      return finish(approved);
     };
     const allowBtn=document.createElement("button");
     allowBtn.type="button";allowBtn.className="allow";allowBtn.textContent=id.startsWith("local-")?"确认":"允许本次";
@@ -2046,26 +2087,31 @@ function island(){
     const denyBtn=document.createElement("button");
     denyBtn.type="button";denyBtn.className="deny";denyBtn.textContent=id.startsWith("local-")?"取消":"拒绝";
     denyBtn.onclick=sendDecision(false);
-    actions.append(allowBtn,denyBtn);
+    actions.append(timer,allowBtn,denyBtn);
     bar.append(textEl,actions);
     bar.hidden=false;
     clearTimeout(collapse);
     pill.dataset.reply="true";
     pill.classList?.toggle("has-confirm",true);
     say("确认敏感操作",summary);
-    confirmTick=setInterval(()=>{
-      left-=1;
-      if(left<=0){
-        if(!settled&&activeConfirmId===id){
-          settled=true;
-          clearConfirm(id);
-          say("确认已超时","默认拒绝本次敏感操作");
-          Promise.resolve(invoke("confirm_reply",{confirmId:id,approved:false})).catch(()=>{});
-        }
-        return;
-      }
-      renderText();
-    },1000);
+    if(prefs().confirmRisky){
+      const hint=document.createElement("span");
+      hint.className="confirm-hint";
+      hint.textContent="（可在设置›隐私与安全›安全中关闭）";
+      caption.firstElementChild.append(hint);
+      caption.title="确认敏感操作"+hint.textContent+"　"+summary;
+    }
+    activeConfirmId=id;
+    const update=()=>{
+      if(settled||activeConfirmId!==id)return;
+      const ms=remaining();
+      if(!ms)return finish(false,true);
+      const label=Math.ceil(ms/1000)+" 秒后拒绝";
+      if(timer.textContent!==label)timer.textContent=label;
+      allowBtn.disabled=performance.now()-shown<500;
+    };
+    confirmTick=setInterval(update,50);
+    update();
   }
   const destination=p=>{
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
@@ -2596,7 +2642,13 @@ function island(){
     await liveCall(livePrefs);
   });
   listen("confirm_request",({payload:m})=>showConfirm(m));
-  listen("confirm_dismiss",({payload:m})=>clearConfirm(String(m?.confirmId||"")));
+  listen("confirm_dismiss",({payload:m})=>{
+    const id=String(m?.confirmId||"");
+    if(id&&id!==activeConfirmId)return;
+    clearConfirm(id);
+    if(m?.expired)say("确认已超时","默认拒绝本次敏感操作");
+    else if(id)say("确认已结束","本次请求已失效");
+  });
   listen("cancel",()=>{
     generation++;clearChoices();clearConfirm();stopSpeech();
     live?.close();
@@ -2709,8 +2761,9 @@ function island(){
 invoke("official_build").then(value=>{
   official=value!==false;
   if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
-  invoke("confirmation_default").catch(()=>false).then(enabled=>{
-    defaults.confirmRisky=enabled===true;
-    if($("settings"))settings();else island();
-  });
+  if($("settings"))settings();else island();
+},()=>{
+  // Without the edition we cannot safely select a preference store.
+  if($("settings"))$("settings").textContent="无法识别应用版本，已暂停操作。请重启 StarDive。";
+  else $("caption").firstElementChild.textContent="无法识别应用版本，已暂停操作";
 });

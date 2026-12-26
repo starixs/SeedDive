@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod brain_manager;
+mod confirmation;
 mod desktop_enum;
 mod island;
 mod journal;
@@ -643,6 +644,7 @@ fn notify_stop(app: &AppHandle) {
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn stop(app: &AppHandle) {
+    app.state::<session_host::SessionHost>().cancel_confirmations();
     // Gate new samples and signal stops immediately without blocking the main UI thread.
     // Joining WASAPI capture/loopback threads or writing to a stalled bridge pipe on the
     // main UI thread can AB-BA deadlock against cross-thread WebView/Win32 dispatches.
@@ -1157,12 +1159,6 @@ fn journal_enabled() -> bool {
     journal::ROOT.is_some()
 }
 
-// Only a build-time opt-in enables the default. Saved user preferences take precedence.
-#[tauri::command]
-fn confirmation_default() -> bool {
-    option_env!("STARDIVE_REQUIRE_CONFIRMATIONS") == Some("1")
-}
-
 #[tauri::command]
 fn voice_played(app: AppHandle, window: WebviewWindow, stream: String) {
     if window.label() == "island" && stream.len() == 36 {
@@ -1655,7 +1651,6 @@ fn main() {
             set_voice_shortcut_suspended,
             island::island_shape,
             island::island_focus,
-            confirmation_default,
             official_build,
             island_activity,
             launch_at_login,
