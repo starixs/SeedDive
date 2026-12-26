@@ -30,7 +30,7 @@ from freefall.config import SEED_REALTIME, ws_proxy
 from freefall.providers.base import ProviderError
 from freefall.redact import error_text, redact_provider_text
 from freefall.types import Frame, ToolSpec
-from freefall.live.base import LiveEvent, Usage, resample_pcm16
+from freefall.live.base import LiveEvent, Usage, raixis_voice_notice, resample_pcm16
 from freefall.live.local_wake import VoiceContext, VoiceContextChanged
 
 _log = logging.getLogger(__name__)
@@ -522,9 +522,16 @@ class SeedRealtimeBackend:
             from .. import raixis_auth
 
             url = raixis_auth.api_base().replace("http", "ws", 1) + "/api/seeddive/v1/realtime"
-            token = await asyncio.to_thread(raixis_auth.get_access_token)
+            # The lazy wake loop reports terminal_error when the session ends.
+            self.terminal_error = None
+            try:
+                token = await asyncio.to_thread(raixis_auth.get_access_token)
+            except raixis_auth.RaixisAuthError as exc:
+                self.terminal_error = raixis_voice_notice(exc.status_code)
+                raise ProviderError(self.terminal_error) from None
             if not token:
-                raise ProviderError("请先登录锐识账号")
+                self.terminal_error = "请先登录锐识账号"
+                raise ProviderError(self.terminal_error)
             headers = {
                 **raixis_auth.client_headers(),
                 "Authorization": f"Bearer {token}",
@@ -595,13 +602,16 @@ class SeedRealtimeBackend:
                 bool(self._hosted_session),
                 code,
             )
-            if self._hosted_session and code in (401, 403):
-                raise ProviderError("请检查锐识账号登录和实时语音权限") from None
+            if self._hosted_session:
+                self.terminal_error = raixis_voice_notice(code)
+                raise ProviderError(self.terminal_error) from None
             if code in (401, 403):
                 raise ProviderError("Check your Doubao Voice API key and Seed-Realtime access") from None
             raise ProviderError(f"Seed-Realtime connection refused (HTTP {code})") from None
         except TimeoutError:
             _log.warning("seed_realtime_connect_timeout hosted=%s", bool(self._hosted_session))
+            if self._hosted_session:
+                self.terminal_error = "锐识实时语音连接超时，请稍后重试。"
             raise ProviderError("Seed-Realtime connection timed out") from None
         except Exception as exc:
             _log.warning(

@@ -746,6 +746,69 @@ def test_hosted_voice_uses_only_raixis_bearer(peer, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("status", "notice"),
+    [
+        (401, "请检查锐识账号登录和实时语音权限"),
+        (403, "请检查锐识账号登录和实时语音权限"),
+        (402, "锐识积分不足，请充值后恢复监听"),
+        (404, "锐识实时语音服务拒绝了请求"),
+        (429, "锐识实时请求过于频繁，请稍后重试。"),
+        (502, "锐识实时服务暂不可用，请稍后重试。"),
+    ],
+)
+def test_hosted_seed_handshake_retains_only_a_fixed_notice(peer, monkeypatch, status, notice):
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+
+    from freefall import raixis_auth
+
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "fixture")
+    refused = Response(status, "private reason", Headers(), body=b"private response")
+    seed._Connect.side_effect = [seed.InvalidStatus(refused), peer]
+
+    async def run():
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="fixture")
+        with pytest.raises(ProviderError) as err:
+            await b.connect("system", [])
+        assert "private" not in str(err.value)
+        assert b.terminal_error == notice
+        assert seed._Connect.await_count == 1 and not peer.sent
+
+        # A later attempt with the same backend must not inherit the refusal.
+        peer.push("session.created")
+        await b.connect("system", [])
+        assert b.terminal_error is None
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_hosted_seed_login_error_precedes_any_connection(peer, monkeypatch):
+    from freefall import raixis_auth
+
+    async def run():
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="fixture")
+        monkeypatch.setattr(raixis_auth, "get_access_token", lambda: None)
+        with pytest.raises(ProviderError):
+            await b.connect("system", [])
+        assert b.terminal_error == "请先登录锐识账号"
+
+        def expired():
+            raise raixis_auth.RaixisAuthError("private refresh failure", status_code=401)
+
+        monkeypatch.setattr(raixis_auth, "get_access_token", expired)
+        with pytest.raises(ProviderError) as err:
+            await b.connect("system", [])
+        assert "private" not in str(err.value)
+        assert b.terminal_error == "请检查锐识账号登录和实时语音权限"
+        seed._Connect.assert_not_awaited()
+        assert not peer.sent
+
+    asyncio.run(run())
+
+
 def test_hosted_reconnect_rejects_replayed_replies():
     b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_reconnect")
     assert [e.kind for e in b._events({"type": "response.created", "response_id": "old"})] == ["unprompted"]

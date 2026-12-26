@@ -15,6 +15,19 @@ from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 
 
+def raixis_voice_notice(status: int | None) -> str:
+    """A fixed user-facing reason for the desktop, never the response body."""
+    if status in (401, 403):
+        return "请检查锐识账号登录和实时语音权限"
+    if status == 402:
+        return "锐识积分不足，请充值后恢复监听"
+    if status == 429:
+        return "锐识实时请求过于频繁，请稍后重试。"
+    if status is not None and 400 <= status < 500:
+        return "锐识实时语音服务拒绝了请求"
+    return "锐识实时服务暂不可用，请稍后重试。"
+
+
 class MissingLiveKey(ProviderError):
     """A missing credential shared by all fallback models for this provider."""
 

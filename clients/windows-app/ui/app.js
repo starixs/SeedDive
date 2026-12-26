@@ -2511,9 +2511,6 @@ function island(){
       if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
     }
   }
-  addEventListener("storage",e=>{
-    if(e.key===prefKey()&&live)live.rescheduleIdlePause?.();
-  });
   addEventListener("pagehide",()=>{
     if(recording){generation++;recording.cancel();}
     if(live){generation++;live.close();panel("stop");}
@@ -2653,7 +2650,10 @@ function island(){
       Promise.resolve(invoke("set_voice_shortcut",{spec:after.voiceShortcut})).catch(()=>{});
     }
     if(!after.read)stopSpeech();
-    if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
+    if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after))){
+      if(before.idlePauseMinutes!==after.idlePauseMinutes)live?.rescheduleIdlePause?.();
+      return;
+    }
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });
