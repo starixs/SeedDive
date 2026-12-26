@@ -5,6 +5,7 @@ identical-JPEG lossless confirmation, and TaskProgress small-UI progression + cl
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from io import BytesIO
 
@@ -238,6 +239,7 @@ class _TileDiffClient:
         diff_tile_overflow: bool | None = None,
         tile_diff_ratio: float | None = None,
         tile_rgb_diff_ratio: float | None = None,
+        tile_grid: str | None = None,
     ) -> int:
         self._seq += 1
         seq = self._seq
@@ -256,6 +258,8 @@ class _TileDiffClient:
             meta["diff_tiles"] = diff_tiles
         if diff_tile_overflow is not None:
             meta["diff_tile_overflow"] = diff_tile_overflow
+        if tile_grid is not None:
+            meta["tile_grid"] = tile_grid
         if tile_diff_ratio is not None:
             meta["tile_diff_ratio"] = tile_diff_ratio
         if tile_rgb_diff_ratio is not None:
@@ -389,6 +393,68 @@ def test_first_time_corner_clock_change_does_not_verify_or_block_acked_click(mon
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_grid_drift_neither_overrides_later_tiles_nor_changes_true_overflow():
+    tracker = PixelDiffTracker()
+    click = (500, 500)
+    frame = _frame_with_diff(2, tiles=[], overflow=True)
+    frame.meta["tile_rgb_diff_ratio"] = 1 / 1024
+    assert tracker.classify_change([frame], now=1, click_norm=click) is None
+    assert tracker.classify_change([frame], now=1) == (True, True)
+    edge = _frame_with_diff(3, tiles=[(31, 40, 200, 12, 10)])
+    assert tracker.classify_change([frame, edge], now=1, click_norm=click) == (False, False)
+    frame.meta["diff_tiles"] = [(i, 20, 60, 5, 4) for i in range(32)]
+    assert tracker.classify_change([frame], now=1, click_norm=click) == (True, True)
+
+
+def test_unlocated_grid_drift_only_verifies_a_change_at_the_click(monkeypatch):
+    """An empty overflow list can mean that only consecutive wire grids differed."""
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run(tile, receipt):
+        client = _TileDiffClient()
+        s = client.session
+        adapter = _StubAdapter(["click 500 500\n", "click 500 500\n", "done stopped\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.12)
+
+        async def show(level, stamp, ratio, overflow):
+            image = _solid_img(color=(140, 140, 140))
+            x, y = tile % 32, tile // 32
+            image.paste((level,) * 3, (x * 60, y * 1080 // 32, (x + 1) * 60, (y + 1) * 1080 // 32))
+            grid = bytearray([140] * 3072)
+            grid[tile * 3 : tile * 3 + 3] = bytes([level]) * 3
+            await client.push_frame(
+                _make_jpeg(image),
+                ts=stamp,
+                tile_grid=base64.b64encode(grid).decode("ascii"),
+                diff_tiles=[],
+                diff_tile_overflow=overflow,
+                tile_diff_ratio=ratio,
+                tile_rgb_diff_ratio=ratio,
+            )
+
+        async def after_click(_line, at, n):
+            if n == 1:
+                await show(131, at + 0.1, 1 / 1024, True)
+
+        client._on_command = after_click
+        await agent.start()
+        try:
+            # Each step is within 12 of the local baseline, but the last two
+            # emitted frames differ by 20 in exactly one tile.
+            await show(140, 1.0, 1.0, True)
+            await show(151, 2.0, 0.0, False)
+            await agent._run_utterance(bytes(640))
+            # Delivery was acknowledged. A second model decision may click again,
+            # but an unrelated change must not verify the first click.
+            assert client.commands == ["click 960 540"] * 2
+            assert receipt in adapter.turn_texts[1]
+        finally:
+            await agent.close()
+
+    asyncio.run(run(31, "dispatched_no_visual_change"))
+    asyncio.run(run(16 * 32 + 16, "dispatched_check_new_frame"))
 
 
 def test_late_pre_action_frame_is_never_used_as_post_action_evidence(monkeypatch):
