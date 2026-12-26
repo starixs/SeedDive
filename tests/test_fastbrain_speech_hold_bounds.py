@@ -99,7 +99,11 @@ def test_borderline_bystander_does_not_wait_for_end_of_speech_or_upload(monkeypa
             await mic.say("开始任务", n=50)
             await peer.started.wait()
             original = uploaded(peer)
-            await mic.feed(750)
+            # Let the first verification finish before advancing the virtual
+            # mic another 14 seconds. Keep all 750 packets and the real queue limit.
+            await mic.feed(50)
+            assert lock.state.reason == "borderline_deferred"
+            await mic.feed(700)
             peer.send_delta.set()
             await until(agent.turn.done)
             assert client.commands == ["click 320 200"]
@@ -204,6 +208,49 @@ def test_resuming_filler_during_onset_check_keeps_inflight_click(monkeypatch):
             await until(old.done)
             assert not agent.stats["barge_ins"]
             assert client.commands == ["click 320 200"] and client.answers == ["好"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("verdict", ["停", "改成右边", "嗯"])
+def test_older_onset_filler_cannot_release_a_later_pause(monkeypatch, verdict):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            old = agent.turn
+            onset, pause = asyncio.Event(), asyncio.Event()
+            resolve_onset, resolve_pause = asyncio.Event(), asyncio.Event()
+
+            async def transcribe(pcm, rate):
+                if not onset.is_set():
+                    onset.set()
+                    await resolve_onset.wait()
+                    return "嗯"
+                pause.set()
+                await resolve_pause.wait()
+                return verdict
+
+            mic.transcribe = transcribe
+            await mic.feed(20)
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + 2)
+            await onset.wait()
+            owner = next(iter(agent.duplex.holds.values()))
+            await mic.feed(12)
+            await mic.feed(10, SILENCE)
+            await pause.wait()
+            peer.send_delta.set()
+            await peer.done_read.wait()
+            resolve_onset.set()
+            await owner
+            assert agent.holding_input() and not client.commands
+            resolve_pause.set()
+            await until(old.done)
+            assert client.commands == (["click 320 200"] if verdict == "嗯" else [])
+            assert agent.stats["barge_ins"] == int(verdict != "嗯")
 
     asyncio.run(run())
 
@@ -346,5 +393,43 @@ def test_response_cancelled_while_click_held_cannot_dispatch_after_filler(monkey
             await agent.duplex.events.join()
             await until(agent.turn.done)
             assert not client.commands and agent.stats["last_error"] == "response_cancelled"
+
+    asyncio.run(run())
+
+
+def test_dropped_response_while_click_held_cannot_dispatch_after_filler(monkeypatch):
+    class Dropped(PausedReply):
+        async def recv(self):
+            raw = await super().recv()
+            if self.done_read.is_set():
+                raise ConnectionResetError()
+            return raw
+
+    async def run():
+        peer = Dropped("click 500 500\n")
+        peer.send_done.clear()
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            await mic.feed(15)
+            held = asyncio.Event()
+            wait_for_speech = agent.wait_for_speech
+
+            async def waiting():
+                if agent.holding_input():
+                    held.set()
+                await wait_for_speech()
+
+            monkeypatch.setattr(agent, "wait_for_speech", waiting)
+            peer.send_delta.set()
+            await until(held.is_set)
+            peer.send_done.set()
+            await until(lambda: peer.transport.abort.called)
+            assert not client.commands
+            mic.text = "嗯"
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            await until(agent.turn.done)
+            assert not client.commands and agent.stats["last_error"] == "ConnectionResetError"
 
     asyncio.run(run())
