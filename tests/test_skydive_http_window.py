@@ -124,6 +124,63 @@ class _WindowChecker:
         assert all(b - a >= 2 for a, b in zip(self.compaction_steps, self.compaction_steps[1:]))
 
 
+def test_turn_append_only_renders_the_two_compacted_windows(monkeypatch):
+    ctx = _LiveContext(system_prompt="static", policy=CompactionPolicy(max_turns_before_compact=10))
+    frame = _frame(1, size=(1088, 704))
+    rendered = []
+    build = ctx.build_messages
+
+    def counted(**kwargs):
+        rendered.append(ctx.step_count)
+        return build(**kwargs)
+
+    monkeypatch.setattr(ctx, "build_messages", counted)
+    try:
+        for i in range(25):
+            turn = ctx.start_turn(user_text=f"步骤 {i}", frame=frame)
+            ctx.queue_turn(turn, "click 100 100", "ok")
+            ctx.queue_note(f"摘要 {i}")
+        assert rendered == [11, 19] and ctx.compactions == 2
+        assert ctx.prepare_messages() == build()
+        assert ctx._last_prepared_est == ctx.estimated_tokens()
+    finally:
+        ctx.store.close()
+
+
+@pytest.mark.parametrize("mode", ["text", "audio", "strip", "recall", "usage"])
+def test_turn_append_uses_exact_budget_at_the_watermark(mode):
+    frame = _frame(1, size=(320, 192))
+
+    def append_pair(limit):
+        ctx = _LiveContext(system_prompt="字🙂", policy=CompactionPolicy(max_hot_images=1, max_est_tokens=limit))
+        try:
+            ctx.start_turn(user_text="第一步", frame=frame, audio_wav=_wav(1) if mode == "audio" else None)
+            ctx.prepare_messages(include_audio=mode == "audio", strip_older_images=mode == "strip")
+            if mode == "usage":
+                ctx.observe_usage(10_000)
+            ctx.start_turn(user_text="第二步", frame=frame, recalled_frame=frame if mode == "recall" else None)
+            return ctx.compactions, ctx._effective_tokens(ctx.estimated_tokens())
+        finally:
+            ctx.store.close()
+
+    _, exact = append_pair(100_000)
+    assert append_pair(exact + 1) == (0, exact)
+    assert append_pair(exact)[0] == 1
+
+
+def test_turn_rollover_rechecks_the_new_header_before_retaining_history():
+    ctx = _LiveContext(system_prompt="s", policy=CompactionPolicy(max_turns_before_compact=2, max_est_tokens=250))
+    try:
+        ctx.queue_note("例" * 320)
+        for _ in range(3):
+            ctx.start_turn(user_text="a", frame=None)
+        assert ctx.compactions == 1
+        assert [turn.step_id for turn in ctx._window_turns] == [3]
+        assert "- step 1:" in ctx.compacted_summary and "- step 2:" in ctx.compacted_summary
+    finally:
+        ctx.store.close()
+
+
 def test_estimated_tokens_matches_outbound_images_and_audio():
     ctx = ContextManager(
         system_prompt="static-prompt",

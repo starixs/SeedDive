@@ -2140,7 +2140,12 @@ class ContextManager:
         self._last_prepared_est = None
         self._record_goal(self._step_counter, user_text=user_text, audio_wav=audio_wav)
         self._window_turns.append(rec)
-        self._maybe_compact()
+        count = len(self._window_turns)
+        if count > 1 and (
+            count > self.policy.max_turns_before_compact
+            or not self._plain_window_fits(self._default_include_audio, self._default_strip_older_images)
+        ):
+            self._maybe_compact()
         return rec
 
     def _record_step_summary(self, turn: TurnRecord, *, scrub: Callable[[str], str] = _redact_secrets) -> None:
@@ -2256,6 +2261,26 @@ class ContextManager:
         self._window_header = self._compact_header(summary)
         self._window_turns = [*retained, current]
 
+    def _plain_window_fits(self, include_audio: bool, strip_older_images: bool) -> bool:
+        """Prove headroom without rendering a payload that start_turn would discard."""
+        if include_audio or strip_older_images:
+            return False
+        # ceil(UTF-8 bytes / 3) is at most two tokens per character, even
+        # for a one-character part. Uncertain layouts use the exact estimate.
+        chars = len(self.system_prompt)
+        if self._window_header:
+            chars += len(self._window_header) + len("note memory_loaded")
+        tiles = 0
+        for turn in self._window_turns:
+            if turn.recalled_frame is not None:
+                return False
+            if turn.frame is not None:
+                if turn.frame.tiles <= 0:
+                    return False
+                tiles += turn.frame.tiles
+            chars += len(turn.user_text) + len(turn.assistant_text)
+        return self._effective_tokens(tiles + 2 * chars) < self.policy.max_est_tokens
+
     def _maybe_compact(
         self,
         *,
@@ -2265,16 +2290,18 @@ class ContextManager:
     ) -> tuple[list[dict[str, Any]], int]:
         inc_audio = self._default_include_audio if include_audio is None else include_audio
         strip_imgs = self._default_strip_older_images if strip_older_images is None else strip_older_images
-        msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
-        est = estimate_messages_tokens(msgs)
-        if len(self._window_turns) <= 1:
-            return msgs, est
-        prior, current = self._window_turns[:-1], self._window_turns[-1]
-        over_turns = check_turns and len(prior) >= self.policy.max_turns_before_compact
-        over_tokens = self._effective_tokens(est) >= self.policy.max_est_tokens
-        if not (over_turns or over_tokens):
-            return msgs, est
+        count = len(self._window_turns)
+        over_turns = check_turns and count > 1 and count > self.policy.max_turns_before_compact
+        if over_turns and self._plain_window_fits(inc_audio, strip_imgs):
+            over_tokens = False
+        else:
+            msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
+            est = estimate_messages_tokens(msgs)
+            over_tokens = self._effective_tokens(est) >= self.policy.max_est_tokens
+            if count <= 1 or not (over_turns or over_tokens):
+                return msgs, est
 
+        prior, current = self._window_turns[:-1], self._window_turns[-1]
         keep = (
             0
             if over_tokens
