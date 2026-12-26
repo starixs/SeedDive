@@ -998,6 +998,22 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
+def _confirmation_offer(item: dict, observed: dict) -> tuple[str, str] | None:
+    """Only the first request can offer a single-use confirmation."""
+    if item.get("confirm_handoff") is not True or "confirm_token" in item:
+        return None
+    # Older refusals may omit a delivery count. Asking to send again requires an explicit zero.
+    if observed.get("via") != "none" or observed.get("posted") != "0":
+        return None
+    token = observed.get("confirm_token")
+    summary = observed.get("confirm_summary")
+    if not isinstance(token, str) or not token.strip() or len(token) > 128:
+        return None
+    if not isinstance(summary, str) or not summary.strip():
+        return None
+    return token, summary
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1034,16 +1050,6 @@ class LiveStep:
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
-        if (
-            reply
-            and reply.get("ok") is False
-            and error_code(reply.get("error")) == "local_ax_guard_confirm"
-            and isinstance(observed, dict)
-        ):
-            token = observed.get("confirm_token")
-            summary = observed.get("confirm_summary")
-            if isinstance(token, str) and token and isinstance(summary, str) and summary:
-                self.confirm_pending = (token, summary)
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
@@ -1733,6 +1739,8 @@ class WireSink(Executor):
                     )
                 ):
                     step.not_executed = True
+                    if code == "local_ax_guard_confirm" and isinstance(observed_err, dict):
+                        step.confirm_pending = _confirmation_offer(item, observed_err)
             if _windows_desktop(s):
                 category = str(error).partition(":")[0]
                 known = {

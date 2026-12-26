@@ -3784,6 +3784,9 @@ class Session:
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
         """
+        if step is not None:
+            # A new call can be rejected before it reaches the wire.
+            step.confirm_pending = None
         nested = self.acting and self.acting_owner is asyncio.current_task()
         with self.live_turn() as held:
             if not held:
