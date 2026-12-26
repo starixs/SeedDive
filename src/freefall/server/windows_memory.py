@@ -8,7 +8,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from ..raixis_auth import _windows_session_bytes
+from freefall.raixis_auth import _windows_session_bytes
 
 _LIMIT = 12
 _SENSITIVE = re.compile(
@@ -116,6 +116,20 @@ class Memory:
             self.enabled = req["enabled"]
         elif action == "add" and clean(text) and (value := clean(preference(text) or text)):
             self.preferences = _recent(self.preferences, value)
+        elif action == "edit":
+            old_text = req.get("old_text")
+            if not isinstance(old_text, str) or old_text not in self.preferences:
+                raise ValueError("missing preference to edit")
+            if not clean(text) or not (value := clean(preference(text) or text)):
+                raise ValueError("invalid memory change")
+            idx = self.preferences.index(old_text)
+            self.preferences[idx] = value
+            deduped = []
+            for i, item in enumerate(self.preferences):
+                if i != idx and item.casefold() == value.casefold():
+                    continue
+                deduped.append(item)
+            self.preferences = deduped[:_LIMIT]
         elif action == "remove" and req.get("kind") in ("tasks", "preferences"):
             getattr(self, req["kind"]).remove(text)
         elif action == "clear":

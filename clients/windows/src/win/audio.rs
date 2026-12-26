@@ -47,7 +47,8 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa
 
 use crate::audio::{
     AudioDeviceInfo, HighPassFilter, LinearResampler, LocalAec, Pcm20msPacketizer, PcmPacketizer, SampleFormat,
-    StreamFormat, TARGET_SAMPLE_RATE, match_device, mix_to_mono_f32, pcm16_mono_to_f32, write_mono_f32_to_output,
+    StreamFormat, TARGET_SAMPLE_RATE, match_device, max_render_pending_samples, mix_to_mono_f32, pcm16_mono_to_f32,
+    pop_playback_batch, push_render_pending, write_mono_f32_to_output,
 };
 
 /// Callback invoked for each legacy 24 kHz mono PCM16 wire packet (2732-char base64)
@@ -1299,7 +1300,7 @@ struct OpenedRender {
 unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HANDLE) -> Result<OpenedRender, String> {
     let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
         .map_err(|e| format!("wasapi: no default render device: {e}"))?;
-    let client: IAudioClient =
+    let mut client: IAudioClient =
         unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| format!("wasapi: activate render IAudioClient: {e}"))?;
     let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| format!("wasapi: render GetMixFormat: {e}"))?;
     let format = unsafe { parse_wave_format(mix_ptr) };
@@ -1324,6 +1325,11 @@ unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HAND
             return Ok(());
         }
         event_driven = false;
+        // Re-activate a fresh IAudioClient before polling fallback so a partial
+        // event-driven initialization (Initialize OK, SetEventHandle failed)
+        // never fails with AUDCLNT_E_ALREADY_INITIALIZED.
+        client = unsafe { dev.Activate(CLSCTX_ALL, None) }
+            .map_err(|e| format!("wasapi: re-activate render IAudioClient: {e}"))?;
         unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 500_000, 0, mix_ptr, None) }
             .map_err(|e| format!("wasapi: render Initialize: {e}"))
     })();
@@ -1549,6 +1555,10 @@ fn run_render_worker(
     };
 
     loop {
+        let pending_out_cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
+            max_render_pending_samples(s.format.sample_rate)
+        });
+
         // 1. Check stop / flush / drain incoming 24 kHz samples.
         let (stopped, flushed, has_more) = {
             let (lock, cv) = &*state;
@@ -1557,24 +1567,25 @@ fn run_render_worker(
                 Err(_) => break,
             };
             // Sleep cheaply when no render stream is open and nothing is queued.
-            if current.is_none() && guard.queue.is_empty() && !guard.stopped {
+            if current.is_none() && guard.queue.is_empty() && guard.flush_epoch == seen_flush && !guard.stopped {
                 guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             if guard.stopped {
                 (true, false, false)
             } else {
-                let flushed = guard.flush_epoch != seen_flush;
-                if flushed {
-                    seen_flush = guard.flush_epoch;
-                }
-                in_scratch.clear();
-                let take = guard.queue.len().min(4096);
-                for _ in 0..take {
-                    if let Some(s) = guard.queue.pop_front() {
-                        in_scratch.push(s);
-                    }
-                }
-                (false, flushed, !guard.queue.is_empty())
+                // `pop_playback_batch` leaves post-flush samples intact in `guard.queue`
+                // and pauses draining when `pending_out` reaches its 8 s hardware cap.
+                let st = &mut *guard;
+                let flushed = pop_playback_batch(
+                    &mut st.queue,
+                    st.flush_epoch,
+                    &mut seen_flush,
+                    pending_out.len(),
+                    pending_out_cap,
+                    4096,
+                    &mut in_scratch,
+                );
+                (false, flushed, !st.queue.is_empty())
             }
         };
 
@@ -1583,6 +1594,8 @@ fn run_render_worker(
         }
 
         if flushed {
+            // Only clear stale resampled output and the hardware buffer; never discard
+            // post-flush samples already sitting in `guard.queue`.
             pending_out.clear();
             in_scratch.clear();
             if let Some(ref stream) = current {
@@ -1593,7 +1606,7 @@ fn run_render_worker(
                     let _ = stream.client.Start();
                 }
             }
-            idle_since = Some(std::time::Instant::now());
+            idle_since = (!has_more).then(std::time::Instant::now);
             continue;
         }
 
@@ -1629,7 +1642,10 @@ fn run_render_worker(
             idle_since = None;
             resampled.clear();
             resampler.process(&in_scratch, &mut resampled);
-            pending_out.extend(resampled.iter().copied());
+            let cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
+                max_render_pending_samples(s.format.sample_rate)
+            });
+            push_render_pending(&mut pending_out, &resampled, cap);
         }
 
         let Some(ref stream) = current else {

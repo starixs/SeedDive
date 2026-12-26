@@ -173,6 +173,10 @@ struct RaixisSignInCard: View {
                     }
                 }
 
+                if profile.timedCredits > 0 || profile.onboardingUnlock?.isActive == true {
+                    onboardingCreditsCard(profile)
+                }
+
                 if lowCredits {
                     let warning = profile.creditDebt > 0
                         ? tr("当前欠费 \(profile.creditDebt) 积分", "Owes \(profile.creditDebt) credits")
@@ -270,5 +274,70 @@ struct RaixisSignInCard: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func onboardingCreditsCard(_ profile: RaixisAccount.Profile) -> some View {
+        let unlock = profile.onboardingUnlock
+        SeedCard(padding: 12, fill: P.tint, border: P.accent.opacity(0.24)) {
+            VStack(alignment: .leading, spacing: 8) {
+                if profile.timedCredits > 0 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(P.accent)
+                        let expirySuffix = Self.shortDateLabel(profile.timedCreditsExpiresAt)
+                            .map { tr("（\($0) 到期）", " (expires \($0))") } ?? ""
+                        Text(tr("含 \(profile.timedCredits) 限时体验分\(expirySuffix)",
+                                "Includes \(profile.timedCredits) timed trial credits\(expirySuffix)"))
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.ink)
+                        Spacer(minLength: 0)
+                    }
+                }
+                if let unlock, unlock.isActive {
+                    HStack(spacing: 8) {
+                        Text(tr("待解锁永久分 \(unlock.remainingCredits)",
+                                "\(unlock.remainingCredits) permanent credits to unlock"))
+                            .font(T.headline)
+                            .foregroundStyle(P.ink)
+                        Spacer(minLength: 4)
+                        Text(tr("已解锁 \(unlock.unlockedCredits)/\(unlock.totalUnlockable)",
+                                "\(unlock.unlockedCredits)/\(unlock.totalUnlockable) unlocked"))
+                            .font(T.caption)
+                            .foregroundStyle(P.ink2)
+                    }
+                    ProgressView(value: Double(min(unlock.unlockedCredits, unlock.totalUnlockable)),
+                                 total: Double(max(1, unlock.totalUnlockable)))
+                        .progressViewStyle(.linear)
+                        .tint(P.accent)
+                    if unlock.nextRewardCredits > 0 {
+                        let nextHint: String = if unlock.nextStage == 1 {
+                            tr("首次有效使用满 2 次即可解锁 +\(unlock.nextRewardCredits) 永久分",
+                               "Complete 2 valid uses today to unlock +\(unlock.nextRewardCredits) permanent credits")
+                        } else {
+                            tr("下一个使用日完成 1 次有效使用即可解锁 +\(unlock.nextRewardCredits) 永久分",
+                               "Complete 1 valid use on your next active day to unlock +\(unlock.nextRewardCredits) permanent credits")
+                        }
+                        Text(nextHint)
+                            .font(T.caption)
+                            .foregroundStyle(P.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func shortDateLabel(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+        guard let date = isoFrac.date(from: raw) ?? isoPlain.date(from: raw) else { return nil }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M/d"
+        return fmt.string(from: date)
     }
 }

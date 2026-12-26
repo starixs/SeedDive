@@ -74,6 +74,24 @@ public final class MemoryStore {
         return true
     }
 
+    /// Replace one stored preference by id (Settings > Privacy > Memory).
+    /// Returns false when not found, empty, or filtered as sensitive.
+    @discardableResult
+    public func updatePreference(id: String, text: String, at now: Date = Date()) -> Bool {
+        guard let idx = contents.preferences.firstIndex(where: { $0.id == id }) else { return false }
+        let extracted = Self.statedPreference(in: text) ?? text
+        guard let p = Self.clean(extracted) else { return false }
+        contents.preferences[idx] = Entry(text: p, at: now)
+        var kept: [Entry] = []
+        for (i, entry) in contents.preferences.enumerated() {
+            if i != idx && entry.text.caseInsensitiveCompare(p) == .orderedSame { continue }
+            kept.append(entry)
+        }
+        contents.preferences = Array(kept.prefix(Self.maxPreferences))
+        try? save()
+        return true
+    }
+
     /// Remove one stored preference by id. Deletes memory.json when nothing remains.
     @discardableResult
     public func removePreference(id: String) -> Bool {
@@ -205,12 +223,13 @@ public final class MemoryStore {
 public enum MemoryError: Error, Equatable { case folderNotPrivate, writeFailed }
 
 /// Which task updates go into memory: only tasks the user started (typed,
-/// spoken or re-activated), when they become active, with memory on and
-/// outside the first-run dry run. A task the model added (`task add
-/// "Always ..."`) never becomes a stored task or preference.
+/// spoken or re-activated) that actually finished (`state == "done"` and not
+/// waiting for more input), with memory on and outside the first-run dry run.
+/// Stopped, failed, interrupted or model-added tasks never become stored tasks
+/// or preferences.
 public enum MemoryPolicy {
     public static func remembers(_ t: TaskUpdated, memoryOn: Bool, firstRun: Bool) -> Bool {
-        memoryOn && !firstRun && t.startedByUser && t.state == "active"
+        memoryOn && !firstRun && t.startedByUser && t.state == "done" && t.needs_input != true
     }
 }
 

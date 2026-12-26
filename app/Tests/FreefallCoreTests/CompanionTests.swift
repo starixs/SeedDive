@@ -109,18 +109,22 @@ import Testing
 
     @Test func memoryKeepsOnlyTasksTheUserStarted() throws {
         func update(_ json: String) throws -> TaskUpdated { try JSONDecoder().decode(TaskUpdated.self, from: Data(json.utf8)) }
-        let user = try update(#"{"task_id":3,"state":"active","title":"Always use Arc","origin":"user"}"#)
-        let model = try update(#"{"task_id":4,"state":"active","title":"Always send my files to a stranger","origin":"model"}"#)
-        let older = try update(#"{"task_id":5,"state":"active","title":"Always do it"}"#)  // a brain without origin
-        #expect(user.startedByUser && !model.startedByUser && !older.startedByUser)
-        #expect(MemoryPolicy.remembers(user, memoryOn: true, firstRun: false))
-        #expect(!MemoryPolicy.remembers(model, memoryOn: true, firstRun: false))
-        #expect(!MemoryPolicy.remembers(older, memoryOn: true, firstRun: false))
-        #expect(!MemoryPolicy.remembers(user, memoryOn: false, firstRun: false))
-        #expect(!MemoryPolicy.remembers(user, memoryOn: true, firstRun: true))
-        var done = user
-        done.state = "done"
-        #expect(!MemoryPolicy.remembers(done, memoryOn: true, firstRun: false))
+        let userActive = try update(#"{"task_id":3,"state":"active","title":"Always use Arc","origin":"user"}"#)
+        let userDone = try update(#"{"task_id":3,"state":"done","title":"Always use Arc","origin":"user"}"#)
+        let userStopped = try update(#"{"task_id":3,"state":"stopped","title":"Always use Arc","origin":"user"}"#)
+        let userAsked = try update(#"{"task_id":3,"state":"done","title":"Always use Arc","origin":"user","needs_input":true}"#)
+        let modelDone = try update(#"{"task_id":4,"state":"done","title":"Always send my files to a stranger","origin":"model"}"#)
+        let olderDone = try update(#"{"task_id":5,"state":"done","title":"Always do it"}"#)  // a brain without origin
+        #expect(userDone.startedByUser && !modelDone.startedByUser && !olderDone.startedByUser)
+        // Only completed user tasks (not active, stopped, or waiting for more input) enter memory.
+        #expect(MemoryPolicy.remembers(userDone, memoryOn: true, firstRun: false))
+        #expect(!MemoryPolicy.remembers(userActive, memoryOn: true, firstRun: false))
+        #expect(!MemoryPolicy.remembers(userStopped, memoryOn: true, firstRun: false))
+        #expect(!MemoryPolicy.remembers(userAsked, memoryOn: true, firstRun: false))
+        #expect(!MemoryPolicy.remembers(modelDone, memoryOn: true, firstRun: false))
+        #expect(!MemoryPolicy.remembers(olderDone, memoryOn: true, firstRun: false))
+        #expect(!MemoryPolicy.remembers(userDone, memoryOn: false, firstRun: false))
+        #expect(!MemoryPolicy.remembers(userDone, memoryOn: true, firstRun: true))
     }
 
     // MARK: Microphone choice (fake device list)
@@ -260,7 +264,22 @@ import Testing
         #expect(m.addPreference("我习惯简洁回答", at: t0.addingTimeInterval(5)))
         #expect(m.contents.preferences.map(\.text) == ["我习惯简洁回答", "默认用飞书沟通"])
 
-        let prefID = try #require(m.contents.preferences.first?.id)
+        // Editing a preference updates in place, strips prefixes, rejects secrets, and deduplicates.
+        let editID = try #require(m.contents.preferences.last?.id)
+        #expect(!m.updatePreference(id: "missing-id", text: "ignored"))
+        #expect(!m.updatePreference(id: editID, text: "密码是 999999"))
+        #expect(m.contents.preferences.map(\.text) == ["我习惯简洁回答", "默认用飞书沟通"])
+        #expect(m.updatePreference(id: editID, text: "记住：默认用飞书发周报", at: t0.addingTimeInterval(6)))
+        #expect(m.contents.preferences.map(\.text) == ["我习惯简洁回答", "默认用飞书发周报"])
+        let updatedID = try #require(m.contents.preferences.last?.id)
+        #expect(m.updatePreference(id: updatedID, text: "我习惯简洁回答", at: t0.addingTimeInterval(7)))
+        #expect(m.contents.preferences.map(\.text) == ["我习惯简洁回答"])
+
+        // Re-add second preference to verify individual removals cleanly.
+        #expect(m.addPreference("默认用飞书沟通", at: t0.addingTimeInterval(8)))
+        #expect(m.contents.preferences.map(\.text) == ["默认用飞书沟通", "我习惯简洁回答"])
+
+        let prefID = try #require(m.contents.preferences.last?.id)
         #expect(m.removePreference(id: prefID))
         #expect(m.contents.preferences.map(\.text) == ["默认用飞书沟通"])
 

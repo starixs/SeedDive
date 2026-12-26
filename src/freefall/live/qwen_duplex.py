@@ -22,7 +22,7 @@ from freefall.skydive.context import is_checkpoint_resume_phrase
 from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
 from freefall.skydive.lazy_transport import LazyTransport
 from freefall.skydive.mailbox import IntentMailbox, QueuedIntent
-from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
+from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
 from freefall.types import Frame
 
 if TYPE_CHECKING:
@@ -62,7 +62,10 @@ class Speech:
     close_reason: str = "semantic"
     awaiting_asr: bool = False
     evaluated: bool = False
+    finalizing: bool = False
+    onset_hold_expired: bool = False
     created_mono: float = field(default_factory=time.monotonic)
+    local_card: tuple[str, int | None] | None = None
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -290,9 +293,13 @@ class QwenDuplex:
                     eou=EOUController(
                         default_silence_ms=self.eou_default_silence_ms,
                         speculate_without_probe=self.eou_speculate_without_probe,
+                        max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
                     ),
                 )
-                if busy:
+                key = next((k for k in getattr(a.s, "pending", {}) if k.startswith("local-")), None)
+                if key:
+                    speech.local_card = (key, seq)
+                elif busy:
                     self._hold(speech)
                     if (
                         self.speaker.state.status == "disabled"
@@ -390,6 +397,8 @@ class QwenDuplex:
         self.agent._skip_speech(f.replay_id, "superseded" if reason == "superseded" else "cancelled")
         if f.probe and not f.probe.done():
             f.probe.cancel()
+        if f.verification and not f.verification.done():
+            f.verification.cancel()
         if f.preview and not f.preview.done():
             f.preview.cancel()
         if f is self.owner:
@@ -425,6 +434,8 @@ class QwenDuplex:
         a = self.agent
         return (
             not c.early_interrupt
+            and not c.blocked
+            and not c.local_card
             and (a._busy or a._has_queued_task())
             and self.speaker.can_dispatch_action(*c.key)
             and not a._authority_block_reason(c.authority)
@@ -446,11 +457,16 @@ class QwenDuplex:
 
     async def _bound_hold(self, c):
         await asyncio.sleep(_ONSET_HOLD_S)
-        if self.current is not c or not self._can_interrupt(c):
-            self.release(c)
+        c.onset_hold_expired = True
+        if (
+            self.finishing is c
+            or c.finalizing
+            or (self.current is c and c.eou.state == EOUState.COMMITTED and not c.blocked)
+        ):
+            # finish() already owns the bounded final transcription and release.
             return
-        if c.eou.state == EOUState.COMMITTED:
-            # finish() already owns the bounded final transcription.
+        if c.blocked or self.current is not c or not self._can_interrupt(c):
+            self.release(c)
             return
 
         # Resuming speech cancels the EOU probe, never this onset snapshot.
@@ -599,8 +615,18 @@ class QwenDuplex:
 
     def _verification_done(self, queue, c, task):
         try:
-            if not task.cancelled() and self.current is c and queue is self.events:
-                self.put("speaker", (c, task))
+            if not task.cancelled():
+                if self.current is c and queue is self.events:
+                    self.put("speaker", (c, task))
+                else:
+                    exc = task.exception()
+                    if exc is not None:
+                        _log.warning(
+                            "duplex_discarded_verification_failed key=%s exc_type=%s err=%s",
+                            c.key,
+                            type(exc).__name__,
+                            redact_provider_text(error_text(exc, limit=256))[:200],
+                        )
         finally:
             queue.task_done()
 
@@ -624,21 +650,31 @@ class QwenDuplex:
                         self.agent._discard_queued_turns("superseded")
                     self.current = value
                     self.speaker.begin_utterance(*value.key)
+                elif kind == "speaker":
+                    candidate, task = value
+                    if candidate is self.current:
+                        candidate.verification = None
+                        result = task.result()
+                        if result == "cancel_to_closed":
+                            await self.discard(candidate, "speaker_rejected")
+                        elif self.speaker.state.reason == "borderline_deferred":
+                            self.release(candidate)
+                        elif result == "verified":
+                            if not candidate.onset_hold_expired:
+                                self._hold(candidate)
+                            if not candidate.sent:
+                                await self._stream_audio(candidate)
+                    elif not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            _log.warning(
+                                "duplex_discarded_verification_failed key=%s exc_type=%s err=%s",
+                                candidate.key,
+                                type(exc).__name__,
+                                redact_provider_text(error_text(exc, limit=256))[:200],
+                            )
                 elif (c := self.current) is not None:
-                    if kind == "speaker":
-                        candidate, task = value
-                        if candidate is c:
-                            c.verification = None
-                            result = task.result()
-                            if result == "cancel_to_closed":
-                                await self.discard(c, "speaker_rejected")
-                            elif self.speaker.state.reason == "borderline_deferred":
-                                self.release(c)
-                            elif result == "verified":
-                                self._hold(c)
-                                if not c.sent:
-                                    await self._stream_audio(c)
-                    elif kind == "probe":
+                    if kind == "probe":
                         candidate, token, text = value
                         if candidate is c and token == c.eou.utterance_id:
                             c.transcript = text
@@ -864,7 +900,8 @@ class QwenDuplex:
             # authority over the independently verified task in the meantime.
             self.release(c)
         elif result == "verified" and not previous.verified:
-            self._hold(c)
+            if not c.onset_hold_expired:
+                self._hold(c)
         await self._stream_audio(c, event.pcm16)
         if c.blocked:
             return verification
@@ -885,6 +922,8 @@ class QwenDuplex:
         return verification
 
     async def _stream_audio(self, c, packet=b""):
+        if c.local_card:
+            return  # local decisions never start a speculative model turn
         a = self.agent
         # Stop speculative work, but keep the utterance intact until endpointing.
         if reason := c.blocked or a._authority_block_reason(c.authority):
@@ -915,21 +954,43 @@ class QwenDuplex:
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
+        interrupt_seq = getattr(a, "_interrupt_seq", 0)
+        was_cancelled = a._cancel_event.is_set()
+        # Custom adapters can request a standalone preview outside the live audio lane.
+        standalone = not self.native_stream and self.current is None
 
         def hold(delta):
             if not c.eou.hold_mutating_action(delta):
                 outputs.append(delta)
 
         async def predict():
-            scaled = await a._run_vision(
-                scale_frame,
-                frame.jpeg,
+            options = dict(
                 frame_ts=frame.t,
                 seq=frame.seq,
                 tier="cruise",
                 budget_tokens=a.cruise_budget,
                 max_bytes=REALTIME_MAX_IMAGE_BYTES,
             )
+            scaled = passthrough_jpeg(frame.jpeg, frame.width, frame.height, **options)
+            if scaled is None:
+                scaled = await a._run_vision(scale_frame, frame.jpeg, **options)
+            # finish() clears current while the same committed speech still owns
+            # the prestreamed audio. Keep that prefix instead of appending the quiet tail.
+            finalized = self.owner is c and c.eou.state == EOUState.COMMITTED
+            stale = self.current is not c and not (self.current is None and (standalone or finalized))
+            cancelled_since = (
+                a._closed
+                or getattr(a, "_interrupt_seq", interrupt_seq) != interrupt_seq
+                or (not was_cancelled and a._cancel_event.is_set())
+            )
+            if stale or epoch != self.wire_epoch or cancelled_since:
+                # A finalized utterance must still be able to stream without a prediction.
+                if c.preview is asyncio.current_task():
+                    c.preview = None
+                active_preview = self.current.preview if self.current is not None else None
+                if active_preview is None or active_preview.done():
+                    a.context.previewing = False
+                return outputs
             await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
             return outputs
 
@@ -937,19 +998,21 @@ class QwenDuplex:
 
     async def finish(self, c):
         a = self.agent
-        self._hold(c)
-        if self.gate.utterance_id == int(c.key[1]):
-            self.gate.close_utterance()
-        if c.eou.state != EOUState.COMMITTED:
-            c.released = c.eou.commit().released_actions
-        # Move COMMITTED speech out of `self.current` into the dedicated finalizing slot
-        # so an ambient-noise "open" cannot overwrite or cancel it while ASR/speaker-verify runs.
-        if self.current is c:
-            self.current = None
-        self.finishing = c
+        c.finalizing = True
         try:
+            self._hold(c)
+            if self.gate.utterance_id == int(c.key[1]):
+                self.gate.close_utterance()
+            if c.eou.state != EOUState.COMMITTED:
+                c.released = c.eou.commit().released_actions
+            # Move COMMITTED speech out of `self.current` into the dedicated finalizing slot
+            # so an ambient-noise "open" cannot overwrite or cancel it while ASR/speaker-verify runs.
+            if self.current is c:
+                self.current = None
+            self.finishing = c
             pcm = bytes(c.eou.pcm_buf)
-            self.record_voice(c, pcm)
+            if not c.local_card:
+                self.record_voice(c, pcm)
             paused_resume_eligible = bool(
                 a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
             )
@@ -957,7 +1020,12 @@ class QwenDuplex:
             arbitrate = not self.speaker.too_short(*c.key) and (c.busy or self.rebind or paused_resume_eligible)
             check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
             wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
-            if c.probe:
+            if c.local_card:
+                if c.probe:
+                    c.probe.cancel()
+                # Require the complete utterance, never an optimistic partial transcript.
+                c.transcript = await self.transcribe(pcm)
+            elif c.probe:
                 if c.probe.done() or arbitrate or check_stop or self.speaker.state.status != "collecting":
                     c.awaiting_asr = True
                     try:
@@ -993,6 +1061,14 @@ class QwenDuplex:
                     if (not c.busy or c.early_interrupt) and reason != "cancelled":
                         await a._reject_blocked(reason)
                     return
+            if c.local_card and not fast:
+                key, seq = c.local_card
+                phrase = text.strip().removesuffix("。").strip()
+                if key in a.s.pending and phrase in ("确认", "允许本次", "取消") and seq is not None:
+                    await a.s.emit(
+                        "live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq
+                    )
+                return
             self._evaluate(c, "finished", c.close_reason)
             decision = self._decide(c, text)
             if fast or decision.clear_mailbox:
@@ -1042,6 +1118,7 @@ class QwenDuplex:
                 if resume or (c.steering and decision.cancel_inflight_step):
                     a._queue.put_nowait(("mailbox", None))
         finally:
+            c.finalizing = False
             if self.finishing is c:
                 self.finishing = None
             if self.current is c:

@@ -24,7 +24,7 @@
   },
   "x-modes": ["drive", "background"],
   "x-default-mode": "drive",
-  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "frame.inspect", "vision.tile_grid", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "audio.fallback_id"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "frame.inspect", "vision.tile_grid", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "input.open_app", "audio.fallback_id", "ui.surface.v1", "ui.pinned.v1"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "local_ax_guard_cancelled", "local_ax_guard_timeout", "local_ax_guard_confirm", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -61,9 +61,9 @@
       "client": "at most 24 drawings on screen (the oldest one not kept fades first) and 8 kept (draw_limit); never over a secure text field (draw_secure_field: only the field's frame is read, never its value); drawing turned off by the user (draw_paused)"
     },
     "user": "One Esc clears every drawing (draw.event cleared); Esc twice still stops everything. A click on a drawing's outline, label or close button dismisses it; its context menu erases it or every drawing in its window. Drawings on a window or element follow it when it moves (draw.event moved).",
-    "x-todo": {
-      "windows": "TODO: not implemented; the Windows client does not send draw, so it only gets point and the v1 lines (which it acknowledges as no input).",
-      "linux": "TODO: not implemented; same as Windows."
+    "x-support": {
+      "windows": "The native DirectComposition desktop overlay advertises draw and ink.norm1000. It checks secure field geometry, limits drawings to 24 (8 kept), and reports cleared on Esc or dismissed from the island. The overlay remains click-through.",
+      "linux": "No draw capability."
     }
   },
   "$ref": "#/$defs/Envelope",
@@ -76,10 +76,10 @@
         "type": {"enum": [
           "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
-          "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
+          "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set", "ui.action",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
-          "live.state", "live.transcript", "live.activity", "ax.query", "frame.request"
+          "live.state", "live.transcript", "live.activity", "ax.query", "frame.request", "ui.surface", "ui.surface.close"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
         "session": {"type": ["string", "null"], "maxLength": 128},
@@ -104,6 +104,7 @@
         {"if": {"properties": {"type": {"const": "routines.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/RoutinesSet"}}}},
         {"if": {"properties": {"type": {"const": "answer.insert"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AnswerInsert"}}}},
         {"if": {"properties": {"type": {"const": "draw.event"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/DrawEvent"}}}},
+        {"if": {"properties": {"type": {"const": "ui.action"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/UIAction"}}}},
         {"if": {"properties": {"type": {"const": "session.created"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SessionCreated"}}}},
         {"if": {"properties": {"type": {"const": "computer.label.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LabelUpdated"}}}},
         {"if": {"properties": {"type": {"const": "computer.commands"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Commands"}}}},
@@ -118,7 +119,9 @@
         {"if": {"properties": {"type": {"const": "live.transcript"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveTranscript"}}}},
         {"if": {"properties": {"type": {"const": "live.activity"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveActivity"}}}},
         {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}},
-        {"if": {"properties": {"type": {"const": "frame.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FrameRequest"}}}}
+        {"if": {"properties": {"type": {"const": "frame.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FrameRequest"}}}},
+        {"if": {"properties": {"type": {"const": "ui.surface"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/UISurface"}}}},
+        {"if": {"properties": {"type": {"const": "ui.surface.close"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/UISurfaceClose"}}}}
       ]
     },
     "BrainEnvelope": {
@@ -161,6 +164,7 @@
       },
       "examples": [{"client": "Freefall.app/0.3", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["drive"], "mode": "drive", "input_backend": "cgevent", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]},
                    {"client": "StarDive.app", "platform": "macos", "mode": "background", "modes": ["background"], "input_backend": "ax+pid", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.single_window"]},
+                   {"client": "stardive-windows", "platform": "windows", "mode": "drive", "modes": ["drive"], "input_backend": "win32", "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}], "capabilities": ["ax.query", "ink.norm1000", "input.open_app"]},
                    {"client": "stardive-windows", "platform": "windows", "mode": "background", "modes": ["background"], "input_backend": "win32", "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.private_click", "input.bound_type"]},
                    {"client": "StarDive.app", "platform": "macos", "modes": ["drive"], "mode": "drive", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "input_backend": "cgevent", "capabilities": ["audio.fallback_id"]}]
     },
@@ -260,7 +264,7 @@
     },
     "DrawEvent": {
       "x-events": ["draw.event"], "x-direction": "client-to-brain", "x-swift": "DrawEvent",
-      "description": "Something happened to the model's drawings that it did not do: the user cleared them (Esc, menu) or dismissed one, a drawing moved with its window or element (look again before clicking), or the user paused or resumed drawing. The brain turns it into one feedback line for the planner. ids are the drawings' @ids, when they had one. Only from clients with the draw capability. TODO: Windows and Linux.",
+      "description": "Something happened to the model's drawings that it did not do: the user cleared them (Esc, menu) or dismissed one, a drawing moved with its window or element (look again before clicking), or the user paused or resumed drawing. The brain turns it into one feedback line for the planner. ids are the drawings' @ids, when they had one. Only from clients with the draw capability. Windows supports cleared and dismissed. Linux does not advertise draw.",
       "type": "object", "required": ["kind"], "additionalProperties": false,
       "properties": {
         "kind": {"enum": ["cleared", "dismissed", "moved", "paused", "resumed"]},
@@ -367,9 +371,24 @@
         "captured": {"type": "number", "description": "When the frame's pixels were captured, on the same client clock as the frame's ts and a command result's at (never later than ts). The brain counts a frame captured after an input's at as showing that input, even when it arrives before the acknowledgement, and never one captured before. Without it the brain counts frames that arrive after the acknowledgement."},
         "tile_grid": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Base64-encoded 32x32 RGB tile grid (3072 raw bytes) computed from the privacy-masked frame on the client (e.g. Swift Metal). Never computed from unmasked secure fields or out-of-scope private windows."},
         "tile_diff_ratio": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of 32x32 luma tiles differing by at least 12 from the client's previous emitted frame."},
-        "tile_rgb_diff_ratio": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of 32x32 RGB tiles whose max channel delta is at least 12 from the client's previous emitted frame."}
+        "tile_rgb_diff_ratio": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of 32x32 RGB tiles whose max channel delta is at least 12 from the client's previous emitted frame."},
+        "diff_tiles": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 5,
+            "maxItems": 5,
+            "items": {"type": "integer", "minimum": 0}
+          },
+          "description": "Optional sparse lossless 32x32 changed tile summaries computed from privacy-masked raw pixels against the client's previous committed baseline. Each entry is [tile_idx, changed_px, max_delta, span_w, span_h] sorted by changed_px descending (capped at 32 tiles). Empty array with diff_tile_overflow=false confirms zero pixel change."
+        },
+        "diff_tile_overflow": {
+          "type": "boolean",
+          "description": "True when more than 32 tiles changed in this frame (or on an initial/resized frame without a prior baseline)."
+        }
       },
-      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483, "mapping_floor": 3, "tile_grid": "AAAA", "tile_diff_ratio": 0.03125, "tile_rgb_diff_ratio": 0.046875}]
+      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483, "mapping_floor": 3, "tile_grid": "AAAA", "tile_diff_ratio": 0.03125, "tile_rgb_diff_ratio": 0.046875, "diff_tiles": [[34, 142, 210, 14, 36]], "diff_tile_overflow": false}]
     },
     "LiveStart": {
       "x-events": ["live.start"], "x-direction": "client-to-brain", "x-swift": "LiveStart",
@@ -510,7 +529,7 @@
         "elapsed_credit_ms": {"type": "number", "minimum": 0, "description": "Elapsed milliseconds already credited since frame capture toward a wait command."},
         "readonly_mode": {"type": "boolean", "description": "True when the command originates from a read-only turn; clients must refuse mutating desktop input."},
         "sensitive_intent": {"type": "boolean", "description": "True when the active user instruction involves spending/payment or deletion; clients may require manual confirmation for icon-only or generic targets."},
-        "confirm_handoff": {"type": "boolean", "description": "True when the live orchestrator supports Codex-style pause-and-ask confirmation (voice or click) so clients may return local_ax_guard_confirm with a single-use confirm_token instead of blocking computer.commands on a short modal timer."},
+        "confirm_handoff": {"type": "boolean", "description": "True when the live orchestrator supports Codex-style pause-and-ask confirmation (voice or click) so clients may return local_ax_guard_confirm with a single-use confirm_token instead of blocking computer.commands on a short modal timer. Windows input.local_confirm requires a mutually verified screen Drive session. A zero-posted refusal opens confirm.request for up to 30 seconds. A final microphone transcript only proposes an answer. The client must approve via confirm.reply before the exact command can be resubmitted."},
         "confirm_token": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Single-use client-issued confirmation token proving the user explicitly approved this exact paused high-risk command (via voice or click). Clients verify and consume it once alongside process/surface/AX TOCTOU checks."},
         "mode": {"enum": ["drive", "background"]},
         "target": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
@@ -523,7 +542,7 @@
                         "type": "object", "required": ["table", "n"], "additionalProperties": false,
                         "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "after_click": {"description": "Background type only, following a click whose observed.text_target was bound. Require the same focused text element retained by the client for this command id. With input.bound_type on Windows, require a view captured after the binding result envelope ts. Both seq and frame_seq must name the latest verified frame and still match the client's current frame. Refuse if unavailable. Never fall back to keystrokes.", "type": "string"},
-        "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
+        "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard. Windows crops its retained shared frame locally and ignores supplied image bytes.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
       },
@@ -724,6 +743,135 @@
         "max_edge": {"type": "integer", "minimum": 1280, "maximum": 4096}
       },
       "examples": [{"max_edge": 2048}]
+    },
+    "UIAction": {
+      "x-events": ["ui.action"], "x-direction": "client-to-brain", "x-swift": "UIAction",
+      "description": "Structured user interaction event emitted from a declared micro-surface button or timer finish hook. Treated by the brain as structured user input and never bypasses safety gates or confirmations.",
+      "type": "object", "required": ["surface_id", "action"], "additionalProperties": false,
+      "properties": {
+        "surface_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+        "action": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+        "epoch": {"type": "integer", "minimum": 0},
+        "context": {"type": "object"}
+      },
+      "examples": [
+        {"surface_id": "countdown_1", "action": "timer_done", "epoch": 3},
+        {"surface_id": "choice_1", "action": "select_item", "epoch": 5, "context": {"choice": "微信"}}
+      ]
+    },
+    "UISurface": {
+      "x-events": ["ui.surface"], "x-direction": "brain-to-client", "x-swift": "UISurface",
+      "description": "Declarative A2UI-style micro-surface rendered natively by clients advertising ui.surface.v1 (and ui.pinned.v1 for corner_pill/pinned widgets). Carries only whitelisted component data, never executable code, and never replaces confirm.request or OS permission dialogs.",
+      "type": "object", "required": ["surface_id", "op", "placement", "lifecycle", "fallback_text"], "additionalProperties": false,
+      "properties": {
+        "surface_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+        "op": {"enum": ["upsert", "patch_data"]},
+        "placement": {"enum": ["island", "corner_pill"]},
+        "lifecycle": {"enum": ["ephemeral", "pinned"]},
+        "epoch": {"type": "integer", "minimum": 0},
+        "ttl_ms": {"type": "integer", "minimum": 0, "maximum": 86400000},
+        "fallback_text": {"type": "string", "minLength": 1, "maxLength": 500},
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": ["id", "type"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1, "maxLength": 64},
+              "type": {"type": "string", "minLength": 1, "maxLength": 32}
+            }
+          }
+        },
+        "data": {"type": "object"}
+      },
+      "examples": [
+        {
+          "surface_id": "countdown_1",
+          "op": "upsert",
+          "placement": "corner_pill",
+          "lifecycle": "pinned",
+          "epoch": 3,
+          "fallback_text": "已开始 10 秒倒计时。",
+          "components": [
+            {"id": "root", "type": "Row", "gap": "sm", "justify": "between", "children": ["timer", "controls"]},
+            {"id": "timer", "type": "Countdown", "duration_ms": 10000, "label": "倒计时", "sound_on_end": true},
+            {"id": "controls", "type": "Row", "gap": "sm", "children": ["pause", "close"]},
+            {"id": "pause", "type": "Button", "label": "暂停", "tone": "secondary", "local_op": {"target": "timer", "op": "toggle_pause"}},
+            {"id": "close", "type": "Button", "label": "关闭", "tone": "secondary", "local_op": {"target": "surface", "op": "dismiss"}}
+          ]
+        },
+        {
+          "surface_id": "status_1",
+          "op": "upsert",
+          "placement": "island",
+          "lifecycle": "ephemeral",
+          "epoch": 4,
+          "ttl_ms": 15000,
+          "fallback_text": "准备就绪。",
+          "data": {"summary": "准备就绪"},
+          "components": [
+            {"id": "root", "type": "Column", "gap": "sm", "children": ["title", "ok"]},
+            {"id": "title", "type": "Text", "text": {"@path": "/summary"}, "style": "title"},
+            {"id": "ok", "type": "Button", "label": "继续", "tone": "primary", "action": {"name": "continue"}}
+          ]
+        },
+        {
+          "surface_id": "status_1",
+          "op": "patch_data",
+          "placement": "island",
+          "lifecycle": "ephemeral",
+          "epoch": 4,
+          "fallback_text": "已完成。",
+          "data": {"summary": "已完成"}
+        },
+        {
+          "surface_id": "checklist_1",
+          "op": "upsert",
+          "placement": "corner_pill",
+          "lifecycle": "pinned",
+          "epoch": 5,
+          "fallback_text": "待办清单：发周报、回邮件",
+          "components": [
+            {"id": "root", "type": "Column", "gap": "sm", "children": ["list"]},
+            {"id": "list", "type": "Checklist", "title": "今日待办", "items": [
+              {"id": "t1", "text": "发周报", "checked": false},
+              {"id": "t2", "text": "回邮件", "checked": true}
+            ]}
+          ]
+        },
+        {
+          "surface_id": "choices_1",
+          "op": "upsert",
+          "placement": "island",
+          "lifecycle": "ephemeral",
+          "epoch": 6,
+          "fallback_text": "请选择联系人：张明 / 张铭",
+          "components": [
+            {"id": "root", "type": "Column", "gap": "sm", "children": ["kv", "choices"]},
+            {"id": "kv", "type": "KeyValue", "items": [{"label": "邮箱", "value": "ming@example.com", "copyable": true, "insertable": true}]},
+            {"id": "choices", "type": "ChoiceList", "action": "select_contact", "items": [
+              {"id": "c1", "title": "张明", "subtitle": "产品组 · 刚刚活跃", "badge": "微信"},
+              {"id": "c2", "title": "张铭", "subtitle": "研发组 · 昨天", "badge": "飞书"}
+            ]}
+          ]
+        }
+      ]
+    },
+    "UISurfaceClose": {
+      "x-events": ["ui.surface.close"], "x-direction": "brain-to-client", "x-swift": "UISurfaceClose",
+      "description": "Explicitly closes one surface by id, or all ephemeral surfaces when surface_id is \"*\". Set include_pinned=true only when explicitly dismissing pinned widgets too.",
+      "type": "object", "required": ["surface_id"], "additionalProperties": false,
+      "properties": {
+        "surface_id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "include_pinned": {"type": "boolean"},
+        "reason": {"type": "string", "maxLength": 120}
+      },
+      "examples": [
+        {"surface_id": "countdown_1"},
+        {"surface_id": "*", "include_pinned": false, "reason": "turn_superseded"}
+      ]
     }
   }
 }

@@ -21,11 +21,11 @@ from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _
         ("quiet", "dispatched_no_visual_change", 0.28, 0.60),
         ("late_paint", "dispatched_check_new_frame", 0.24, 0.42),
         ("digit", "dispatched_check_new_frame", 0.25, 0.50),
-        ("unproven", "effect_unknown", 0.95, 1.25),
+        ("unproven", "dispatched_no_visual_change", 0.95, 1.25),
         ("no_meta_change", "dispatched_check_new_frame", 0.19, 0.42),
         ("no_meta_change_coarse_clock", "dispatched_check_new_frame", 0.19, 0.30),
-        ("stale_meta_change", "effect_unknown", 0.95, 1.25),
-        ("flash", "effect_unknown", 0.95, 1.25),
+        ("stale_meta_change", "dispatched_no_visual_change", 0.95, 1.25),
+        ("flash", "dispatched_no_visual_change", 0.95, 1.25),
         ("flash_then_paint", "dispatched_check_new_frame", 0.44, 0.70),
     ],
 )
@@ -91,7 +91,7 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             start = time.monotonic()
             result = await agent._dispatch_dsl(cmd, raw, start)
             elapsed = time.monotonic() - start
-            assert result == (receipt, "failed" if receipt == "effect_unknown" else "observe")
+            assert result == (receipt, "observe")
             assert earliest <= elapsed < latest
             assert len(ws.commands) == 1
         finally:
@@ -160,9 +160,18 @@ def test_grid_threshold_distinguishes_default_from_fastbrain():
 
 
 @pytest.mark.parametrize("opposing", [False, True])
-def test_scaled_surface_jitter_does_not_accumulate_across_the_neighborhood(opposing):
+@pytest.mark.parametrize(
+    "source, cruise, region",
+    [
+        ((2048, 1330), (1280, 831), None),
+        ((2048, 1330), (1088, 704), None),
+        ((2048, 1122), (1152, 640), [0, 0, 1040, 570]),
+        ((2048, 1122), (1152, 640), None),
+    ],
+)
+def test_scaled_surface_jitter_does_not_accumulate_across_the_neighborhood(opposing, source, cruise, region):
     grid = bytearray([120] * (32 * 32 * 3))
-    before = _grid_frame((2048, 1330), grid, 1)
+    before = _grid_frame(source, grid, 1)
     for row in range(15, 18):
         for col in range(15, 18):
             offset = (row * 32 + col) * 3
@@ -171,12 +180,23 @@ def test_scaled_surface_jitter_does_not_accumulate_across_the_neighborhood(oppos
                 jitter = -jitter
             blue = 120 - jitter if opposing else 120 + jitter
             grid[offset : offset + 3] = bytes([120 + jitter, 120, blue])
-    after = _grid_frame((1280, 831), grid, 2)
+    after = _grid_frame(cruise, grid, 2)
+    if region:
+        for frame in (before, after):
+            frame.meta.update(region=region, windows=1)
     for a, b in [(before, after), (after, before)]:
         result = check_frame_roi_mutation(a, b, 500, 500, mean_diff_threshold=28.0)
         assert result.used_tile_grid and not result.mutated
-    after.meta["display"] = 2
-    assert check_frame_roi_mutation(before, after, 500, 500, mean_diff_threshold=28.0).mutated
+    original = after.meta
+    for change in (
+        dict(display=2),
+        dict(region=[1, 0, 1040, 570]),
+        dict(scale=1),
+        dict(windows=2),
+        dict(hold_generation=1),
+    ):
+        after.meta = original | change
+        assert check_frame_roi_mutation(before, after, 500, 500, mean_diff_threshold=28.0).mutated, change
 
 
 @pytest.mark.parametrize(
@@ -188,6 +208,8 @@ def test_scaled_surface_jitter_does_not_accumulate_across_the_neighborhood(oppos
         ("blue_to_black", (2048, 1330), (1280, 831)),
         ("popup", (2048, 1330), (1280, 831)),
         ("glyph", (2048, 1330), (1280, 831)),
+        ("glyph", (2048, 1330), (1088, 704)),
+        ("glyph", (2048, 1122), (1152, 640)),
         ("glyph", (2880, 1800), (1280, 800)),
         ("glyph", (3840, 2160), (1280, 720)),
     ],

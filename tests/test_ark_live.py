@@ -878,8 +878,9 @@ def test_live_start_retry_and_stop_over_the_v1_wire(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("bridge", [True, False])
 @pytest.mark.parametrize("receipt", ["verified", "missing", "other"])
-def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, receipt):
+def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, receipt, bridge):
     from brain_host import as_brain_host
     from freefall.config import RAIXIS_SEED
 
@@ -889,8 +890,9 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
         s = session
         s.cfg.provider = RAIXIS_SEED
         s.platform, s.mode, s.modes, s.owner = "windows", "drive", {"drive"}, True
-        records, lines, reads = [], [], []
-        s.capabilities = set(s.capabilities) | {"ax.query"}
+        records, lines, reads, sent = [], [], [], []
+        s.owner_proof = "verified"
+        s.capabilities.update({"ax.query", "input.open_app"})
 
         def desktop_send(event, **data):
             records.append((event, data))
@@ -898,7 +900,8 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
                 # The client supplies a new shared frame after the launch receipt.
                 asyncio.get_running_loop().call_soon(s.media, frame(seq=18, color="blue"))
 
-        s.desktop = SimpleNamespace(send=desktop_send, surface=lambda *_: None)
+        if bridge:
+            s.desktop = SimpleNamespace(send=desktop_send, surface=lambda *_: None)
         live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)
         original = s.ws.send
 
@@ -912,8 +915,11 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
                 return await original(raw)
             for cmd in msg["data"]["cmds"]:
                 lines.append(cmd["line"])
+                sent.append(cmd["cmd_id"])
                 observed = {"via": "windows-app", "open": "app", "opened_app": "微信" if receipt == "other" else "飞书"}
                 s.resolve(cmd["cmd_id"], {"ok": True, "observed": None if receipt == "missing" else observed})
+                if not bridge and receipt == "verified":
+                    asyncio.get_running_loop().call_soon(s.media, frame(seq=18, color="blue"))
 
         async def submit():
             await s.start("打开飞书", provider=live.backend.name)
@@ -926,8 +932,9 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
             await asyncio.wait_for(live.turn, 4)
             assert lines == ['open "飞书"']
             done = [m for e, m in records if e == "live" and m.get("state") == "done"]
-            assert len(done) == int(receipt == "verified")
-            assert reads == ([m["cmd_id"] for e, m in records if e == "ack"] if receipt == "verified" else [])
+            if bridge:
+                assert len(done) == int(receipt == "verified")
+            assert reads == (sent if receipt == "verified" else [])
             assert bool(events(s, "error")) == (receipt != "verified")
         finally:
             s.desktop = None
@@ -964,6 +971,8 @@ def test_windows_live_route(session, monkeypatch, request_text, mode, private, o
         s.cfg.provider = RAIXIS_SEED
         s.platform, s.mode, s.modes, s.owner = "windows", mode, {mode}, owner
         s.desktop = SimpleNamespace()
+        s.owner_proof = "verified"
+        s.capabilities.add("input.open_app")
         if private:
             s.target_app, s.capture_mode = "Sample", "app"
         live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)

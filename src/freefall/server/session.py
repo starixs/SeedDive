@@ -49,6 +49,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
+from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.ark import ArkConversation
 from ..live.local_wake import VoiceContext
 from ..live.seed_agent import SeedRealtimeAgent, current_action
@@ -63,6 +64,16 @@ from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from ..modes import DEFAULT_MODE, VALID_MODES, ExecutionMode, parse_mode
+from freefall.ui_surface import (
+    ActiveSurfaceRecord,
+    CAP_UI_SURFACE,
+    MAX_CONTEXT_BYTES,
+    MAX_PINNED_SURFACES,
+    SurfaceValidationError,
+    format_ui_action_prompt,
+    normalize_ui_tool_args,
+    validate_surface_payload,
+)
 from .dispatch import MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines, strategy
 from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, DisplayRequest, overview
@@ -635,6 +646,8 @@ class Session:
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        self.active_surfaces: dict[str, ActiveSurfaceRecord] = {}
+        self._surface_epoch = 0
         from ..skydive.pointer_trail import HumanPointerTrail
 
         self.pointer_trail = HumanPointerTrail()
@@ -930,8 +943,9 @@ class Session:
                 prev = self.ring.newest()
                 frame.changed = prev is None or frame.jpeg != prev.jpeg
                 self.ring.push(frame, seq=seq)
-                if hasattr(self.live, "record_frame"):
-                    self.live.record_frame(frame)
+                active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                if hasattr(active_live, "record_frame"):
+                    active_live.record_frame(frame)
             return
         if kind == 2 and self.live is not None:
             if getattr(self.live, "audio_paused", False):
@@ -1025,8 +1039,9 @@ class Session:
             ),
             seq=seq,
         )
-        if hasattr(self.live, "record_frame"):
-            self.live.record_frame(pushed)
+        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+        if hasattr(active_live, "record_frame"):
+            active_live.record_frame(pushed)
 
     async def wait_for_frame_meta(self, frame):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1332,6 +1347,29 @@ class Session:
                                 and 0.0 <= float(val) <= 1.0
                             ):
                                 f.meta[ratio_key] = float(val)
+                        validated_tiles = None
+                        if "diff_tiles" in d:
+                            from ..skydive.vision import validate_diff_tiles
+
+                            validated_tiles = validate_diff_tiles(d["diff_tiles"])
+                            if validated_tiles is not None:
+                                f.meta["diff_tiles"] = validated_tiles
+                                if validated_tiles:
+                                    f.changed = True
+                        if type(d.get("diff_tile_overflow")) is bool:
+                            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
+                            if d["diff_tile_overflow"]:
+                                f.changed = True
+                        if (
+                            validated_tiles == []
+                            and f.meta.get("diff_tile_overflow") is False
+                            and not (
+                                f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
+                            )
+                        ):
+                            # Client explicitly confirmed lossless zero change and adjacent
+                            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
+                            f.changed = False
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -1351,8 +1389,9 @@ class Session:
                             floor = d.get("mapping_floor")
                             self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
                         f.meta["meta_received"] = True
-                        if hasattr(self.live, "record_frame_meta"):
-                            self.live.record_frame_meta(f)
+                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                        if hasattr(active_live, "record_frame_meta"):
+                            active_live.record_frame_meta(f)
                         if (
                             self.desktop
                             and self.platform == "windows"
@@ -1361,7 +1400,7 @@ class Session:
                             and self.capture_mode == "screen"
                             and not self.private_capture
                             and (
-                                getattr(self.live, "spec", None) == RAIXIS_SKYDIVE
+                                getattr(active_live, "spec", None) == RAIXIS_SKYDIVE
                                 or isinstance(self.live, ArkConversation)
                                 or (
                                     isinstance(self.live, SeedRealtimeAgent)
@@ -1442,6 +1481,9 @@ class Session:
                     live_provider = d.get("live_provider")
                     if live_provider is not None and not isinstance(live_provider, str):
                         raise ValueError("invalid live_provider")
+                    if not replay:
+                        self._surface_epoch += 1
+                        self._drop_ephemeral_surfaces()
                     self.request_pointer = None
                     pointer = _point(d.get("pointer"))
                     await self.acknowledge_manual_input()
@@ -1524,7 +1566,8 @@ class Session:
                     await self.live.takeover(scope)
                 else:
                     # Session.stop owns cancellation and releasing the acting turn.
-                    record = getattr(self.live, "record_takeover", None)
+                    active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                    record = getattr(active_live, "record_takeover", None)
                     if record:
                         record(scope)
                     if scope == "escape" and (nack_id := self._speech_event_id(event)):
@@ -1532,6 +1575,7 @@ class Session:
                     else:
                         await self.stop()
                 if scope == "escape":
+                    await self.invalidate_surfaces_on_interrupt(reason="escape")
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
                 if "routines" not in self.capabilities:
@@ -1550,6 +1594,8 @@ class Session:
                 await self.insert_answer(d.get("text"))
             case "draw.event":
                 self.draw_event(d)
+            case "ui.action":
+                await self.handle_ui_action(d)
             case "live.start":
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
@@ -1646,6 +1692,144 @@ class Session:
             self.planning.draw_event(kind, ids, by)
         elif (line := draw.feedback_line(kind, ids, by)) not in self.draw_notes:
             self.draw_notes = (self.draw_notes + [line])[-4:]
+
+    def _drop_ephemeral_surfaces(self) -> None:
+        for sid in [k for k, rec in self.active_surfaces.items() if rec.lifecycle == "ephemeral"]:
+            self.active_surfaces.pop(sid, None)
+
+    async def emit_surface(self, payload: dict) -> dict:
+        """Validate, register, and emit a `ui.surface` event (or fall back to `say`)."""
+        validated = validate_surface_payload(
+            payload,
+            capabilities=self.capabilities,
+            default_epoch=self._surface_epoch,
+        )
+        if CAP_UI_SURFACE not in self.capabilities:
+            await self.emit("say", text=validated.fallback_text)
+            return {"ok": True, "fallback": "say", "surface_id": validated.surface_id}
+
+        if validated.op == "patch_data":
+            if validated.surface_id not in self.active_surfaces:
+                raise SurfaceValidationError(f"unknown surface_id {validated.surface_id!r} for patch_data")
+        else:
+            if validated.lifecycle == "ephemeral":
+                self._drop_ephemeral_surfaces()
+            else:
+                pinned_ids = [
+                    k
+                    for k, rec in self.active_surfaces.items()
+                    if rec.lifecycle == "pinned" and k != validated.surface_id
+                ]
+                while len(pinned_ids) >= MAX_PINNED_SURFACES:
+                    evicted = pinned_ids.pop(0)
+                    self.active_surfaces.pop(evicted, None)
+                    await self.emit("ui.surface.close", surface_id=evicted, include_pinned=True, reason="limit")
+            self.active_surfaces[validated.surface_id] = ActiveSurfaceRecord(
+                surface_id=validated.surface_id,
+                placement=validated.placement,
+                lifecycle=validated.lifecycle,
+                epoch=validated.epoch,
+                allowed_actions=validated.allowed_actions,
+                finish_actions=validated.finish_actions,
+            )
+
+        await self.emit("ui.surface", **validated.wire)
+        return {
+            "ok": True,
+            "surface_id": validated.surface_id,
+            "placement": validated.placement,
+            "lifecycle": validated.lifecycle,
+        }
+
+    async def close_surface(
+        self,
+        surface_id: str,
+        *,
+        include_pinned: bool = False,
+        reason: str | None = None,
+    ) -> dict:
+        """Remove surface records and notify supporting clients via `ui.surface.close`."""
+        if not isinstance(surface_id, str) or not (1 <= len(surface_id) <= 64):
+            raise SurfaceValidationError("invalid surface_id")
+        if surface_id == "*":
+            to_drop = [k for k, rec in self.active_surfaces.items() if include_pinned or rec.lifecycle == "ephemeral"]
+            for k in to_drop:
+                self.active_surfaces.pop(k, None)
+        else:
+            self.active_surfaces.pop(surface_id, None)
+
+        if CAP_UI_SURFACE in self.capabilities:
+            wire: dict = {"surface_id": surface_id}
+            if include_pinned:
+                wire["include_pinned"] = True
+            if reason:
+                wire["reason"] = str(reason)[:120]
+            await self.emit("ui.surface.close", **wire)
+        return {"ok": True, "surface_id": surface_id}
+
+    async def dispatch_ui_tool(self, args: dict) -> dict:
+        """Unified entry point for Live/Planner `ui` tool or DSL calls."""
+        try:
+            kind, normalized = normalize_ui_tool_args(args)
+            if kind == "close":
+                return await self.close_surface(
+                    normalized["surface_id"],
+                    include_pinned=bool(normalized.get("include_pinned", False)),
+                    reason=normalized.get("reason"),
+                )
+            return await self.emit_surface(normalized)
+        except SurfaceValidationError as exc:
+            return {"ok": False, "error": str(exc)[:200]}
+
+    async def invalidate_surfaces_on_interrupt(self, *, reason: str = "escape") -> None:
+        """Clear ephemeral surfaces and invalidate deferred `on_finish` callbacks on pinned ones."""
+        self._surface_epoch += 1
+        had_ephemeral = any(rec.lifecycle == "ephemeral" for rec in self.active_surfaces.values())
+        self._drop_ephemeral_surfaces()
+        for rec in self.active_surfaces.values():
+            if rec.lifecycle == "pinned":
+                rec.finish_invalidated = True
+        if had_ephemeral and CAP_UI_SURFACE in self.capabilities:
+            await self.emit("ui.surface.close", surface_id="*", include_pinned=False, reason=reason[:120])
+
+    async def handle_ui_action(self, d: dict) -> None:
+        """Validate a client `ui.action` and route it as structured user input through safety gates."""
+        surface_id = d.get("surface_id")
+        action = d.get("action")
+        epoch = d.get("epoch")
+        context = d.get("context")
+        if not isinstance(surface_id, str) or not (1 <= len(surface_id) <= 64):
+            raise ValueError("invalid ui.action surface_id")
+        if not isinstance(action, str) or not (1 <= len(action) <= 64):
+            raise ValueError("invalid ui.action action")
+        if epoch is not None and (type(epoch) is not int or epoch < 0):
+            raise ValueError("invalid ui.action epoch")
+        if context is not None:
+            if not isinstance(context, dict):
+                raise ValueError("invalid ui.action context")
+            if len(json.dumps(context, ensure_ascii=False).encode("utf-8")) > MAX_CONTEXT_BYTES:
+                raise ValueError("ui.action context too large")
+
+        record = self.active_surfaces.get(surface_id)
+        if record is None or action not in record.allowed_actions:
+            return
+        if record.epoch is not None and epoch is not None and epoch < record.epoch:
+            return
+        if action in record.finish_actions:
+            if record.finish_invalidated:
+                return
+            record.finish_invalidated = True
+        if record.lifecycle == "ephemeral":
+            self.active_surfaces.pop(surface_id, None)
+
+        self._surface_epoch += 1
+        text = format_ui_action_prompt(surface_id, action, context)
+        await self.acknowledge_manual_input()
+        from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+        if isinstance(self.live, QwenDirectLiveAgent) and self.live.submit_text(text, pointer=None):
+            return
+        await self.start(text, user=True)
 
     def describe(self, t):
         if t is None:
@@ -1838,16 +2022,11 @@ class Session:
                     )
                     b.hints.append(hint)
                     b.private_hints.append(hint)
-        if (
-            planning
-            and self.desktop
-            and self.owner
-            and self.platform == "windows"
-            and self.mode == "drive"
-            and not self.private_capture
-        ):
+        if planning and windows_desktop_open(self):
             b.hints.append(
-                'To launch or activate an installed Windows app, use open "Exact display name" alone. '
+                'To launch or activate an installed Windows app, use open "Exact display name" alone, '
+                "using the app's exact Start menu name in this computer's display language (never translate it: "
+                "on a Chinese Windows write the Chinese name). "
                 "Never give paths, links or arguments. End the turn there and check the new foreground window. "
                 "If activation is uncertain, check the new screen before considering any further action."
             )
@@ -2003,13 +2182,8 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.desktop_memory is not None:
-            try:
-                self.desktop_memory.record(safe_title)
-            except (OSError, ValueError):
-                pass
-            else:
-                self.memory = self.desktop_memory.context()
+        if self.desktop_memory is not None and outcome == "done":
+            self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
         await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
@@ -2026,15 +2200,19 @@ class Session:
         # A newly enabled Windows store can still be empty on the first voice turn.
         return bool(self.memory) or self.desktop_memory is not None
 
+    def _record_desktop_memory(self, title: str) -> None:
+        if self.desktop_memory is None:
+            return
+        try:
+            self.desktop_memory.record(title)
+        except (OSError, ValueError):
+            if self.desktop is not None:
+                self.desktop.send("status", label="本机记忆写入失败")
+        else:
+            self.memory = self.desktop_memory.context()
+
     def mark_user_task(self, task):
         self.user_tasks.add(task.id)
-        if self.desktop_memory is not None:
-            try:
-                self.desktop_memory.record(task.title)
-            except (OSError, ValueError):
-                self.desktop.send("status", label="本机记忆写入失败")
-            else:
-                self.memory = self.desktop_memory.context()
 
     @property
     def history(self):
@@ -2128,6 +2306,8 @@ class Session:
         self._qwen_text_scope = None
         if agent is not None:
             self._skydive_text_epoch = max(self._skydive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
+            if self.live is None:
+                self.click_history = None
             self._track_retiring_live(agent)
             await agent.stop_stream(self._live_writes)
 
@@ -2375,10 +2555,11 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A named provider normally forces planning. Only the owner's active
         # gateway turn may take the local app/scroll path after transcription.
+        can_open = windows_desktop_open(self, target_mode)
         local_voice = (
             linked_voice
             and self.owner
-            and self.desktop is not None
+            and (self.desktop is not None or can_open)
             and self.platform == "windows"
             and target_mode == ExecutionMode.DRIVE
             and not self.private_capture
@@ -2404,18 +2585,11 @@ class Session:
                 intent = None
             self.idle()  # another task may have started during the table read
             validate_voice()
-            if intent and local_voice and intent.kind not in ("open", "scroll", "repeat"):
-                intent = None
-            if intent and intent.kind == "open" and self.platform == "windows" and self.desktop:
-                # Leave links, paths, private and background interactions to the
-                # regular planner. Never launch outside the selected desktop.
-                if (
-                    not self.owner
-                    or self.private_capture
-                    or target_mode != ExecutionMode.DRIVE
-                    or any(c in intent.text for c in (":", "/", "\\"))
-                ):
+            if intent and intent.kind == "open" and self.platform == "windows":
+                if not can_open or not windows_app_name(intent.text):
                     intent = None
+            elif intent and local_voice and (self.desktop is None or intent.kind not in ("scroll", "repeat")):
+                intent = None
             # Linux Background acts on elements only, so pointer/key instant
             # lines are always refused there. Let the planner use type #N /
             # press #N instead; `open` keeps its instant path.
@@ -2976,6 +3150,8 @@ class Session:
                     )
             self.remember(t, outcome)
             if self.desktop_memory is not None:
+                if result.status == "done" and t.id in self.user_tasks:
+                    self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -3283,6 +3459,8 @@ class Session:
             outcome = "done" if status == "done" else f"not finished ({status}); {reason}"
             self.remember(t, outcome)
             if self.desktop_memory is not None:
+                if status == "done" and t.id in self.user_tasks:
+                    self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
         self.tasks.done(t.id)
         self.current = None
@@ -3329,16 +3507,27 @@ class Session:
 
     def _make_windows_audio_gate(self, settings):
         """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
-        from ..audio.silero import SileroDetector
-        from ..skydive.audio_gate import AudioGate
+        from freefall.audio.silero import SileroDetector
+        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
+            _log.warning(
+                "session_windows_firered_vad_unavailable session_id=%s mode=%s reason=%s",
+                self.id,
+                getattr(self.mode, "value", self.mode),
+                detector.reason or detector.backend,
+            )
             raise LiveStartError(
                 f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
                 "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
             )
-        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
+        return AudioGate(
+            detector=detector,
+            profile=settings,
+            allow_fallback=False,
+            max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
+        )
 
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
@@ -3352,6 +3541,14 @@ class Session:
                 return
             if self.live is not None:
                 if not getattr(self.live, "audio_paused", False):
+                    await self.emit(
+                        "live.state",
+                        on=True,
+                        provider=getattr(getattr(self.live, "backend", None), "name", None)
+                        or (provider or self.cfg.live_provider),
+                        fps=getattr(getattr(self.live, "backend", None), "max_fps", None),
+                        audio_rate=24000,
+                    )
                     return
                 resuming_paused = True
             else:
@@ -3524,14 +3721,19 @@ class Session:
                     ):
                         from pathlib import Path
 
-                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
-                        from ..live.speaker_lock import SpeakerExecutionLock
+                        from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from freefall.live.speaker_lock import SpeakerExecutionLock
 
                         try:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
                             )
-                        except Exception:
+                        except Exception as exc:
+                            _log.warning(
+                                "session_windows_speaker_init_failed session_id=%s path=skydive exc_type=%s",
+                                self.id,
+                                type(exc).__name__,
+                            )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._skydive_start != opening:
                             return
@@ -3599,14 +3801,23 @@ class Session:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
                             )
-                        except Exception:
+                        except Exception as exc:
+                            _log.warning(
+                                "session_windows_speaker_init_failed session_id=%s path=ark exc_type=%s",
+                                self.id,
+                                type(exc).__name__,
+                            )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if loaded:
-                            from ..audio.speaker_profile import WindowsVoiceFilter
+                            from freefall.audio.speaker_profile import WindowsVoiceFilter
 
                             profile, encoder = loaded
                             agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
-                    if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
+                    if (
+                        cand_vendor == "raixis"
+                        and (self.desktop or (self.owner and resolve_platform(self.platform) == "windows"))
+                        and os.environ.get("STARDIVE_LIVE") == "1"
+                    ):
                         agent.vad.guard_quiet_onsets = True
                         if "STARDIVE_WINDOWS_ASR" in os.environ:
                             from .windows_ui import take_asr

@@ -106,6 +106,16 @@ final class IslandSession: ObservableObject {
     private var adapter: IslandInputSource?
     private var generation = UUID()
 
+    /// Show Day-1 clickable starter tasks beneath the idle/typing pill until
+    /// the user has completed 3 tasks or dismissed the row.
+    var showsStarterRow: Bool {
+        state.showsStarterCards
+            && !state.needsRaixisSignIn
+            && !state.live
+            && !state.listeningPaused
+            && (phase == .ready || phase == .typing || isPausedListeningPhase)
+    }
+
     /// Reserve space for real controls first, then as many lines as are needed
     /// up to the reading limit. Longer text scrolls without moving the controls.
     var size: CGSize {
@@ -119,6 +129,10 @@ final class IslandSession: ObservableObject {
         } else if (phase == .listening || phase == .typing)
             && (state.live || state.usesUnifiedIsland) {
             result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
+        }
+        if showsStarterRow {
+            result.width = max(result.width, 468)
+            result.height += 40
         }
         let text: String
         switch content {
@@ -138,6 +152,10 @@ final class IslandSession: ObservableObject {
             attributes: [.font: font, .paragraphStyle: style])
         let decisionHint: CGFloat = decision && state.live && state.pendingDecision?.voice != true ? 27 : 0
         let optionRow: CGFloat = phase == .reply && !state.questionOptions.isEmpty ? 40 : 0
+        if phase == .reply && state.surfaceStore.ephemeralSurface != nil {
+            result.height = min(340, max(172, ceil(measured.height) + 124))
+            return result
+        }
         let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 + optionRow : 114)
         result.height += decisionHint + optionRow
         result.height = min(result.height, max(decision ? 142 : 116 + optionRow, ceil(measured.height) + chrome))
@@ -167,6 +185,7 @@ final class IslandSession: ObservableObject {
     private var invitation = false
     private var awaitingSpeech = false
     private var latestAnswer: String?
+    private var latestSurfaceID: String?
     private var latestTask: String?
     private var lastProblem: String?
     private var lastDecision: Double?
@@ -203,6 +222,7 @@ final class IslandSession: ObservableObject {
             self.schedule()
         }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
+        state.surfaceStore.$ephemeralSurface.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         // DrawingStore also publishes a 60 Hz clock. Only real board changes
@@ -317,6 +337,7 @@ final class IslandSession: ObservableObject {
         case .dismiss:
             state.cancelLiveStart()
             guard !state.canStop, !state.waitingForDecision else { return }
+            state.surfaceStore.dismissEphemeral()
             editing = false
             finishEditing()
             cancelWait()
@@ -374,6 +395,12 @@ final class IslandSession: ObservableObject {
         refresh()
     }
 
+    func runStarter(_ prompt: String) {
+        guard state.pendingDecision == nil else { return }
+        state.draft = prompt
+        submit()
+    }
+
     private func prepareRequest() {
         state.progress(.idle)
         presented = true
@@ -383,7 +410,9 @@ final class IslandSession: ObservableObject {
         cancelWait()
         completion = ""
         latestAnswer = nil
+        latestSurfaceID = nil
         lastProblem = nil
+        state.surfaceStore.dismissEphemeral()
         state.answer = nil
         state.answerIsProblem = false
         state.barDetail = ""
@@ -416,7 +445,7 @@ final class IslandSession: ObservableObject {
     }
 
     private var shouldSuppressTimeout: Bool {
-        state.canStop || (phase == .reply && state.turnProgress == .question)
+        state.canStop || (phase == .reply && (state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil))
     }
 
     private var isPausedListeningPhase: Bool {
@@ -461,7 +490,10 @@ final class IslandSession: ObservableObject {
         let changed = phase != next
         let replaced = content != payload
         guard changed || replaced else {
-            if (next == .ready || next == .reply) && panelSize != size { panelSize = size; didChange(next) }
+            if (next == .ready || next == .reply || next == .typing || next == .listening) && panelSize != size {
+                panelSize = size
+                didChange(next)
+            }
             if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
             return
         }
@@ -500,20 +532,24 @@ final class IslandSession: ObservableObject {
         let speech = state.live || state.listening || state.awaitingLiveStart
         let busy = running || thinking || speech
         let freshAnswer = state.answer != nil && state.answer != latestAnswer
+        let activeSurface = state.surfaceStore.ephemeralSurface
+        let freshSurface = activeSurface != nil && activeSurface?.id != latestSurfaceID
         let model = state.overlay.model
         let error = model.state == .error ? model.labelText : nil
         let newError = error != nil && error != lastProblem
         lastProblem = error
-        let result = freshAnswer && !state.answerIsProblem
+        let result = (freshAnswer && !state.answerIsProblem) || freshSurface
         let failureDuringUse = (freshAnswer || newError) && (wasBusy || (presented && !invitation))
         if result || failureDuringUse || busy {
             presented = true
             invitation = false
         }
-        if freshAnswer || newError || running || activity == .thinking || state.arkCaptureIssue != nil { cancelWait() }
+        if freshAnswer || freshSurface || newError || running || activity == .thinking || state.arkCaptureIssue != nil { cancelWait() }
         if running || thinking { completion = "" }
         if state.answer == nil { latestAnswer = nil }
         if freshAnswer { latestAnswer = state.answer }
+        if activeSurface == nil { latestSurfaceID = nil }
+        if freshSurface { latestSurfaceID = activeSurface?.id }
         // A continuous microphone can outlive many turns. Consume each
         // result now, so muting later cannot replay the previous task.
         if wasBusy && !running && !thinking, let id = latestTask,
@@ -567,7 +603,9 @@ final class IslandSession: ObservableObject {
             }
             return
         }
-        if let answer = state.answer, !answer.isEmpty {
+        if let surface = state.surfaceStore.ephemeralSurface {
+            set(.reply, .text(surface.surface.fallbackText))
+        } else if let answer = state.answer, !answer.isEmpty {
             set(.reply, .text(answer))
         } else if state.live {
             set(.listening)

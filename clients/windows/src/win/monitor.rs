@@ -104,6 +104,13 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+// Only a left click on our nonactivating confirmation surface belongs to
+// the card. All other physical input continues to advance the epoch fence.
+static CONFIRM_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub fn set_confirm_window(hwnd: isize) {
+    CONFIRM_HWND.store(hwnd, Ordering::Release);
+}
+
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
@@ -115,6 +122,14 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 hooks::WM_LBUTTONDOWN | hooks::WM_RBUTTONDOWN | hooks::WM_MBUTTONDOWN => mark("button_down_seen"),
                 hooks::WM_LBUTTONUP | hooks::WM_RBUTTONUP | hooks::WM_MBUTTONUP => mark("button_up_seen"),
                 _ => {}
+            }
+        }
+        let island = CONFIRM_HWND.load(Ordering::Acquire);
+        if island != 0 && wparam.0 as u32 == hooks::WM_LBUTTONDOWN {
+            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+            // SAFETY: point belongs to the hook structure. Always pass the event to Windows.
+            if unsafe { GetAncestor(WindowFromPoint(m.pt), GA_ROOT) }.0 as isize == island {
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
         }
         let mut event = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now());
@@ -212,6 +227,7 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
+        set_confirm_window(0);
         detach_final_gate();
         if let Some(sink) = SINK.get()
             && let Ok(mut g) = sink.lock()

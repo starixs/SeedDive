@@ -84,9 +84,19 @@ impl SentTiles {
                 .count();
             out.rgb_change_ratio = rgb as f64 / TILE_GRID_TILES as f64;
             out.luma_change_ratio = luma as f64 / TILE_GRID_TILES as f64;
+            // Local drift baseline may still match an earlier frame while adjacent
+            // emitted grids clearly differ (e.g. 140 -> 151 -> 131). Preserve the
+            // change signal so downstream never treats an empty local diff as static.
+            if (rgb > 0 || luma > 0) && out.diff_tiles.is_empty() && !out.diff_tile_overflow {
+                out.changed = true;
+                out.diff_tile_overflow = true;
+            }
         } else {
             out.rgb_change_ratio = 1.0;
             out.luma_change_ratio = 1.0;
+            if out.diff_tiles.is_empty() {
+                out.diff_tile_overflow = true;
+            }
         }
         Some(out)
     }
@@ -176,6 +186,10 @@ mod tests {
             assert_eq!(local.rgb_change_ratio, 1.0 - expected);
             let wire = stage(&mut sent, Arc::new(local));
             assert_eq!((wire.rgb_change_ratio, wire.luma_change_ratio), (expected, expected));
+            if expected > 0.0 {
+                assert!(wire.changed);
+                assert!(wire.diff_tile_overflow || !wire.diff_tiles.is_empty());
+            }
         }
     }
 

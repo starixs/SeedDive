@@ -502,7 +502,7 @@ def test_qwen_direct_streaming_overlay_preview_remaps_crop_coords():
 @pytest.mark.parametrize(
     "case", ["continue", "new_goal", "new_screen", "both", "late_switch", "disconnect", "empty_ws", "revoke"]
 )
-def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypatch, capsys):
+def test_checkpoint_click_inspect_keeps_full_screen_even_after_reconnect(case, monkeypatch, capsys):
     from test_qwen_live_control import Client
 
     async def run():
@@ -514,7 +514,13 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
             replies.insert(1, "inspect 670 631")
         adapter = _RecordingRealtimeAdapter(monkeypatch, replies, reconnect=reconnect)
         agent = s.live = QwenDirectLiveAgent(
-            s, adapter=adapter, heartbeat_s=0.05, max_steps=3, enable_roi_guard=False, db_path=":memory:"
+            s,
+            adapter=adapter,
+            heartbeat_s=0.05,
+            max_steps=1,
+            max_observe_steps=2,
+            enable_roi_guard=False,
+            db_path=":memory:",
         )
 
         async def show(seq, color, width=1280, height=720):
@@ -537,7 +543,7 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
             await show(1, (30, 40, 50))
             await agent._run_utterance(None, "点击左下角按钮", text_input=True)
             assert client.commands == ["click 320 540"]
-            assert agent.stats["last_error"] == "effect_unknown"
+            assert agent.stats["checkpoint_pauses"] == 1
             if case == "revoke":
                 agent.revoke_memory()
                 assert agent._inspect_next_turn is None
@@ -568,14 +574,14 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
     assert frames[0].tier == "cruise" and frames[0].crop_box is None
     if case == "revoke":
         return
-    if case == "continue":
-        assert frames[1].tier == "inspect"
-        assert frames[1].crop_box == compute_roi_crop_box(1280, 720, (250, 750))
+    if case in ("continue", "disconnect", "empty_ws"):
+        assert frames[1].tier == "inspect" and frames[1].crop_box is None
         assert any(
-            "inspect_src=click_loop" in line and "roi=1" in line for line in capsys.readouterr().err.splitlines()
+            "inspect_src=click_loop" in line and "roi=1" not in line for line in capsys.readouterr().err.splitlines()
         )
-        assert frames[2].tier == "inspect" and frames[2].crop_box is not None
-        assert frames[2].tiles <= ROI_CROP_TOKEN_BUDGET
+        if case == "continue":
+            assert frames[2].tier == "inspect" and frames[2].crop_box == compute_roi_crop_box(1280, 720, (670, 631))
+            assert frames[2].tiles <= ROI_CROP_TOKEN_BUDGET
     else:
         if case == "late_switch":
             assert frames[1].seq == 2
@@ -587,16 +593,14 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
 @pytest.mark.parametrize(
     "keep, high, prior, can_crop", [(2, None, 0, False), (3, None, 0, True), (2, 10, 6, True), (2, 10, 7, False)]
 )
-def test_resumed_click_needs_a_full_screen_after_upcoming_eviction(monkeypatch, keep, high, prior, can_crop):
+def test_explicit_inspect_needs_a_full_screen_after_upcoming_eviction(monkeypatch, keep, high, prior, can_crop):
     from test_qwen_live_control import Client
     from test_skydive_ws_window import _step
 
     async def run():
         client = Client("frozen")
         s = client.session
-        adapter = _RecordingRealtimeAdapter(
-            monkeypatch, ["done ok"] * prior + ["inspect 500 500", "inspect 500 500", "click 500 500", "done ok"]
-        )
+        adapter = _RecordingRealtimeAdapter(monkeypatch, ["done ok"] * prior + ["inspect 500 500"] * 3 + ["done ok"])
         adapter.max_hot_ws_turns = keep
         adapter.prune_high_water = high
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
@@ -607,15 +611,13 @@ def test_resumed_click_needs_a_full_screen_after_upcoming_eviction(monkeypatch, 
                 turn, reply = await _step(adapter, agent.context, seq, text="查看进度")
                 agent.context.finish_turn(turn, reply, "ok")
             client.frame(prior + 1)
-            await agent._run_utterance(None, "点击中间按钮", text_input=True)
-            assert client.commands == ["click 320 200"]
-            assert agent.stats["last_error"] == "effect_unknown"
-            assert [frame.crop_box is not None for frame in adapter.frames[prior:]] == [False, True, True]
-            await agent._run_utterance(None, "继续", text_input=True)
+            await agent._run_utterance(None, "请检查列表里的细节", text_input=True)
             assert len(adapter.frames) == prior + 4
+            assert [frame.crop_box is not None for frame in adapter.frames[prior:-1]] == [False, True, True]
+            assert adapter.frames[-1].tier == "inspect"
             assert (adapter.frames[-1].crop_box is not None) is can_crop
             assert ("上一轮整屏画面仍在会话上下文中" in adapter.texts[-1]) is can_crop
-            assert client.commands == ["click 320 200"]
+            assert not client.commands
         finally:
             await agent.close()
 
@@ -628,12 +630,11 @@ def test_inspect_socket_retired_before_scaling_returns_uses_same_full_frame(monk
     async def run():
         client = Client("frozen")
         s = client.session
-        adapter = _RecordingRealtimeAdapter(monkeypatch, ["click 500 500", "done ok"], reconnect=True)
+        adapter = _RecordingRealtimeAdapter(monkeypatch, ["inspect 500 500", "done ok"], reconnect=True)
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
         await agent.start()
         try:
             client.frame(1)
-            await agent._run_utterance(None, "点击中间按钮", text_input=True)
             run_vision = agent._run_vision
             retired = []
 
@@ -645,11 +646,11 @@ def test_inspect_socket_retired_before_scaling_returns_uses_same_full_frame(monk
                 return result
 
             monkeypatch.setattr(agent, "_run_vision", retire_during_scale)
-            await agent._run_utterance(None, "继续", text_input=True)
+            await agent._run_utterance(None, "请检查列表里的细节", text_input=True)
             assert retired == [1] and adapter.frames[-1].seq == 1
             assert adapter.frames[-1].crop_box is None
             assert "上一轮整屏画面仍在会话上下文中" not in adapter.texts[-1]
-            assert client.commands == ["click 320 200"]
+            assert not client.commands
         finally:
             await agent.close()
 
@@ -686,6 +687,37 @@ def test_cropped_upload_rechecks_context_after_transport_open(monkeypatch, retir
                 assert len(images) == 2 and images[-1] == crop.b64()
         finally:
             await transport.close()
+            ctx.store.close()
+
+    asyncio.run(run())
+
+
+def test_cropped_upload_rechecks_after_deferred_prompt_reconnect(monkeypatch):
+    from dataclasses import replace
+
+    from test_skydive_ws_window import _frame, _Peer, _step, _Turn
+
+    async def run():
+        ctx = ContextManager("sys")
+        old, fresh = _Peer([_Turn(reply="done ok")]), _Peer([_Turn(reply="done ok")])
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[old, fresh]))
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
+        try:
+            turn, reply = await _step(adapter, ctx, 1, text="查看列表")
+            ctx.finish_turn(turn, reply, "ok")
+            crop = replace(_frame(2), src_width=128, src_height=128, crop_box=(0, 0, 64, 64))
+            assert await adapter.push_live_audio(bytes(640))
+            await adapter.update_system_prompt("revised")
+            await adapter.clear_live_audio()
+            monkeypatch.setattr(old, "recv", AsyncMock(side_effect=ConnectionResetError()))
+            with pytest.raises(ConnectionError, match="crop"):
+                async for _ in adapter.stream_turn(context=ctx, frame=crop, user_text="继续"):
+                    pytest.fail("no reply without a full-frame reference")
+            assert adapter._ws is fresh
+            assert not any(e["type"] in ("input_image_buffer.append", "response.create") for e in fresh.sent)
+        finally:
+            await adapter.close()
+            ctx.store.close()
 
     asyncio.run(run())
 
@@ -705,7 +737,7 @@ def test_oscillation_keeps_full_screen_for_another_route(monkeypatch):
         try:
             await agent._run_utterance(None, "找到导出报表页面", text_input=True)
             assert "震荡" in adapter.texts[2] and "请切高清" not in adapter.texts[2]
-            assert adapter.frames[2].tier == "cruise" and adapter.frames[2].crop_box is None
+            assert adapter.frames[2].tier == "inspect" and adapter.frames[2].crop_box is None
         finally:
             await agent.close()
 

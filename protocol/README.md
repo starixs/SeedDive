@@ -251,6 +251,11 @@ Older clients ignore these optional fields. Strict guarded commands
 (`private_click_seq`, `single_window`, and Windows `after_click`) must omit
 them so their minimal wire proofs stay intact.
 
+Windows desktop clients advertise `input.open_app` for native activation by
+exact installed display name in owner-authenticated, full-screen Drive sessions.
+After `open`, check the matching `windows-app` receipt and query `open_cmd_id`
+on a fresh frame to confirm foreground focus before continuing.
+
 Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
 `coord_space: "norm_1000"` (plus optional `frame_ts` and `epoch`), mapping the
 0..1000 normalized screen grid directly to display coordinates in one step.
@@ -290,10 +295,40 @@ scope revocation, and Escape emergency stops.
 Clients that advertise `vision.tile_grid` attach an optional 32x32 RGB tile
 summary (`tile_grid`, base64-encoded 3072 raw bytes) and frame-to-frame change
 ratios (`tile_diff_ratio` for luma, `tile_rgb_diff_ratio` for max-channel RGB)
-to single-stream `media.frame.meta` events. The client computes these values
+to single-stream `media.frame.meta` events. They may also attach optional
+sparse fine-grained per-tile pixel-diff summaries (`diff_tiles`: up to 32
+entries of `[tile_idx, changed_px, max_delta, span_w, span_h]` sorted by
+`changed_px` descending, plus `diff_tile_overflow: bool`) computed from the
+same privacy-masked pixels against the client's previous committed baseline so
+localized small UI updates (e.g., single digits, checkboxes, 1px focus rings)
+can be confirmed without JPEG decoding. The client computes these values
 strictly from privacy-masked pixels (after secure-field redaction and
 Private-mode window masking) so no out-of-scope or password content leaves the
 device. The brain validates the payload at the wire boundary and consumes it
-without decoding the JPEG; clients without `vision.tile_grid` keep the existing
-server-side fallback. Multi-display `screen.segments.v1` headers omit these
-fields to stay within their 2048-byte metadata limit.
+without decoding the JPEG; clients without `vision.tile_grid` or `diff_tiles`
+keep the existing server-side fallback. Multi-display `screen.segments.v1`
+headers omit these fields to stay within their 2048-byte metadata limit.
+
+### Declarative micro-surfaces (`ui.surface.v1`, `ui.pinned.v1`)
+
+Clients advertising `ui.surface.v1` can render bounded declarative A2UI-style
+micro-surfaces (`ui.surface` / `ui.surface.close`) natively inside their island
+UI without accepting executable HTML, CSS, or scripts. Clients advertising
+`ui.pinned.v1` also support pinned desktop widgets (`placement: "corner_pill"`,
+`lifecycle: "pinned"`) such as locally ticking countdowns.
+
+- `ui.surface` carries only whitelisted component definitions (at most 32 nodes
+  per surface), optional `@path`-bound data, an optional `epoch` fence, and a
+  required `fallback_text` used for accessibility and older/headless clients.
+- Local widget operations (`local_op`, such as pausing/resetting a countdown or
+  dismissing a surface) execute entirely on the client with zero round-trips.
+- User interactions that need the brain (`ui.action`) carry `surface_id`,
+  `action`, optional `epoch`, and resolved `context`. The brain validates the
+  surface registration and epoch and routes the action as structured user input
+  through the normal safety gates — never bypassing confirmations or
+  `readonly_mode`.
+- Hard security boundaries (`confirm.request`, sharing consent, OS permissions)
+  remain native client-owned UI and are never rendered via `ui.surface`.
+- On an Escape stop (`computer.input.nack` with `scope: "escape"`) or sharing
+  scope change, clients clear ephemeral island surfaces and keep pinned visual
+  widgets visible while invalidating any pending `on_finish` brain callbacks.

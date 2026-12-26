@@ -453,7 +453,12 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await new Promise(resolve=>setImmediate(resolve));
     const stream=tasks.at(-1).stream;
     events.live({payload:{stream,kind:"state",on:true}});
+    assert.ok(ids.mic.classList.contains("listening"));
+    events["native-mic"]({payload:{stream,kind:"level",rms:0.03}});
+    assert.equal(ids.voiceSignal.dataset.phase,"listening","speech must keep the microphone visible");
     await ids.mic.onclick({isTrusted:true});
+    assert.equal(ids.voiceSignal.dataset.phase,"idle");
+    assert.ok(!ids.mic.classList.contains("listening"));
     assert.ok(nativeCalls.some(([k,v])=>k==="stop"&&v===stream),"mute must stop native WASAPI mic");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false}]));
     await ids.mic.onclick({isTrusted:true});
@@ -547,6 +552,13 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.cancel();
     assert.equal(ids.confirmBar.hidden,true);
     assert.equal(pill.classList.contains("has-confirm"),false);
+  events.confirm_request({payload:{confirmId:"local-c5",summary:"高风险按键",countdownS:30}});
+  const [allow, cancel]=ids.confirmBar.children[1].children;
+  assert.equal(allow.textContent,"确认");
+  assert.equal(cancel.textContent,"取消");
+  await cancel.onclick({isTrusted:true});
+  assert.equal(replies.at(-1).approved,false);
+  assert.equal(replies.at(-1).confirmId,"local-c5");
   }
   console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
 })().catch(error=>{console.error(error);process.exitCode=1});
