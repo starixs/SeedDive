@@ -248,10 +248,15 @@ import Testing
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func startsTheRepoBrainAndStopsIt() {
         let b = repoBrain("live")
         let port = freePort()
+        let deadline = Date().addingTimeInterval(b.startTimeout)
         let out = b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", arguments: ["--self-test"], keys: ["OPENAI_API_KEY": ""])
         #expect(out == .started, "log: \(b.logTail())")
         #expect(b.running && b.spec == "fake:demo")
         #expect(BrainProcess.listening(host: "127.0.0.1", port: port))
+        // TCP accepts connections before the control socket is ready and the CLI announces the provider.
+        while b.running, Date() < deadline, !b.logTail().contains("provider=fake:demo") {
+            Thread.sleep(until: min(deadline, Date().addingTimeInterval(0.02)))
+        }
         #expect(b.logTail().contains("provider=fake:demo"))
         b.stop()
         #expect(!b.running)

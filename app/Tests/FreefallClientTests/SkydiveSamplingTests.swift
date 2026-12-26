@@ -183,16 +183,15 @@ import Testing
                 let pb = try! Self.buffer(fill: Self.grayBGRA(shade))
                 sky.process(pb, status: .complete, displayTime: nil, captured: skyTime)
             }
+            // The real timer may already be due. Observe the burst and advance
+            // its synthetic clock before this queue can request the trailing snapshot.
+            #expect(sky.framesSeen == 30)
+            #expect(sky.framesEncoded == 4)
+            #expect(sky.framesSent == 4)
+            #expect(snapshotCalls == 0)
+            #expect(sky.hasPending)
+            skyTime = 1.1
         }
-        // During the 1s burst, only 4 frames encoded immediately; recapture intent stays armed without caching pixels.
-        #expect(sky.framesSeen == 30)
-        #expect(sky.framesEncoded == 4)
-        #expect(sky.framesSent == 4)
-        #expect(snapshotCalls == 0)
-        #expect(sky.queue.sync { sky.hasPending })
-
-        // Advance synthetic clock and wait for the real trailing timer to recapture the fresh screen.
-        skyTime = 1.1
         await skyBox.waitForCount(5)
         #expect(snapshotCalls == 1)
         #expect(sky.framesEncoded == 5)

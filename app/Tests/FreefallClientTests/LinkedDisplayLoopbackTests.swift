@@ -60,12 +60,14 @@ import Testing
         }
         try #require(connected)
         let capture = try #require(group)
+        var foreground: CapturedFrame?
         for id: UInt32 in [3, 12, 7] {
             var f = LinkedDisplayTests.frame(id, t: s.clock.now())
             f.width = 160
             f.height = 100
             let image = ClientSession.grayJPEG(width: f.width, height: f.height)
             f.jpeg = try #require(image)
+            if id == selection.foreground { foreground = f }
             capture.receive(f, from: id)
         }
         for _ in 0..<300 where s.lastFrameSeq == 0 && failures.isEmpty {
@@ -74,7 +76,17 @@ import Testing
         try #require(s.lastFrameSeq == 3)
         #expect(s.frames.keys.sorted() == [3] && s.latest?.display.id == 7)
         #expect(s.sendText("Use screen 1 in the offline display demo"))
+        // The synthetic capture has no live source. Keep verifying the same
+        // foreground pixels while the planner runs, as real heartbeats do.
+        var pulse = try #require(foreground)
         for _ in 0..<500 where targets.isEmpty && failures.isEmpty {
+            let now = s.clock.now()
+            if now - pulse.ts >= 0.2 {
+                pulse.seq += 1
+                pulse.ts = now
+                pulse.captured = now
+                capture.receive(pulse, from: selection.foreground)
+            }
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(!targets.isEmpty && Set(targets) == [7])

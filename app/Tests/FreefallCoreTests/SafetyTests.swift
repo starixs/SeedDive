@@ -178,6 +178,27 @@ import Testing
         #expect(!h.isStale(seq: 1, now: 3.5, point: (640, 400)))
     }
 
+    @Test func caretExceptionStopsAtFiveCellsInOneColumn() {
+        let cells = 2 * 6
+        for planes in [1, 3] {
+            let zero = [UInt8](repeating: 0, count: cells * planes)
+            let base = FrameLumaGrid(cols: 2, rows: 6, width: 2, height: 6, samples: zero)
+            func changed(_ indices: [Int], allowCaret: Bool = true) -> Bool {
+                var samples = zero
+                for (index, cell) in indices.enumerated() {
+                    samples[(index % planes) * cells + cell] = 17
+                }
+                let next = FrameLumaGrid(cols: 2, rows: 6, width: 2, height: 6, samples: samples)
+                return base.targetChanged(comparedTo: next, around: (0, 2), allowCaretBlink: allowCaret)
+            }
+            #expect(!changed([]))
+            #expect(!changed([0, 2, 4, 6, 8]))
+            #expect(changed([0, 2, 4, 6, 8, 10]))
+            #expect(changed([0, 11]))
+            #expect(changed([1], allowCaret: false))
+        }
+    }
+
     @Test func lumaGridAllowsBlinkingCaretButCatchesRealTargetChange() {
         var h = FrameHistory(staleMs: 1500)
         let cols = 256, rows = 160, w = 1280, hPx = 800

@@ -310,7 +310,7 @@ public struct FrameLumaGrid: Equatable, Sendable {
         let r0 = max(0, min(rows - 1, y0 * rows / height))
         let r1 = max(0, min(rows - 1, y1 * rows / height))
         var changed = 0
-        var minC = Int.max, maxC = -1
+        var firstColumn: Int?
         for r in r0...r1 {
             let rowOffset = r * cols
             for c in c0...c1 {
@@ -324,17 +324,15 @@ public struct FrameLumaGrid: Equatable, Sendable {
                     }
                 }
                 if differs {
-                    if !allowCaretBlink { return true }
+                    // A caret can account for at most five changed cells in one column.
+                    if !allowCaretBlink || changed == 5 { return true }
+                    if let firstColumn, firstColumn != c { return true }
+                    firstColumn = c
                     changed += 1
-                    if c < minC { minC = c }
-                    if c > maxC { maxC = c }
                 }
             }
         }
-        if changed == 0 { return false }
-        // A vertical blinking caret inside an input field spans <= 1 grid column.
-        if changed <= 5 && (maxC - minC) == 0 { return false }
-        return true
+        return false
     }
 }
 
