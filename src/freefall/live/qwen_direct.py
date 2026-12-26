@@ -1396,6 +1396,11 @@ class QwenDirectLiveAgent:
                                 )
                 finally:
                     self._write_queue.task_done()
+                if not self._write_queue.empty():
+                    # Queue.get() does not suspend with a backlog. Service
+                    # ready input and cancellation callbacks before handing
+                    # the next write to the worker, including after stale writes.
+                    await asyncio.sleep(0)
             while self.context._purge_on_exit_prefix is not None:
                 pending_prefix = self.context._purge_on_exit_prefix
                 self.context._purge_on_exit_prefix = None

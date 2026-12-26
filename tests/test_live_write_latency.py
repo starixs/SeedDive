@@ -1,9 +1,12 @@
 """Control the slow path directly. The 25-frame wall-clock contract remains a separate test."""
 
 import asyncio
+import os
 import threading
 import urllib.request
+from types import SimpleNamespace
 
+import freefall.redact as redaction
 from freefall.config import Config
 from freefall.server.session import Session
 from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS, _table_counts
@@ -147,6 +150,68 @@ def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch)
                     release.set()
                     await task
                 assert agent.context._proxy_snapshot is None
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_reuse_name_classification_but_reread_values_and_notice_same_size_changes(monkeypatch):
+    """Repeated writes can share name matching, never a credential value."""
+    scans = []
+
+    class Name(str):
+        def upper(self):
+            scans.append(str(self))
+            return super().upper()
+
+    name = Name("LIVE_WRITE_FIXTURE_KEY")
+    other = Name("LIVE_WRITE_CUSTOM_NAME")
+    env = {name: "original-value", other: "custom-value"}
+    monkeypatch.setattr(redaction, "os", SimpleNamespace(environ=env, name=os.name))
+    monkeypatch.setattr(redaction, "_extra_envs", set())
+
+    def scrub(text):
+        return redaction.batch_redactor(proxy_snapshot=())(text)
+
+    assert scrub("original-value custom-value") == "[redacted] custom-value"
+    first = len(scans)
+    env[name] = "rotated-value"
+    assert scrub("original-value rotated-value") == "original-value [redacted]"
+    assert len(scans) == first
+    del env[name]
+    env[Name("live_write_fixture_token")] = "another-value"
+    assert scrub("rotated-value another-value") == "rotated-value [redacted]"
+    redaction.remember_env(other)
+    assert scrub("custom-value") == "[redacted]"
+
+
+def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, monkeypatch):
+    """A queued store operation must not jump ahead of an already-ready callback."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        loop = asyncio.get_running_loop()
+        events = []
+        persist = ctx.persist
+
+        async def track(*args):
+            events.append("start")
+            await persist(*args)
+            loop.call_soon(events.append, "ready")
+
+        try:
+            monkeypatch.setattr(ctx, "persist", track)
+            ctx.queue_note("first")
+            ctx.queue_note("second")
+            await ctx.writes.join()
+            assert agent.stats["write_failures"] == 0
+            assert events == ["start", "ready", "start", "ready"]
+            notes = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert notes.index("first") < notes.index("second")
         finally:
             await agent.close()
 

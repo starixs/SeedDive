@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Iterable
+from functools import lru_cache
 
 MARK = "[redacted]"
 
@@ -135,21 +136,31 @@ def remember_env(name: str) -> None:
         _extra_envs.add(name)
 
 
+@lru_cache(maxsize=1)
+def _credential_names(names: tuple[str, ...], registered: frozenset[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Only classify names. A rename or a new custom registration invalidates the match."""
+    if os.name == "nt":
+        registered = frozenset(n.upper() for n in registered)
+    keys, proxies = [], []
+    for name in names:
+        upper = name.upper()
+        if name in registered or upper.endswith(_SECRET_SUFFIXES):
+            keys.append(name)
+        if upper.endswith("_PROXY"):
+            proxies.append(name)
+    return tuple(keys), tuple(proxies)
+
+
 def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     from .config import DEFAULT_KEY_ENVS
 
-    names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
-    if os.name == "nt":
-        names = {n.upper() for n in names}
-    values = set()
-    for name in os.environ:
-        upper = name.upper()
-        if name in names or upper.endswith(_SECRET_SUFFIXES):
-            values.add(os.environ.get(name, ""))
-        if proxy_urls is not None and upper.endswith("_PROXY"):
-            # Include all casings, even when another variable overrides one
-            # for routing. Either spelling may have appeared in an error.
-            proxy_urls.append(os.environ.get(name, ""))
+    registered = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
+    keys, proxies = _credential_names(tuple(os.environ), frozenset(registered))
+    # A key or URL can rotate without any change to its name. The cache
+    # must never retain its value, even between writes in the same frame.
+    values = {os.environ.get(name, "") for name in keys}
+    if proxy_urls is not None:
+        proxy_urls.extend(os.environ.get(name, "") for name in proxies)
     # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
     values |= {value.strip() for value in values}
     values |= {value.strip(_PASTE_EDGES) for value in values}
