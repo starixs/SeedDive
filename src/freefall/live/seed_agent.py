@@ -1164,16 +1164,30 @@ class SeedRealtimeAgent(LiveAgent):
 
         async def cancel_cloud():
             if cancel:
-                try:
-                    async with asyncio.timeout(1):
-                        await self.backend.cancel_response()
-                except Exception:
-                    if self.s.live is self:
-                        await self.s.live_stop(disconnected=True)
+                async with asyncio.timeout(1):
+                    await self.backend.cancel_response()
 
         if self.hosted and self.s.job and not self.s.job.done():
             self.s.job.voice_cause = cause
-        await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
+        # The event pump can hear a late stop after the mic was muted. Closing
+        # from one of its children would cancel the pump while it awaited that
+        # very child. Keep both shutdown paths in the caller, and only run the
+        # two outbound notifications concurrently.
+        notices = asyncio.gather(flush(), cancel_cloud(), return_exceptions=True)
+        try:
+            await self.s.stop()
+        except BaseException:
+            notices.cancel()
+            with suppress(asyncio.CancelledError):
+                await notices
+            raise
+        flushed, remote = await notices
+        if isinstance(remote, Exception) and self.s.live is self:
+            await self.s.live_stop(disconnected=True)
+        if isinstance(flushed, BaseException):
+            raise flushed
+        if isinstance(remote, asyncio.CancelledError):
+            raise remote
 
     def _forget(self):
         self._record("views_reset", count=len(self._views), had_click=self._click is not None)
@@ -1484,6 +1498,8 @@ class SeedRealtimeAgent(LiveAgent):
                 inbox.live_request = inbox.route(text)
             if ev.final and is_stop(text):
                 await self.takeover("spoken_stop")
+                if self.closed or self.s.live is not self:
+                    return  # Do not send this transcript after the final live.state.
             elif (
                 not self.hosted
                 and not self._superseded
