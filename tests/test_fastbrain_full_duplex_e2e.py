@@ -111,6 +111,10 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             await mic.feed(4)
             await mic.feed(20, SILENCE)
             assert not dial.called and not peer.sent and not a.stats["turns"]
+            # There is no capture loop during the 3,000 silent packets. Give
+            # speech a new frame and keep the click receipt strictly newer.
+            client.frame(2)
+            monkeypatch.setattr(client, "frame", lambda seq: Client.frame(client, seq + 1))
             await mic.feed(8)
             await until(lambda: uploaded(peer))
             assert dial.call_count == 1 and not client.commands
@@ -118,6 +122,7 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             await mic.feed(30, SILENCE)
             await until(lambda: a.turn and a.turn.done())
             assert client.commands == ["click 320 200"]
+            assert a.s.ring.newest().seq == 3
             # The second (visual-only) step seeds exactly 40 ms of silence.
             assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 2
             assert uploaded(peer) == bytes(4800) + resample_pcm16(VOICE, 24000, 16000) * 30 + bytes(640 * 15 + 1280)
