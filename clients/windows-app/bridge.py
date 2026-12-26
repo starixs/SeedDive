@@ -485,17 +485,22 @@ def check_custom_base_url(provider, raw_url):
     return url.rstrip("/")
 
 
-def _catalog_base_url(provider, custom_base_url=None):
+def _catalog_url(provider, custom_base_url=None):
     base = custom_base_url
     if not base:
         if provider == "bailian":
             base = BAILIAN_DEFAULT_BASE_URL
         else:
             base = DEFAULT_BASE_URLS.get(provider, "")
-    base = base.strip().rstrip("/")
-    if base.lower().endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
+    base = base.strip()
+    if not base:
+        return ""
+    # Only the path identifies the endpoint. Gateway query values can also end in slashes.
+    parts = urlsplit(base)
+    path = parts.path.rstrip("/")
+    if path.lower().endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")].rstrip("/")
+    return parts._replace(path=path + "/models").geturl()
 
 
 def _catalog_headers(provider, key):
@@ -546,14 +551,14 @@ def check_catalog(provider, key, *, model=None, base_url=None):
     else:
         key = None
     custom_url = check_custom_base_url(provider, base_url)
-    target_base = _catalog_base_url(provider, custom_url)
-    if not target_base:
+    catalog_url = _catalog_url(provider, custom_url)
+    if not catalog_url:
         raise Failure(f"请先填写 {label} 的接口地址。")
     target_model = (model or "").strip() or default_spec.split(":", 1)[1]
-    is_loopback = _is_loopback(urlsplit(target_base).hostname)
+    is_loopback = _is_loopback(urlsplit(catalog_url).hostname)
     try:
         with httpx.Client(trust_env=not is_loopback, follow_redirects=False, timeout=12) as client:
-            resp = client.get(target_base + "/models", headers=_catalog_headers(provider, key))
+            resp = client.get(catalog_url, headers=_catalog_headers(provider, key))
         status = resp.status_code
         if status != 200:
             code = ""

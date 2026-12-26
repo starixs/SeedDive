@@ -51,7 +51,7 @@ Pyannote 模型到用户目录的 `.stardive/voice-filter-v1`，校验值在 `sr
 在「模型与语音 → 模型与服务」选择任务模型。自编译版与官方版分别保存模型选择和共享范围，切换版本时请重新核对。
 
 - **本机 Ollama / 本地兼容服务**　启动 Ollama、LM Studio、llama-server 或 vLLM，在设置中填写已安装且支持看图的模型名称，例如 `qwen3-vl:4b-instruct`。服务地址留空默认连接 `http://localhost:11434/v1`，也支持自定义本地或 HTTPS 远程地址。
-- **自定义（OpenAI 兼容）**　填写任意 OpenAI 兼容 `/v1` 接口地址（中转站、自建网关、vLLM、OneAPI 等）和模型 ID；API Key 为可选，无鉴权服务可直接留空验证和使用。
+- **自定义（OpenAI 兼容）**　填写兼容服务（中转站、自建网关、vLLM、OneAPI 等）的 `/v1` 地址或完整的 `/v1/chat/completions` 地址和模型 ID。验证连接时会查询同一路径前缀下的 `/models`，保留网关查询参数。API Key 为可选，无鉴权服务可留空验证和使用。
 - **自备 API Key**　支持火山方舟北京区、DeepSeek、千问、OpenAI、Anthropic、Gemini、OpenRouter，可自定义模型 ID 与可选自定义接口地址（Base URL）。密钥由 Windows DPAPI 分别加密。手动验证时经确认后只查询模型列表。执行任务时，指令、所选画面和控件信息会直接发送给所选服务，费用由该服务收取。
 - **星图锐识（可选）**　开源版中的可选接入方式，登录锐识账号使用网关的 `doubao-seed-2-2-turbo`，可能消耗锐识积分。官方版仅提供此入口，不读取或删除已保存的第三方密钥。
 

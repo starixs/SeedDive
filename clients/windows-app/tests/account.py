@@ -376,6 +376,30 @@ class AccountTests(unittest.TestCase):
         self.assertNotIn("Authorization", seen[2][1])
         self.assertFalse(seen[2][2])
 
+    def test_compatible_catalog_keeps_gateway_query_out_of_the_path(self):
+        import httpx
+
+        origin = "http://127.0.0.1:8080"
+        for configured, expected in (
+            ("/proxy/v1/?version=2", "/proxy/v1/models?version=2"),
+            ("/v1/chat/completions/?prefix=/demo/", "/v1/models?prefix=/demo/"),
+            ("/v1?route=/chat/completions", "/v1/models?route=/chat/completions"),
+        ):
+            with (
+                self.subTest(configured=configured),
+                patch.object(bridge, "saved_key", return_value=None),
+                patch.object(bridge, "confirm", return_value=True) as confirm,
+                patch.object(httpx, "Client") as client,
+            ):
+                get = client.return_value.__enter__.return_value.get
+                get.return_value = httpx.Response(200, json={"data": [{"id": "custom-vl"}]})
+                result = bridge.key_settings(
+                    {"op": "openai-compatible_verify", "model": "custom-vl", "baseUrl": origin + configured}
+                )
+                confirm.assert_called_once()
+                get.assert_called_once_with(origin + expected, headers={"Accept": "application/json"})
+                self.assertTrue(result["visible"])
+
     def cli(self, **reply):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
         return patch.object(bridge.sp, "run", return_value=result)
