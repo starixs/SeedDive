@@ -128,9 +128,9 @@ def test_a_working_folder_config_cannot_turn_instructions_back_on(tmp_path, monk
     user.write_text("instructions = false\n", encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "stardive.toml").write_text("max_turns = 3\ninstructions = true\n", encoding="utf-8")
+    (tmp_path / "stardive.toml").write_text("jpeg_quality = 65\ninstructions = true\n", encoding="utf-8")
     cfg = config.load_config()
-    assert cfg.max_turns == 3 and cfg.instructions is False
+    assert cfg.jpeg_quality == 65 and cfg.instructions is False
     assert "ignoring instructions" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
     assert config.load_config(tmp_path / "stardive.toml").instructions is True
