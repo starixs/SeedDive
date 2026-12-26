@@ -749,8 +749,8 @@ def _match_ax(
             return None
         candidates = [c for c in candidates if name in _normalized_labels(c)]
         content.extend(words(name))
-    # Count an explicitly requested role across client spellings in both
-    # languages. More links than buttons must not turn 第二个按钮 into a link.
+    # Count the requested control type across client role spellings. A
+    # hidden automation ID must not add a row to "7th Download link".
     explicit_role = (positional or ordinal is not None) and bool(roles)
     if explicit_role and roles:
         roles = _position_roles(roles)
