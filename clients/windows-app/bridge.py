@@ -1081,7 +1081,7 @@ class Task:
         state = "timeout" if expired else terminal(output, code)
         if self.live_id and "SD live_limit" in output.splitlines() and state == "done":
             self.record("live_limit")
-            return dict(text="本次通话已满 5 分钟，已停止共享。请核对最后一步。", limit=True)
+            return dict(text="本次通话已达到设定时限，已停止共享。请核对最后一步。", limit=True)
         if self.live_id and self.live_ended_cleanly and state in ("pipe", "done"):
             self.record("live_muted_done")
             return dict(text="\n".join(self.answers) or "已暂停聆听，停止语音和画面共享。", muted=True)

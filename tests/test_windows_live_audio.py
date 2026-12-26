@@ -110,8 +110,10 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
     + stream_audio_live=True over 20 ms binary frames while keeping WireGate(direct=False)."""
     from unittest.mock import AsyncMock
 
-    import numpy as np
+    import pytest
     from brain_host import as_brain_host
+
+    np = pytest.importorskip("numpy")
 
     as_brain_host(monkeypatch, "windows")
 

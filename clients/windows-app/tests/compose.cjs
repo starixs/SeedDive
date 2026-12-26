@@ -397,11 +397,12 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       };
       return el;
     };
-    const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[];
+    const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[], timers=new Map();
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     vm.runInNewContext(src,{
-      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      crypto:require("node:crypto"),requestAnimationFrame(){},
+      setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
       window:{__TAURI__:{
         core:{invoke(name,payload){
           if(name==="official_build")return {then(fn){fn(true);}};
@@ -437,6 +438,13 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await ids.mic.onclick({isTrusted:true});
     assert.equal(nativeCalls.filter(([k])=>k==="start").length,2,"unmute must restart native WASAPI mic");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false},{stream,active:true}]));
+    const idleTimers=[...timers].filter(([,ms])=>ms===5*60*1000);
+    assert.equal(idleTimers.length,1,"resume must arm exactly one idle timer");
+    idleTimers[0][0]();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(liveAudio.at(-1).active,false,"idle timeout must mute the resident session");
+    assert.equal(nativeCalls.filter(([k])=>k==="stop").length,2);
+    assert.equal(tasks.length,1,"idle pause must preserve the live session");
   }
   console.log("PASS disambiguation options & live audio mute/unmute decoupling");
 

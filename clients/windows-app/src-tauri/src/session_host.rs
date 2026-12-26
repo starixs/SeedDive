@@ -53,7 +53,6 @@ const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
 const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TASK_TIMEOUT: Duration = Duration::from_secs(150);
-const LIVE_MAX_DURATION: Duration = Duration::from_secs(300);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 const HISTORY_LIMIT: usize = 60;
 const MEMORY_ENTRY_LIMIT: usize = 12;
@@ -1094,11 +1093,12 @@ fn execute_live(
     let mut last_answers: Vec<String> = Vec::new();
     let mut end_error: Option<String> = None;
     let mut ended_muted = false;
+    let live_max = freefall_client_core::runner::live_max_duration();
     let mut hit_limit = false;
     let mut pending_confirm: Option<(String, Instant)> = None;
 
     loop {
-        if started.elapsed() >= LIVE_MAX_DURATION {
+        if live_max.is_some_and(|limit| started.elapsed() >= limit) {
             hit_limit = true;
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             let _ = session.client.stop_live(false);
@@ -1433,7 +1433,7 @@ fn execute_live(
     }
     if hit_limit {
         return Ok(json!({
-            "text": "本次通话已满 5 分钟，已停止共享。请核对最后一步。",
+            "text": "本次通话已达到设定时限，已停止共享。请核对最后一步。",
             "limit": true,
         }));
     }
