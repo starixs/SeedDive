@@ -2171,10 +2171,10 @@ def run(req, extra=b""):
                 raise Failure("声纹录音长度无效。")
             pcm_bytes = base64.b64decode(raw, validate=True) if raw else b""
             if action == "status":
-                return _voice_profile_status()
+                return dict(_voice_profile_status(), modelReady=_windows_voice_models_ready())
             if action == "prepare":
                 _ensure_windows_voice_models()
-                return _voice_profile_status()
+                return dict(_voice_profile_status(), modelReady=True)
             if action == "enroll":
                 enabled = True if req.get("enabled") is None else bool(req.get("enabled"))
                 return _enroll_voice_profile(pcm_bytes, enabled=enabled)
@@ -2882,6 +2882,17 @@ def _voice_profile_status():
     return dict(enrolled=False, enabled=False, broken=False, migrated=has_legacy_windows_profile())
 
 
+def _windows_voice_models_ready() -> bool:
+    from freefall.audio import speaker_embedding as speaker
+
+    root = speaker.default_speaker_models_root()
+    try:
+        speaker.checked(root, speaker.SPEAKER)
+    except speaker.SpeakerModelUnavailableError:
+        return False
+    return speaker.firered_dir(root) is not None
+
+
 def _ensure_windows_voice_models():
     from freefall.audio import speaker_embedding as speaker
 
@@ -2890,8 +2901,15 @@ def _ensure_windows_voice_models():
         names = (speaker.SPEAKER,)
     else:
         names = (speaker.SPEAKER, speaker.FIRERED, speaker.CMVN)
+
+    def report(name, received, total):
+        # The ERes2NetV2 release is pinned by SHA-256. Some mirrors omit Content-Length.
+        if not total and name == speaker.SPEAKER:
+            total = 71_441_527
+        emit("voice_model_progress", received=received, total=total, speaker=name == speaker.SPEAKER)
+
     try:
-        speaker.prepare_models(root, names=names)
+        speaker.prepare_models(root, names=names, on_download=report)
     except speaker.SpeakerModelUnavailableError:
         raise Failure("声纹模型下载或校验失败，请检查网络后重试。") from None
     return root

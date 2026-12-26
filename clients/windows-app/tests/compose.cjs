@@ -453,7 +453,12 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await new Promise(resolve=>setImmediate(resolve));
     const stream=tasks.at(-1).stream;
     events.live({payload:{stream,kind:"state",on:true}});
+    assert.ok(ids.mic.classList.contains("listening"));
+    events["native-mic"]({payload:{stream,kind:"level",rms:0.03}});
+    assert.equal(ids.voiceSignal.dataset.phase,"listening","speech must keep the microphone visible");
     await ids.mic.onclick({isTrusted:true});
+    assert.equal(ids.voiceSignal.dataset.phase,"idle");
+    assert.ok(!ids.mic.classList.contains("listening"));
     assert.ok(nativeCalls.some(([k,v])=>k==="stop"&&v===stream),"mute must stop native WASAPI mic");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false}]));
     await ids.mic.onclick({isTrusted:true});

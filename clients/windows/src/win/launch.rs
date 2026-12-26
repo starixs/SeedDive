@@ -46,8 +46,7 @@ fn find(name: &str) -> Result<App, String> {
         return Err("unsupported_app".into());
     }
     let entries = catalog::apps_folder_cached();
-    let browser = catalog::default_browser_cached();
-    match app_catalog::lookup_catalog(name, &entries, browser.as_ref()) {
+    match app_catalog::lookup_display_name(name, &entries) {
         app_catalog::CatalogLookup::Found(app_catalog::ResolvedTarget::Desktop(path)) => Ok(App::Desktop(path)),
         app_catalog::CatalogLookup::Found(app_catalog::ResolvedTarget::Packaged(id)) => Ok(App::Packaged(id)),
         app_catalog::CatalogLookup::Ambiguous => Err("ambiguous_app".into()),
@@ -347,8 +346,8 @@ impl Activation {
     }
 }
 
-pub(super) fn activate(name: &str) -> Result<Option<Activation>, String> {
-    if std::env::var_os("STARDIVE_DISPLAY").is_none() || std::env::var("STARDIVE_DESKTOP_UI").as_deref() != Ok("1") {
+pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, String> {
+    if !desktop || std::env::var_os("STARDIVE_DISPLAY").is_none() {
         return Err("off_target_window".into());
     }
     let (input, motion) = monitor::motion_epoch().ok_or("input: stopped")?;
@@ -576,7 +575,7 @@ mod tests {
         let binding = probe::start_time(pid).unwrap();
         eprintln!("original visible={} minimized={}", main.visible, main.iconic);
         let start = Instant::now();
-        let status = activate(&name).map(|_| ());
+        let status = activate(&name, true).map(|_| ());
         std::thread::sleep(Duration::from_millis(160));
         // SAFETY: read-only verification of the actual foreground process.
         let front = unsafe { GetForegroundWindow() };

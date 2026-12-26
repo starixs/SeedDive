@@ -688,7 +688,9 @@ def default_store() -> CredentialStore:
         return FileCredentialStore(custom)
     if sys.platform == "darwin":
         return MacOSKeychainStore()
-    if sys.platform == "win32" and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
+    if sys.platform == "win32" and (
+        os.environ.get("STARDIVE_DESKTOP_UI") == "1" or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+    ):
         return FileCredentialStore(Path.home() / ".stardive" / "raixis_session.bin", protected=True)
     return FileCredentialStore()
 

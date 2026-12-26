@@ -90,10 +90,11 @@ def test_drive_open_not_found_gives_the_planner_another_try(monkeypatch):
     # miss (open_not_found) because Drive mode had no pre-input recovery.
     as_brain_host(monkeypatch, "windows")
     seen = []
-    planner(monkeypatch, [['open "Calculator"'], ['open "计算器"', 'done "已打开计算器"']], seen)
+    planner(monkeypatch, [['open "Calculator"'], ['open "计算器"'], ['done "已打开计算器"']], seen)
 
     async def run():
-        async with client("drive", platform="windows") as (ws, s):
+        async with client("drive", platform="windows", capabilities=["input.open_app", "ax.query"]) as (ws, s):
+            assert s.desktop is None and s.owner and s.owner_proof
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "input.text.append", text="打开计算器，计算15*18")
             first = (await until(ws, "computer.commands"))["cmds"][0]
@@ -101,7 +102,13 @@ def test_drive_open_not_found_gives_the_planner_another_try(monkeypatch):
             await refuse(ws, first, "open_not_found")
             second = (await until(ws, "computer.commands"))["cmds"][0]
             assert second["line"] == 'open "计算器"'
-            await ack(ws, second)
+            observed = dict(via="windows-app", open="app", opened_app="计算器")
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=second["cmd_id"], ok=True, observed=observed)]
+            )
+            await ws.send(frame(seq=18, color="blue"))
+            query = await until(ws, "ax.query", open_cmd_id=second["cmd_id"])
+            await send(ws, "ax.result", query_id=query["query_id"], open_state="foreground")
             last = (await until(ws, "computer.commands"))["cmds"][0]
             assert last["line"] == 'done "已打开计算器"'
             await ack(ws, last)
@@ -109,6 +116,7 @@ def test_drive_open_not_found_gives_the_planner_another_try(monkeypatch):
             assert not s.stopped
 
     asyncio.run(run())
+    assert 'open "Exact display name"' in "\n".join(seen[0])
     assert "打开计算器，计算15*18" in "\n".join(seen[0])
     feedback = seen[1][1]
     assert 'open "Calculator" did not run (open_not_found)' in feedback
