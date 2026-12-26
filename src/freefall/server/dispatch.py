@@ -45,6 +45,7 @@ from ..commands import (
 from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
+from ..skydive import vision
 from ..act.keys import normalize_key
 from freefall.safety.gate import (
     AX_FOCUS_FAILED,
@@ -221,15 +222,14 @@ def _copy_view_changed(frame, latest):
         return True
     if (frame.width, frame.height) == (latest.width, latest.height):
         return False
-    # Same shared surface across inspect (2048px) and cruise (1280px) heartbeats:
-    # permit cropping the source inspect frame when scene luma stayed static.
-    if not _same_scaled_surface(frame, latest):
+    # Same shared surface across inspect (2048px) and cruise (1280px or 32px-aligned)
+    # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
+    if not vision.matches_capture_sizes(frame, latest):
         return True
     from ..skydive.progress import _frame_stalled
-    from ..skydive.vision import frame_tile_grid_luma
 
-    fl = frame_tile_grid_luma(frame)
-    ll = frame_tile_grid_luma(latest)
+    fl = vision.frame_tile_grid_luma(frame)
+    ll = vision.frame_tile_grid_luma(latest)
     if fl is None or ll is None:
         return True
     return not _frame_stalled(frame.jpeg, latest.jpeg, before_luma=fl, after_luma=ll)
@@ -270,7 +270,7 @@ def _stale_needs_decode(cmd, frame, latest, now) -> bool:
             latest is not None
             and not any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
             and (frame.width, frame.height) != (latest.width, latest.height)
-            and _same_scaled_surface(frame, latest)
+            and vision.matches_capture_sizes(frame, latest)
         )
     if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in READS_ITS_FRAME:
         return False
@@ -402,16 +402,6 @@ def _bind_windows_field(cmd, table, previous):
     return (table, n) if cmd.verb == "el_focus" else None
 
 
-def _same_scaled_surface(frame, latest) -> bool:
-    """True when two frames cover the same shared surface at different capture resolutions
-    (e.g. cruise 1280px vs inspect 2048px), within 1-pixel integer rounding tolerance."""
-    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
-        return False
-    return abs(frame.width * latest.height - latest.width * frame.height) <= max(
-        frame.width, latest.width, frame.height, latest.height
-    )
-
-
 def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
@@ -421,12 +411,10 @@ def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False
         or "display" not in latest.meta
     ):
         return "age"
-    if any(
-        frame.meta.get(k) != latest.meta.get(k) for k in ("display", "region", "scale", "windows", "hold_generation")
-    ):
+    if not vision.same_surface_geometry(frame, latest):
         return "geometry"
     if (frame.width, frame.height) != (latest.width, latest.height):
-        if allow_scaled_surface and _same_scaled_surface(frame, latest):
+        if allow_scaled_surface and vision.matches_capture_sizes(frame, latest):
             return "pixels"
         return "geometry"
     if latest.jpeg != frame.jpeg:
@@ -1990,8 +1978,9 @@ RECOVERY_HINTS = {
     "or notification area button. Never repeat open or guess between icons. Verify the foreground after activation.",
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
-    "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
-    "in an app that is already open.",
+    "open_not_found": "no app or folder has that name on this computer. Nothing was posted. Use the exact "
+    "installed app name as shown in the Start menu in the computer's display language, never a translation: "
+    "on a Chinese Windows write the Chinese name. Or do the job in an app that is already open.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -2013,11 +2002,14 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if mode == "drive" and error == "open_needs_location":
-        return RECOVERY_HINTS[error]
+    base = error.split(":")[0].strip() if isinstance(error, str) else None
+    # Both are refused during lookup, before any input is posted: letting the
+    # planner try again (capped by MAX_RECOVERIES) is safe even in Drive mode.
+    if mode == "drive" and base in ("open_needs_location", "open_not_found"):
+        return RECOVERY_HINTS[base]
     if not isinstance(error, str) or mode != "background":
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    return RECOVERY_HINTS.get(base)
 
 
 def client_to_session(at, frame):
@@ -3130,8 +3122,8 @@ class SessionBrain(Brain):
         table = None
         commands = parse()
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
-        direct = self.executor.live_action is not None
-        if self.elements and not direct and not spoken:
+        live_batch = self.executor.live_action is not None or self.executor.live_step is not None
+        if self.elements and not live_batch and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
             if table is not None:
                 commands = parse(table)
@@ -3143,14 +3135,14 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements and spoken and not direct:
+                    if self.elements and spoken and not live_batch:
                         # Let a queued Stop run before the next line is announced.
                         await asyncio.sleep(0)
                     elif (
                         self.elements
                         and not self.gate.direct
                         and (
-                            not direct
+                            self.executor.live_action is None
                             or (
                                 self.executor.s.mode in ("drive", "background")
                                 and cmd.verb in ("click", "double", "drag")
@@ -3169,8 +3161,10 @@ class SessionBrain(Brain):
                         # On timeout wait_for may return the previous table.
                         # Never clear a potential Send click using an old label.
                         # A canvas that never provided tables still uses pixels.
+                        # LiveStep has its own target checks, including the Windows
+                        # private-click refusal when the latest table is missing.
                         if (
-                            direct
+                            self.executor.live_action is not None
                             and self.elements.received
                             and (self.table is None or self.table.frame_seq < newest.seq)
                         ):

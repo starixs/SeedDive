@@ -60,13 +60,7 @@ pub(crate) fn restore_target_pid(req: &Value) -> Option<Option<u32>> {
     match req["scope"].as_str()? {
         "screen" => Some(None),
         "app" => {
-            let pid = req["target"]
-                .as_str()?
-                .split(',')
-                .next()?
-                .trim()
-                .parse::<u32>()
-                .ok()?;
+            let pid = req["target"].as_str()?.split(',').next()?.trim().parse::<u32>().ok()?;
             (pid > 0).then_some(Some(pid))
         }
         _ => None,
@@ -331,8 +325,14 @@ mod tests {
 
     #[test]
     fn restore_target_pid_parses_scopes_safely() {
-        assert_eq!(restore_target_pid(&json!({"scope":"screen","target":"pointer"})), Some(None));
-        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"1234,56789"})), Some(Some(1234)));
+        assert_eq!(
+            restore_target_pid(&json!({"scope":"screen","target":"pointer"})),
+            Some(None)
+        );
+        assert_eq!(
+            restore_target_pid(&json!({"scope":"app","target":"1234,56789"})),
+            Some(Some(1234))
+        );
         assert_eq!(restore_target_pid(&json!({"scope":"app","target":"0,56789"})), None);
         assert_eq!(restore_target_pid(&json!({"scope":"app","target":"bad"})), None);
         assert_eq!(restore_target_pid(&json!({"scope":"unknown"})), None);

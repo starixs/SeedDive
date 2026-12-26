@@ -29,6 +29,25 @@ pub const FINE_PIXEL_DELTA_THRESHOLD: u8 = 12;
 pub const FINE_TILE_MAX_DELTA_THRESHOLD: u8 = 24;
 /// Minimum changed pixels inside a tile to avoid 1-2px subpixel/cursor noise.
 pub const FINE_TILE_MIN_PIXELS: u32 = 4;
+/// Maximum number of sparse fine-changed tile entries sent over the wire per frame.
+pub const MAX_DIFF_TILES: usize = 32;
+/// Protocol cap on per-tile changed bounding-box span width/height.
+const MAX_DIFF_TILE_SPAN: u32 = 16_384;
+
+/// Deterministically sort sparse `diff_tiles` by `(changed_px DESC, max_delta DESC, tile_idx ASC)`
+/// and truncate to `MAX_DIFF_TILES`, returning `true` if more than `MAX_DIFF_TILES` tiles changed.
+pub fn finalize_diff_tiles(raw: &mut Vec<[u32; 5]>) -> bool {
+    raw.sort_unstable_by(|a, b| {
+        b[1].cmp(&a[1])
+            .then_with(|| b[2].cmp(&a[2]))
+            .then_with(|| a[0].cmp(&b[0]))
+    });
+    let overflow = raw.len() > MAX_DIFF_TILES;
+    if overflow {
+        raw.truncate(MAX_DIFF_TILES);
+    }
+    overflow
+}
 
 /// Half-open pixel rectangle `[x0, x1) x [y0, y1)` in top-left frame pixel space.
 #[repr(C)]
@@ -98,6 +117,11 @@ pub struct TileDiffSummary {
     pub changed: bool,
     /// Tight `[x, y, w, h]` pixel bounding box of changed tiles, or `None` when unchanged.
     pub changed_rect: Option<[i64; 4]>,
+    /// Up to `MAX_DIFF_TILES` sparse changed 32x32 tile summaries sorted by `changed_px` descending:
+    /// `[tile_idx, changed_px, max_delta, span_w, span_h]`.
+    pub diff_tiles: Vec<[u32; 5]>,
+    /// True when more than `MAX_DIFF_TILES` tiles changed (or on initial/resized frame).
+    pub diff_tile_overflow: bool,
     pub backend: TileDiffBackendKind,
 }
 
@@ -119,6 +143,8 @@ impl TileDiffSummary {
             fine_changed_tiles: 0,
             changed: false,
             changed_rect: None,
+            diff_tiles: Vec::new(),
+            diff_tile_overflow: false,
             backend: self.backend,
         }
     }
@@ -199,6 +225,8 @@ pub fn compute_cpu_tile_diff(
             fine_changed_tiles: TILE_GRID_TILES as u32,
             changed: true,
             changed_rect: (width > 0 && height > 0).then_some([0, 0, i64::from(width), i64::from(height)]),
+            diff_tiles: Vec::new(),
+            diff_tile_overflow: true,
             backend: TileDiffBackendKind::Cpu,
         };
     }
@@ -213,6 +241,7 @@ pub fn compute_cpu_tile_diff(
     let mut rgb_changed = 0u32;
     let mut fine_changed_tiles = 0u32;
     let mut global_max_delta = 0u8;
+    let mut raw_diff_tiles: Vec<[u32; 5]> = Vec::new();
 
     let mut min_gx = usize::MAX;
     let mut min_gy = usize::MAX;
@@ -232,6 +261,10 @@ pub fn compute_cpu_tile_diff(
             let mut sb = 0u64;
             let mut peak_delta = 0u8;
             let mut fine_pixels = 0u32;
+            let mut min_px = usize::MAX;
+            let mut max_px = 0usize;
+            let mut min_py = usize::MAX;
+            let mut max_py = 0usize;
 
             if !has_masks {
                 if let Some(prev) = prev_pixels {
@@ -255,6 +288,18 @@ pub fn compute_cpu_tile_diff(
                             }
                             if d >= FINE_PIXEL_DELTA_THRESHOLD {
                                 fine_pixels += 1;
+                                if px < min_px {
+                                    min_px = px;
+                                }
+                                if px > max_px {
+                                    max_px = px;
+                                }
+                                if py < min_py {
+                                    min_py = py;
+                                }
+                                if py > max_py {
+                                    max_py = py;
+                                }
                             }
                         }
                     }
@@ -295,6 +340,18 @@ pub fn compute_cpu_tile_diff(
                             }
                             if d >= FINE_PIXEL_DELTA_THRESHOLD {
                                 fine_pixels += 1;
+                                if px < min_px {
+                                    min_px = px;
+                                }
+                                if px > max_px {
+                                    max_px = px;
+                                }
+                                if py < min_py {
+                                    min_py = py;
+                                }
+                                if py > max_py {
+                                    max_py = py;
+                                }
                             }
                         }
                     }
@@ -345,6 +402,11 @@ pub fn compute_cpu_tile_diff(
                     min_gy = min_gy.min(gy);
                     max_gx = max_gx.max(gx);
                     max_gy = max_gy.max(gy);
+                    if fine_pixels > 0 && max_px >= min_px && max_py >= min_py {
+                        let span_w = ((max_px - min_px + 1) as u32).clamp(1, MAX_DIFF_TILE_SPAN);
+                        let span_h = ((max_py - min_py + 1) as u32).clamp(1, MAX_DIFF_TILE_SPAN);
+                        raw_diff_tiles.push([idx as u32, fine_pixels, u32::from(peak_delta), span_w, span_h]);
+                    }
                 }
             }
         }
@@ -361,9 +423,13 @@ pub fn compute_cpu_tile_diff(
             fine_changed_tiles: TILE_GRID_TILES as u32,
             changed: true,
             changed_rect: Some([0, 0, i64::from(width), i64::from(height)]),
+            diff_tiles: Vec::new(),
+            diff_tile_overflow: true,
             backend: TileDiffBackendKind::Cpu,
         };
     }
+
+    let diff_tile_overflow = finalize_diff_tiles(&mut raw_diff_tiles);
 
     let changed_rect = if any_tile_changed {
         let rx0 = ((min_gx * w) / TILE_GRID_COLS) as i64;
@@ -385,6 +451,8 @@ pub fn compute_cpu_tile_diff(
         fine_changed_tiles,
         changed: any_tile_changed,
         changed_rect,
+        diff_tiles: raw_diff_tiles,
+        diff_tile_overflow,
         backend: TileDiffBackendKind::Cpu,
     }
 }
@@ -552,6 +620,8 @@ mod tests {
 
         let first = differ.evaluate(&base, w, h, &[], None);
         assert!(first.changed);
+        assert!(first.diff_tile_overflow);
+        assert!(first.diff_tiles.is_empty());
         assert_eq!(first.rgb.len(), TILE_GRID_RGB_BYTES);
         assert_eq!(first.luma.len(), TILE_GRID_LUMA_BYTES);
         assert_eq!(first.base64_rgb().len(), 4096);
@@ -561,13 +631,15 @@ mod tests {
         // Identical frame is strictly unchanged.
         let same = differ.evaluate(&base, w, h, &[], None);
         assert!(!same.changed);
+        assert!(!same.diff_tile_overflow);
+        assert!(same.diff_tiles.is_empty());
         assert_eq!(same.luma_change_ratio, 0.0);
         assert_eq!(same.rgb_change_ratio, 0.0);
         assert_eq!(same.max_delta, 0);
         assert_eq!(same.changed_rect, None);
 
         // Paint a tiny 6x6 bright digit stroke strictly inside one 60x33 tile (mean shifts < 4,
-        // so coarse 32x32 mean is washed out, yet fine_changed_tiles catches it cleanly!).
+        // so coarse 32x32 mean is washed out, yet fine_changed_tiles & diff_tiles catch it cleanly!).
         let mut tiny = base.clone();
         for py in 110..116 {
             for px in 200..206 {
@@ -583,6 +655,27 @@ mod tests {
         assert!(small.max_delta >= 130);
         assert_eq!(small.fine_changed_tiles, 1);
         assert!(small.changed_rect.is_some());
+        assert!(!small.diff_tile_overflow);
+        assert_eq!(small.diff_tiles.len(), 1);
+        let [tidx, px_cnt, delta, sw, sh] = small.diff_tiles[0];
+        assert_eq!(tidx, 3 * 32 + 3); // x=200..206 -> col 3, y=110..116 -> row 3
+        assert_eq!(px_cnt, 36);
+        assert_eq!(delta, 210);
+        assert_eq!((sw, sh), (6, 6));
+
+        // Sub-threshold 2px noise (below FINE_TILE_MIN_PIXELS=4) must keep changed==false
+        // AND emit empty diff_tiles so baseline-commit and wire diff_tiles never diverge.
+        let mut sub_noise = base.clone();
+        for px in 200..202 {
+            let o = (110 * w as usize + px) * 4;
+            sub_noise[o] = 250;
+            sub_noise[o + 1] = 250;
+            sub_noise[o + 2] = 250;
+        }
+        let noise_res = differ.evaluate(&sub_noise, w, h, &[], None);
+        assert!(!noise_res.changed);
+        assert!(noise_res.diff_tiles.is_empty());
+        assert!(!noise_res.diff_tile_overflow);
     }
 
     #[test]

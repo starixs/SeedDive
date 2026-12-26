@@ -688,6 +688,28 @@ def _supports_button(requested: str, name: str, identifier: str) -> bool:
     return short.isascii() and label.isascii() and short.isalpha() and label.isalpha() and label.startswith(short)
 
 
+def _zh_position_name(target: str) -> str | None:
+    """The visible name in 第二个下载按钮 or 第2个下载按钮, empty for a bare position."""
+    text = " ".join(target.casefold().split()).rstrip(".!?。！？")
+    match = _ZH_ORDINAL_RE.search(text)
+    if not match or not _zh_ordinal_value(match[1]):
+        return None
+    role, label = _split_role(text[match.end() :].strip(), [])
+    if not role:
+        return None
+    prefix = _ZH_STOP_PREFIX.sub("", text[: match.start()].strip())
+    return (prefix + label).strip(" 的\"'“”‘’「」『』")
+
+
+def _conflicting_position(target: str, candidates: list[dict]) -> bool:
+    """Do not let a fallback silently renumber disabled rows or change the requested action."""
+    name = _zh_position_name(target)
+    if name is None:
+        return False
+    terms = words(name)
+    return any(not terms or score_candidate(terms, None, c) > 0 for c in candidates)
+
+
 def _match_ax(
     target: str, candidates: list[dict], threshold: float = 0.5, *, allow_rows: bool = False
 ) -> tuple[dict, float] | Ambiguous | None:
@@ -729,17 +751,21 @@ def _match_ax(
         content.extend(words(name))
     # Count the requested control type across client role spellings. A
     # hidden automation ID must not add a row to "7th Download link".
-    explicit_role = positional and bool(roles)
-    if positional and roles:
+    explicit_role = (positional or ordinal is not None) and bool(roles)
+    if explicit_role and roles:
         roles = _position_roles(roles)
         candidates = [c for c in candidates if c.get("role") in roles]
+        if not positional and (requested := _zh_position_name(target)):
+            # Count 下载, not 取消下载. An internal identifier cannot supply the name.
+            candidates = [
+                c for c in candidates if any(_supports_button(requested, label, "") for label in _visible_names(c))
+            ]
+            content = words(requested)
     # Native Chinese ordinals also use visible text when counting labels.
     # So does an ordinaled Chinese name even without a role word ("第二个结果"):
     # a hidden id or value must not add a row or replace a visible result.
-    labels_only = (
-        explicit_role
-        or (ordinal is not None and bool(roles and content))
-        or (ordinal is not None and not positional and any(_is_cjk(t) for t in toks) and bool(content))
+    labels_only = explicit_role or (
+        ordinal is not None and not positional and any(_is_cjk(t) for t in toks) and bool(content)
     )
     scored = [(score_candidate(content, roles, c, labels_only=labels_only), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
@@ -1066,6 +1092,8 @@ class Resolver:
         # Saved AX controls have a complete identity check below. A point
         # from vision alone still needs the visible-name check.
         current = _match_ax(target, candidates) if saved.ax_key else _direct_ax(target, candidates)
+        if current is None and _conflicting_position(target, candidates):
+            return None
         if current is None and saved.via == "ax+choice" and saved.ax_key:
             # A chooser may have resolved "Continue" to "Next". Recheck the
             # actual AX name even when the original wording still misses.
@@ -1156,6 +1184,10 @@ class Resolver:
             self.stats["miss"] += 1
             report("contact_miss")
             return None
+        if not contact and cands and _conflicting_position(target, cands):
+            self.stats["ambiguous"] += 1
+            report("ambiguous")
+            return Ambiguous(target)
         if not contact and cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
