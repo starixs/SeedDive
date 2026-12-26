@@ -371,29 +371,21 @@ private func tempLogStore(_ prefix: String) throws -> (URL, ClientLogStore) {
         mic.stop()
     }
 
-    @Test func engineBackendSelectDeviceSkipsRedundantApplyUntilStopResetsIt() {
-        var events: [String] = []
-        let backend = AVAudioEngineInputBackend(
-            inputChannels: { $0 == 75 ? 1 : 0 },
-            defaultDeviceID: { 49 },
-            applyDevice: { events.append("apply:\($0)") },
-            stopEngine: { events.append("stop") },
-            resetEngine: { events.append("reset") }
-        )
-        backend.selectDevice(75)
-        #expect(events == ["reset", "apply:75"])
-        events.removeAll()
+    @Test func coreAudioBackendDeviceResolutionFallsBackCleanlyAfterDeviceLoss() {
+        var channels: [UInt32: Int] = [49: 1, 75: 1]
+        #expect(CoreAudioInputBackend.resolveDevice(
+            preferred: 75,
+            inputChannels: { channels[$0] ?? 0 },
+            defaultDeviceID: { 49 }
+        ) == .resolved(deviceID: 75, followingDefault: false))
 
-        // Selecting the already-applied device is a no-op (no redundant AUHAL AudioUnitSetProperty).
-        backend.selectDevice(75)
-        #expect(events.isEmpty)
-
-        // After stop() resets appliedDeviceID, selecting 75 re-applies cleanly.
-        backend.stop()
-        #expect(events == ["stop", "reset"])
-        events.removeAll()
-        backend.selectDevice(75)
-        #expect(events == ["reset", "apply:75"])
+        // After device 75 disappears, resolution falls back cleanly to system default 49.
+        channels[75] = 0
+        #expect(CoreAudioInputBackend.resolveDevice(
+            preferred: 75,
+            inputChannels: { channels[$0] ?? 0 },
+            defaultDeviceID: { 49 }
+        ) == .resolved(deviceID: 49, followingDefault: true))
     }
 
     @Test func micStreamerStopRacingRecoverConfigurationNeverEmitsPostStopAudio() throws {

@@ -1520,6 +1520,8 @@ final class AppState: ObservableObject {
     private let audioWatchLock = NSLock()
     private var stopAudioWatch: (() -> Void)?
     private var audioGeneration = 0
+    private var audioFailedGeneration: Int?
+    private var audioFailureError: Error?
     private var streamGeneration = 0
     private var voiceRetry: DispatchWorkItem?
     private var voiceRetryCount = 0
@@ -3075,6 +3077,8 @@ final class AppState: ObservableObject {
 
     // MARK: - Microphone audio arrival
 
+    private static let audioLog = Logger(subsystem: "com.starixs.StarDive", category: "Audio")
+
     /// Starts the watchdog for one capture run and wires the mic callbacks to
     /// that run's generation, so a late callback from an earlier run is ignored.
     private func beginAudioCapture(requiresLive: Bool) {
@@ -3085,6 +3089,8 @@ final class AppState: ObservableObject {
         audioWatchLock.lock()
         audioGeneration &+= 1
         let gen = audioGeneration
+        audioFailedGeneration = nil
+        audioFailureError = nil
         audioSessionRef = session
         audioLiveActive = live
         doubaoAudioSession = nil
@@ -3164,6 +3170,30 @@ final class AppState: ObservableObject {
             }
             self.noteAudio(gen, at: self.audioClock())
         }
+        mic.onFailure = { [weak self] error in
+            guard let self else { return }
+            let recorded: Bool = self.audioWatchLock.withLock {
+                guard self.audioGeneration == gen else { return false }
+                self.audioFailedGeneration = gen
+                self.audioFailureError = error
+                return true
+            }
+            guard recorded else { return }
+            DispatchQueue.main.async {
+                let current = self.audioWatchLock.withLock { self.audioGeneration }
+                guard current == gen else { return }
+                Self.audioLog.error("microphone stream failed: \(String(describing: error), privacy: .public)")
+                let message = self.microphoneFailureMessage(error)
+                self.problemPane = Self.microphoneFailurePane(error)
+                if self.live {
+                    self.endLive(notify: true)
+                    self.overlay.model.showError(message)
+                } else if self.listening {
+                    self.discardListening()
+                    self.overlay.model.showError(message)
+                }
+            }
+        }
         stopAudioWatch?()
         stopAudioWatch = startAudioWatch { [weak self] in self?.checkMicrophoneAudio() }
     }
@@ -3174,8 +3204,11 @@ final class AppState: ObservableObject {
         stopAudioWatch?()
         stopAudioWatch = nil
         audioWarningShowing = false
+        mic.onFailure = nil
         audioWatchLock.lock()
         audioGeneration &+= 1
+        audioFailedGeneration = nil
+        audioFailureError = nil
         doubaoAudioSession = nil
         audioTarget = nil
         qwenOpeningAudio = nil
@@ -3231,6 +3264,7 @@ final class AppState: ObservableObject {
         let stalledFor = audioWatch.stalledFor(now: now)
         audioWatchLock.unlock()
         if let stalledFor, stalledFor >= Self.micStopAfter {
+            Self.audioLog.error("microphone audio stalled for \(stalledFor, format: .fixed(precision: 1))s; stopping capture (live=\(self.live))")
             if live {
                 endLive(notify: true)
                 overlay.model.showError(Self.liveMicStopped)
@@ -3243,7 +3277,10 @@ final class AppState: ObservableObject {
         // The first warning too waits for a free pill: over Waiting it would
         // answer the pending confirmation no. Once the pill is free, the next
         // check shows it (audioWarningShowing is set either way).
-        if stalled { audioWarningShowing = true }
+        if stalled {
+            Self.audioLog.warning("no microphone audio received within watchdog timeout (live=\(self.live))")
+            audioWarningShowing = true
+        }
         if audioWarningShowing, stalledFor != nil, pillShowsMicState, overlay.model.labelText != Self.noAudioWarning {
             overlay.model.showError(Self.noAudioWarning)
         }
@@ -3746,9 +3783,23 @@ final class AppState: ObservableObject {
     func stopListening() {
         guard listening, !live else { return }
         mic.stop()
+        // Query MicStreamer's authoritative terminal failure after mic.stop()
+        // joins the lifecycle lock, eliminating any race with in-flight failure
+        // teardown or delayed onFailure delivery.
+        let failure: Error? = mic.lastFailure ?? audioWatchLock.withLock {
+            guard audioFailedGeneration == audioGeneration else { return nil }
+            return audioFailureError ?? MicStreamer.StartError.unavailable
+        }
         endAudioCapture()
         overlay.model.setMicLevel(0)
         listening = false
+        if let failure {
+            Self.audioLog.error("push-to-talk released after microphone failure; discarding audio: \(String(describing: failure), privacy: .public)")
+            session?.discardAudio()
+            problemPane = Self.microphoneFailurePane(failure)
+            overlay.model.showError(microphoneFailureMessage(failure))
+            return
+        }
         session?.endAudio()
         overlay.model.set(state: .thinking)
     }
