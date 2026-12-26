@@ -118,6 +118,7 @@ from ..skydive.vision import (
     passthrough_jpeg,
     physical_region_size,
     remap_dsl_command_from_crop,
+    same_surface_geometry,
     scale_frame,
 )
 from ..types import Frame
@@ -3601,7 +3602,11 @@ class QwenDirectLiveAgent:
                 if next_tier == "inspect":
                     hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
                     step_hires = self._last_hires_status
-                    if self._cancel_event.is_set() or self._closed:
+                    if reason := self._turn_block_reason(turn_authority):
+                        if reason != "cancelled":
+                            outcome = "error"
+                            turn_err = reason
+                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                         break
                     if hi_res is not None:
                         raw_frame = hi_res
@@ -4792,18 +4797,35 @@ class QwenDirectLiveAgent:
                 changed = latest
         return True, fg_key, changed
 
-    def _inspect_at_limit(self, frame: Frame, edge: int) -> bool:
-        """Can a fresh capture succeed without increasing the long edge?"""
-        if edge >= INSPECT_CAPTURE_MAX_EDGE:
-            return True
-        region = frame.meta.get("region")
+    def _inspect_size(self, frame: Frame) -> tuple[int, int] | None:
+        """Match Mapping.frameSize for inspect, including positive half-pixel ties."""
+        meta = frame.meta
+        if not meta.get("meta_received") or type(meta.get("display")) is not int:
+            return None
+        region, scale = meta.get("region"), meta.get("scale")
+        full_app = region is None and self.s.capture_mode == "app"
         if region is None:
-            region = shared_frame_bounds(self.s, frame)
-        size = physical_region_size(region, frame.meta.get("scale"))
-        if size is not None:
-            # Mapping.alignedFrameSize truncates physical pixels before tiling.
-            return int(max(size)) <= edge
-        return edge < Config.max_edge and not is_cruise_size(frame.width, frame.height)
+            display = self.s.displays.get(meta["display"], {})
+            if display.get("scale") != scale:
+                return None
+            if full_app:
+                # A maximized Mac app can omit its region. Use the display only
+                # to recognize a repeat of an already observed native size.
+                origin = display.get("origin")
+                if self.s.platform != "macos" or type(meta.get("windows")) is not int or meta["windows"] < 1:
+                    return None
+                if not isinstance(origin, list) or len(origin) != 2:
+                    return None
+                region = [*origin, display.get("width_pt"), display.get("height_pt")]
+            else:
+                region = shared_frame_bounds(self.s, frame)
+        size = physical_region_size(region, scale)
+        if size is None:
+            return None
+        w, h = size
+        k = min(1.0, INSPECT_CAPTURE_MAX_EDGE / max(w, h))
+        result = max(1, int(w * k + 0.5)), max(1, int(h * k + 0.5))
+        return None if full_app and result != (frame.width, frame.height) else result
 
     async def _request_inspect_frame(
         self,
@@ -4822,19 +4844,28 @@ class QwenDirectLiveAgent:
             self._last_hires_status = "blocked"
             return None
         self.stats["hires_requests"] += 1
+        request_seq = max(self.s.ring.seq, prev_frame.seq)
         await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE)
         prev_edge = max(prev_frame.width, prev_frame.height)
-        at_limit = self._inspect_at_limit(prev_frame, prev_edge)
-        wait_task = asyncio.create_task(
-            self.s.ring.wait_for(
-                lambda f: (
-                    f.seq > prev_frame.seq
-                    and f.meta.get("meta_received")
-                    and (at_limit or max(f.width, f.height) > prev_edge)
-                ),
-                INSPECT_FRAME_WAIT_S,
+
+        def ready(f: Frame) -> bool:
+            if f.seq <= request_seq or not f.meta.get("meta_received"):
+                return False
+            if prev_frame.meta.get("meta_received") and not same_surface_geometry(prev_frame, f):
+                return False
+            expected = self._inspect_size(prev_frame)
+            if expected is not None:
+                return (f.width, f.height) == expected
+            # Older clients may omit the source geometry. A smaller cruise
+            # cannot stand in for a second full-resolution snapshot.
+            edge = max(f.width, f.height)
+            if prev_edge >= INSPECT_CAPTURE_MAX_EDGE:
+                return edge >= INSPECT_CAPTURE_MAX_EDGE
+            return edge > prev_edge or (
+                prev_edge < Config.max_edge and not is_cruise_size(prev_frame.width, prev_frame.height)
             )
-        )
+
+        wait_task = asyncio.create_task(self.s.ring.wait_for(ready, INSPECT_FRAME_WAIT_S))
         cancel_task = asyncio.create_task(self._cancel_event.wait())
         try:
             done, pending = await asyncio.wait(
@@ -4856,7 +4887,7 @@ class QwenDirectLiveAgent:
                 self.stats["hires_ok"] += 1
                 return frame
             latest = self.s.ring.newest()
-            if latest is not None and latest.seq > prev_frame.seq and latest.meta.get("meta_received"):
+            if latest is not None and latest.seq > request_seq and latest.meta.get("meta_received"):
                 self._last_hires_status = "same_res"
                 self.stats["hires_miss"] += 1
                 return latest
