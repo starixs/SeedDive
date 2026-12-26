@@ -5457,8 +5457,7 @@ class QwenDirectLiveAgent:
                     (self._opened and not self._target_valid())
                     or self.s.frame_hold(raw_frame) is not None
                     or (
-                        changed is not None
-                        and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None)
+                        changed is not None and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None)
                     )
                 ):
                     return "effect_unknown", "failed"
