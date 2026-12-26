@@ -264,6 +264,42 @@ def test_reuse_name_classification_but_reread_values_and_notice_same_size_change
     assert scrub("custom-value") == "[redacted]"
 
 
+def test_live_scrubber_decodes_non_ascii_names_and_respects_custom_environments(monkeypatch):
+    name = "回合_测试_TOKEN"
+    first, next_value = "offline-first-value", "offline-next-value"
+    monkeypatch.setenv(name, first)
+
+    def scrub(text):
+        return redaction.batch_redactor(proxy_snapshot=())(text)
+
+    assert scrub(first) == "[redacted]"
+    monkeypatch.setenv(name, next_value)
+    assert scrub(next_value) == "[redacted]"
+    if hasattr(os, "environb"):
+        raw_name = b"TEST_\xff_SECRET"
+        monkeypatch.setitem(os.environb, raw_name, first.encode())
+        assert scrub(first) == "[redacted]"
+        with monkeypatch.context() as m:
+            m.setattr(os, "environb", {})
+            assert scrub(next_value) == "[redacted]"
+    with monkeypatch.context() as m:
+        m.setattr(os, "environ", {"CUSTOM_KEY": first})
+        assert scrub(first + " " + next_value) == "[redacted] " + next_value
+
+
+def test_masking_preserves_prefixes_spacing_and_repeated_matches():
+    from freefall.skydive.context import sanitize_memory_text
+
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    assert scrub("Bearer    demo-value Basic second-value") == "Bearer [redacted] Basic [redacted]"
+    assert scrub("Authorization: Token sample-value") == "Authorization: Token [redacted]"
+    assert scrub("?key=demo-value&sig=second-value") == "?key=[redacted]&sig=[redacted]"
+    assert sanitize_memory_text("密码：1234  otp 5678", scrub=scrub) == "密码：[redacted]  otp [redacted]"
+    assert sanitize_memory_text("type hello\n输入 文本", redact_type_lines=True, scrub=scrub) == (
+        "type [redacted]\n输入 [redacted]"
+    )
+
+
 def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, monkeypatch):
     """A queued store operation must not jump ahead of an already-ready callback."""
     monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")

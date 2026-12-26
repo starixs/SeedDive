@@ -4215,8 +4215,9 @@ class Session:
                         CLOSE_DRAIN_WRITES_TIMEOUT_S,
                     )
                     break
-                # Finished tasks can complete synchronously before their
-                # discard callbacks run. Keep any later writes in the set.
+                # gather can complete synchronously for already-finished
+                # tasks. Their scheduled discard callbacks cannot run while
+                # this loop spins. Retire only the batch we actually drained.
                 self._live_writes.difference_update(pending)
 
         async with AsyncExitStack() as cleanup:

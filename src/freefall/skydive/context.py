@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ..redact import MARK as REDACT_MARK, batch_redactor, redact as _redact_secrets, redact_field
+from ..redact import MARK as REDACT_MARK, batch_redactor, mask_after_prefix, redact as _redact_secrets, redact_field
 from .vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
@@ -107,10 +107,10 @@ def sanitize_memory_text(
     if not text:
         return text
     cleaned = scrub(text)
-    cleaned = _SENSITIVE_KV_RE.sub(r"\1" + REDACT_MARK, cleaned)
-    cleaned = _SENSITIVE_SPACED_RE.sub(r"\1" + REDACT_MARK, cleaned)
+    cleaned = _SENSITIVE_KV_RE.sub(mask_after_prefix, cleaned)
+    cleaned = _SENSITIVE_SPACED_RE.sub(mask_after_prefix, cleaned)
     if redact_type_lines:
-        cleaned = _TYPE_LINE_RE.sub(r"\1" + REDACT_MARK, cleaned)
+        cleaned = _TYPE_LINE_RE.sub(mask_after_prefix, cleaned)
     return cleaned
 
 
