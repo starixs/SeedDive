@@ -10,6 +10,7 @@ pytest.importorskip("numpy")
 
 from test_fastbrain_full_duplex_e2e import BusyClient, live, until, uploaded  # noqa: E402
 from test_mac_speaker_lock import OTHER, OWNER, make_lock  # noqa: E402
+from test_qwen_live_control import Client  # noqa: E402
 from test_skydive_ws_window import _Peer, _Turn  # noqa: E402
 
 
@@ -185,6 +186,41 @@ def test_response_usage_arrives_before_slow_click_returns(monkeypatch):
             client.release.set()
             await until(agent.turn.done)
             assert client.commands == ["click 320 200"] and client.answers == ["好"]
+
+    asyncio.run(run())
+
+
+def test_read_failure_during_receipt_does_not_block_correction(monkeypatch):
+    async def run():
+        client = Client("takeover")
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        class DroppedPeer(_Peer):
+            async def recv(self):
+                try:
+                    return await super().recv()
+                except ConnectionResetError:
+                    await client.sent.wait()
+                    raise
+
+            async def close(self):
+                closing.set()
+                await release.wait()
+
+        old = DroppedPeer([_Turn("click 500 500\n", drop=ConnectionResetError(), drop_after_delta=True)])
+        new = _Peer([_Turn("done 已纠正")])
+        async with live(monkeypatch, [old, new], client=client) as (agent, _, mic, dial):
+            try:
+                await mic.say("开始任务")
+                await until(lambda: closing.is_set() or old.transport.abort.called)
+                assert not closing.is_set()
+                old.transport.abort.assert_called_once()
+                await mic.say("改成右边")
+                await until(lambda: client.answers and agent.turn.done())
+                assert client.commands == ["click 320 200"]
+                assert client.answers == ["已纠正"] and dial.call_count == 2
+            finally:
+                release.set()
 
     asyncio.run(run())
 
