@@ -1976,7 +1976,11 @@ class Session:
         agent, self._qwen_text_agent = self._qwen_text_agent, None
         self._qwen_text_scope = None
         if agent is not None:
-            self._skydive_text_epoch = max(self._skydive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
+            epoch = int(getattr(agent, "_interrupt_seq", 0))
+            if self.platform == "windows" and self.desktop is not None:
+                # Reserve a successor before awaiting shutdown, even if a NACK arrives in the gap.
+                epoch += 1
+            self._skydive_text_epoch = max(self._skydive_text_epoch, epoch)
             self._track_retiring_live(agent)
             await agent.stop_stream(self._live_writes)
 
@@ -2004,12 +2008,16 @@ class Session:
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             raise ValueError("session changed while starting task")
         if self._qwen_text_agent is None:
+            epoch = self._skydive_text_epoch
+            # A typed reply can arrive before the paused agent's retirement callback.
+            if self.platform == "windows" and self.desktop is not None and isinstance(self.live, QwenDirectLiveAgent):
+                epoch = max(epoch, self.live._interrupt_seq + 1)
             self._qwen_text_agent = QwenDirectLiveAgent(
                 self,
                 spec,
                 speak=False,
                 stream_audio_live=False,
-                initial_epoch=self._skydive_text_epoch,
+                initial_epoch=epoch,
             )
             self._qwen_text_scope = scope
         agent = self._qwen_text_agent
@@ -3382,6 +3390,9 @@ class Session:
                         audio_options = dict(
                             audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
                         )
+                    elif self.platform == "windows" and self.desktop is not None:
+                        # The desktop can reopen the mic on the same client input queue.
+                        audio_options["initial_epoch"] = self._skydive_text_epoch
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
