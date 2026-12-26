@@ -726,11 +726,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await self.open(context.system_prompt)
         elif not self._prestreamed and self._acked_system_prompt != self._system_prompt:
             async with self._session_lock:
-                if (
-                    self._ws is not None
-                    and not self._prestreamed
-                    and self._acked_system_prompt != self._system_prompt
-                ):
+                if self._ws is not None and not self._prestreamed and self._acked_system_prompt != self._system_prompt:
                     if not await self._sync_system_prompt_locked(self._ws, preserve_goal=True):
                         if required_prefix_bytes is not None:
                             raise ConnectionError("audio prefix retired")

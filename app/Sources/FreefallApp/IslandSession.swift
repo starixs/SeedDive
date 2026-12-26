@@ -111,6 +111,8 @@ final class IslandSession: ObservableObject {
     var showsStarterRow: Bool {
         state.showsStarterCards
             && !state.needsRaixisSignIn
+            && !state.live
+            && !state.listeningPaused
             && (phase == .ready || phase == .typing || isPausedListeningPhase)
     }
 

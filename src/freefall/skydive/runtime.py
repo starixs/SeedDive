@@ -396,7 +396,9 @@ class SkydiveRuntime:
                 )
                 if verdict.should_halt:
                     result.final_status = "stuck"
-                    result.final_text = progress.limit_message(f"stall:{verdict.halt_reason}", action_steps=action_steps)
+                    result.final_text = progress.limit_message(
+                        f"stall:{verdict.halt_reason}", action_steps=action_steps
+                    )
                     break
             if is_obs_only and observe_steps < self.max_observe_steps:
                 observe_steps += 1

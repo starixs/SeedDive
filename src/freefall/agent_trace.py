@@ -651,9 +651,7 @@ def filter_diagnostic_log_lines(
         if in_traceback:
             if line.startswith((" ", "\t")):
                 kept.append(
-                    _scrub_diagnostic_line(
-                        line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor
-                    )
+                    _scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor)
                 )
                 continue
             in_traceback = False

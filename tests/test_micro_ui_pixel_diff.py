@@ -137,8 +137,7 @@ def test_pixel_diff_tracker_handles_tiny_remote_ui_and_ambient_noise():
     old_ptr_tile = 3 * 32 + 3
     ptr_leave = _frame_with_diff(13, tiles=[(old_ptr_tile, 85, 220, 18, 24)], captured=13.0)
     assert (
-        tracker.meaningful_change([ptr_leave], now=13.0, click_norm=(500, 700), pointer_before_norm=(100, 100))
-        is False
+        tracker.meaningful_change([ptr_leave], now=13.0, click_norm=(500, 700), pointer_before_norm=(100, 100)) is False
     )
 
     # Frames without diff_tiles metadata return None (caller falls back to legacy path).

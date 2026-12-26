@@ -204,7 +204,6 @@ def _click_pts_near(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return dx * dx + dy * dy <= _CLICK_CYCLE_NORM_RADIUS_SQ
 
 
-
 def _normalize_page_key(page_key: tuple[str, str] | None) -> tuple[str, str]:
     if not page_key:
         return ("", "")
