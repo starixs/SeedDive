@@ -424,6 +424,53 @@ _ZH_BUTTON_PREFIXES = tuple(
         key=lambda word: (-len(word), word),
     )
 )
+# Leading Chinese spatial qualifiers choose one control among several with
+# the same visible name ("左上角的关闭按钮", "最上面的保存按钮").
+_ZH_SPATIAL_DIRECTIONS: dict[str, str] = {
+    "左上角": "top-left",
+    "左上": "top-left",
+    "右上角": "top-right",
+    "右上": "top-right",
+    "左下角": "bottom-left",
+    "左下": "bottom-left",
+    "右下角": "bottom-right",
+    "右下": "bottom-right",
+    "最上面": "top",
+    "最上方": "top",
+    "最上": "top",
+    "顶部": "top",
+    "上面": "top",
+    "上边": "top",
+    "上侧": "top",
+    "最下面": "bottom",
+    "最下方": "bottom",
+    "最下": "bottom",
+    "底部": "bottom",
+    "下面": "bottom",
+    "下边": "bottom",
+    "下侧": "bottom",
+    "最左边": "left",
+    "最左侧": "left",
+    "最左": "left",
+    "左边": "left",
+    "左面": "left",
+    "左侧": "left",
+    "最右边": "right",
+    "最右侧": "right",
+    "最右": "right",
+    "右边": "right",
+    "右面": "right",
+    "右侧": "right",
+}
+_ZH_SPATIAL_WORDS = "|".join(re.escape(w) for w in sorted(_ZH_SPATIAL_DIRECTIONS, key=len, reverse=True))
+_ZH_SPATIAL_RE = re.compile(
+    r"^(?:(?:请你帮我|请帮我|麻烦你|麻烦|请你|帮我|你帮我|请))?"
+    r"(?:(?:点一下|点开|单击|点击|按一下|按下|打开|选择|选中|点|按))?"
+    r"(?:一下)?(?:那个|这个|这|那)?"
+    r"(" + _ZH_SPATIAL_WORDS + r")"
+    r"(?:那个|这个)?的?(.+)$"
+)
+
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
 )
@@ -788,8 +835,84 @@ def _conflicting_position(target: str, candidates: list[dict]) -> bool:
     return any(not terms or score_candidate(terms, None, c) > 0 for c in candidates)
 
 
+def _strip_zh_spatial(target: str) -> tuple[str, str] | None:
+    """Return (target without the leading spatial word, direction) when present."""
+    text = " ".join(target.casefold().split())
+    match = _ZH_SPATIAL_RE.match(text)
+    if not match:
+        return None
+    rest = match[2].strip()
+    if not rest:
+        return None
+    return rest, _ZH_SPATIAL_DIRECTIONS[match[1]]
+
+
+def _spatial_point(
+    target: str, tied: list[dict], score: float, direction: str, roles: set[str] | None = None
+) -> tuple[dict, float] | Ambiguous | None:
+    """Pick the extreme control among equal-name candidates without guessing ties."""
+    if roles:
+        tied = [c for c in tied if c.get("role") in roles]
+        if not tied:
+            return None
+    tied = [c for c in tied if c.get("layer")] or tied
+    tied = [c for c in tied if c.get("enabled") is not False] or tied
+    if not all(_has_box(c) for c in tied):
+        return Ambiguous(target)
+    points: dict[tuple[int, int], list[dict]] = {}
+    for c in tied:
+        points.setdefault(_center(c), []).append(c)
+    if not points:
+        return None
+    if len(points) == 1:
+        return next(iter(points.values()))[0], score
+
+    def rank(point: tuple[int, int]) -> tuple[int, ...]:
+        x, y = point
+        if direction == "top-left":
+            return (y, x)
+        if direction == "top-right":
+            return (y, -x)
+        if direction == "bottom-left":
+            return (-y, x)
+        if direction == "bottom-right":
+            return (-y, -x)
+        if direction == "top":
+            return (y,)
+        if direction == "bottom":
+            return (-y,)
+        if direction == "left":
+            return (x,)
+        return (-x,)
+
+    best = min(map(rank, points))
+    winners = [point for point in points if rank(point) == best]
+    if len(winners) != 1:
+        return Ambiguous(target)
+    return points[winners[0]][0], score
+
+
 def _match_ax(
     target: str, candidates: list[dict], threshold: float = 0.5, *, allow_rows: bool = False
+) -> tuple[dict, float] | Ambiguous | None:
+    result = _match_ax_once(target, candidates, threshold, allow_rows=allow_rows, spatial=None)
+    if result is None or isinstance(result, Ambiguous):
+        parsed = _strip_zh_spatial(target)
+        if parsed:
+            stripped, direction = parsed
+            retry = _match_ax_once(stripped, candidates, threshold, allow_rows=allow_rows, spatial=direction)
+            if retry is not None:
+                return retry
+    return result
+
+
+def _match_ax_once(
+    target: str,
+    candidates: list[dict],
+    threshold: float = 0.5,
+    *,
+    allow_rows: bool = False,
+    spatial: str | None = None,
 ) -> tuple[dict, float] | Ambiguous | None:
     """Keep a tie distinct from a miss so later tiers cannot guess a point."""
     # A spoken Chinese given name can omit a surname. Count distinct
@@ -873,6 +996,8 @@ def _match_ax(
             strongest = max(n for n, _ in ranked)
             tied = [c for n, c in ranked if n == strongest]
     if ordinal is None:
+        if spatial:
+            return _spatial_point(target, tied, best, spatial, roles)
         return _one_point(target, tied, best)
     # Dropping an incomplete row would renumber all later matches. A list of
     # distinct rows can answer a ranking query, but never supply a Live point.

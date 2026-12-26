@@ -531,3 +531,92 @@ def test_chinese_result_position_counts_only_visible_labels():
 def test_missing_or_mismatched_chinese_result_targets_abstain(target):
     rows = [row(i, "AXButton", "结果") for i in range(2)]
     assert match_ax(target, rows) is None
+
+
+def _control(role, name, x, y, **extra):
+    return dict(role=role, title=name, x=x, y=y, w=80, h=12, **extra)
+
+
+def _corners():
+    return [
+        _control("AXButton", "关闭", 40, 30),
+        _control("AXButton", "关闭", 300, 30),
+        _control("AXButton", "关闭", 40, 300),
+        _control("AXButton", "关闭", 300, 300),
+    ]
+
+
+def _edges():
+    return [
+        _control("AXButton", "关闭", 40, 60),
+        _control("AXButton", "关闭", 200, 30),
+        _control("AXButton", "关闭", 80, 300),
+        _control("AXButton", "关闭", 320, 200),
+    ]
+
+
+@pytest.mark.parametrize(
+    "target, index",
+    [
+        ("点击左上角的关闭按钮", 0),
+        ("右上角的关闭按钮", 1),
+        ("左下角的关闭按钮", 2),
+        ("右下角那个关闭按钮", 3),
+        ("请帮我点左上角的关闭按钮", 0),
+    ],
+)
+def test_chinese_spatial_qualifiers_pick_the_named_corner(target, index):
+    controls = _corners()
+    assert match_ax(target, controls)[0] is controls[index]
+
+
+@pytest.mark.parametrize(
+    "target, index",
+    [("最上面的关闭按钮", 1), ("最下面的关闭按钮", 2), ("最左边的关闭按钮", 0), ("最右边的关闭按钮", 3)],
+)
+def test_chinese_spatial_qualifiers_pick_the_named_edge(target, index):
+    controls = _edges()
+    assert match_ax(target, controls)[0] is controls[index]
+
+
+def test_chinese_spatial_qualifiers_keep_equal_extremes_ambiguous():
+    controls = _corners()
+    for target in ["最上面的关闭按钮", "最下面的关闭按钮", "最左边的关闭按钮", "最右边的关闭按钮"]:
+        assert match_ax(target, controls) is None
+    assert match_ax("点击关闭按钮", controls) is None
+    assert match_ax("左侧的关闭按钮", controls[:2])[0] is controls[0]
+    assert match_ax("左侧的关闭按钮", [controls[0], controls[2]]) is None
+    # A single matching control still resolves regardless of the direction word.
+    assert match_ax("最下面的关闭按钮", controls[:1])[0] is controls[0]
+
+
+def test_chinese_spatial_qualifier_still_prefers_exact_visible_name():
+    controls = [
+        _control("AXButton", "保存草稿", 40, 30),
+        _control("AXButton", "保存", 300, 30),
+        _control("AXButton", "保存", 40, 300),
+    ]
+    assert match_ax("点击右上角的保存按钮", controls)[0] is controls[1]
+    assert match_ax("最下面的保存按钮", controls)[0] is controls[2]
+    assert match_ax("左上角的保存草稿按钮", controls)[0] is controls[0]
+
+
+def test_chinese_spatial_qualifier_does_not_override_ordinal_or_conflict_guards():
+    controls = [row(i, "AXButton", f"第{i + 1}项") for i in range(3)]
+    assert match_ax("点击左上角的第二项按钮", controls)[0] is controls[1]
+    saves = [
+        _control("AXButton", "保存", 40, 30),
+        _control("AXButton", "保存", 40, 300),
+        _control("AXButton", "保存", 40, 300, enabled=False),
+    ]
+    assert match_ax("最上面的保存按钮", saves)[0] is saves[0]
+    # A disabled extreme control is skipped, matching ordinary point selection.
+    assert match_ax("最下面的保存按钮", saves)[0] is saves[1]
+    # Equal extrema on distinct centers stay ambiguous rather than guessing.
+    assert (
+        match_ax(
+            "最下面的保存按钮",
+            saves[:1] + [_control("AXButton", "保存", 40, 300), _control("AXButton", "保存", 200, 300)],
+        )
+        is None
+    )
