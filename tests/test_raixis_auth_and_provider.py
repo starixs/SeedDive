@@ -2996,7 +2996,7 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
 
     # 2. Logged out: `run` and `serve` fail with exit code 3.
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
-    assert cli.main(["run", "--config", str(cfg_path), "--text", "hi", "--no-tap"]) == 3
+    assert cli.main(["run", "--config", str(cfg_path), "--text", "hi"]) == 3
     assert "stardive login" in capsys.readouterr().err
     assert cli.main(["serve", "--config", str(cfg_path), "--port", "0"]) == 3
     assert "stardive login" in capsys.readouterr().err

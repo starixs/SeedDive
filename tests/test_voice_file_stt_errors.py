@@ -37,14 +37,12 @@ def silence(seconds):
 
 
 def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1"):
-    from freefall.act.quartz import RecordingBackend
     from freefall.providers.fake import FakeProvider
 
     wav = tmp_path / "request.wav"
     write_wav(wav, pcm, RATE)
     planner = FakeProvider(script='press cmd+t\ndone "opened a new tab"\n')
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
-    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
     monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", base_url)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "test-key")  # keyless works too once #101 lands
     conf = tmp_path / "c.toml"
@@ -60,7 +58,6 @@ def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1"):
             "ollama:scripted",
             "--decider",
             "local",
-            "--no-tap",
             "--voice-file",
             str(wav),
             "--stt",

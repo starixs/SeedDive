@@ -259,7 +259,6 @@ def test_run_with_a_remote_local_stt_url_exits_with_a_plain_message(tmp_path, mo
                 "ollama:scripted",
                 "--decider",
                 "local",
-                "--no-tap",
                 "--voice-file",
                 str(wav),
                 "--stt",
@@ -507,6 +506,8 @@ def test_offline_decider_hears_requests_and_risk_in_other_languages():
 def _fake_capture(monkeypatch):
     from PIL import Image
 
+    from cli_input import record_cli_input
+
     from freefall.types import DisplayGeometry
 
     class Backend:
@@ -519,12 +520,12 @@ def _fake_capture(monkeypatch):
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *a, **k: Backend())
     monkeypatch.setattr("freefall.capture.displays.pick_display", lambda *a, **k: display)
     monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (10.0, 10.0))
+    return record_cli_input(monkeypatch)
 
 
 def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, monkeypatch, capsys):
     """Done check 1: networking to anything but loopback blocked, `stardive run
     --voice-file` with the local speech-to-text spec transcribes a `say` WAV."""
-    from freefall.act.quartz import RecordingBackend
     from freefall.providers.fake import FakeProvider
 
     wav = say_wav("Open a new tab", tmp_path / "request.wav")
@@ -532,7 +533,6 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
     monkeypatch.setattr(
         "freefall.providers.get_provider", lambda *_: FakeProvider(script='press cmd+t\ndone "opened a new tab"\n')
     )
-    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
     _fake_capture(monkeypatch)
@@ -546,7 +546,6 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
             "ollama:scripted",
             "--decider",
             "local",
-            "--no-tap",
             "--voice-file",
             str(wav),
             "--stt",

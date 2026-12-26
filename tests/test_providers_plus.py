@@ -215,7 +215,6 @@ def test_tool_call_lines_follow_the_declared_argument_order():
 @pytest.mark.parametrize("provider", ["vercel:openai/gpt-6-luna", "ollama:fixture"])
 def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch, tmp_path, capsys, provider):
     """Synthetic frames and two turns through the configured loopback server."""
-    from freefall.act.quartz import RecordingBackend
     from test_voice_local import _fake_capture
 
     local = provider.startswith("ollama:")
@@ -232,13 +231,11 @@ def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch
     monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", server.url + "/v1")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "unrelated")
-    rec = RecordingBackend()
-    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: rec)
     monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
     monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
-    _fake_capture(monkeypatch)
+    rec = _fake_capture(monkeypatch)
     code = main(
         [
             "run",
@@ -247,7 +244,6 @@ def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch
             "--provider",
             provider,
             "--yes-live",
-            "--no-tap",
             "--text",
             "click Apply",
         ]

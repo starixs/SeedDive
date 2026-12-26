@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
+from cli_input import record_cli_input
 from freefall import cli, providers
-from freefall.act import backend
 from freefall.act.quartz import RecordingBackend
 from freefall.capture import backends, displays
 from freefall.config import Config
@@ -69,7 +69,7 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
 
     provider.stream = stream
     monkeypatch.setattr(providers, "get_provider", lambda *_: provider)
-    monkeypatch.setattr(backend, "make_input_backend", lambda live: recorder)
+    record_cli_input(monkeypatch, recorder)
     monkeypatch.setattr(displays, "pick_display", lambda _: display)
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fake", grab=grab))
@@ -78,7 +78,7 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
     # image a second frame number before the first planner turn.
     cfg.heartbeat_s = cfg.max_seconds
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    rc = cli.main(["run", "--yes-live", "--text", "test", "--no-tap"])
+    rc = cli.main(["run", "--yes-live", "--text", "test"])
     output = capsys.readouterr().out
     assert turns == [1]
     if when == "startup":
