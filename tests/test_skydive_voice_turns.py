@@ -43,6 +43,13 @@ def test_correction_during_receipt_does_not_wait_for_old_websocket_close(monkeyp
                 if "corrected" in self.answers:
                     answered.set()
 
+        # The old response stays open while its first command waits for a
+        # receipt. A finite iterator raises StopIteration as soon as the new
+        # independent reader drains both deltas, simulating a failed response.
+        incoming = asyncio.Queue()
+        for message in old.incoming:
+            incoming.put_nowait(message)
+        old.recv = incoming.get
         old.close.side_effect = slow_close
         connect = AsyncMock(side_effect=[old, new])
         monkeypatch.setattr(qwen_realtime, "ws_connect", connect)
