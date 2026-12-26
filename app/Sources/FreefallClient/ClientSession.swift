@@ -2155,14 +2155,16 @@ public final class ClientSession {
                 say(s.text, question: s.kind == "question", options: s.options ?? [])
             }
         case EventType.uiSurface:
+            // BrainConnection already delivers events on the main queue. A second
+            // hop could install a countdown after a later stop invalidated callbacks.
             readingAnswerID = nil
-            guard !liveBlocked else { return }
+            guard !liveBlocked, !stopped else { return }
             if let surface = try? env.payload(UISurface.self) {
-                DispatchQueue.main.async { [weak self] in self?.events.uiSurface(surface) }
+                events.uiSurface(surface)
             }
         case EventType.uiSurfaceClose:
             if let close = try? env.payload(UISurfaceClose.self) {
-                DispatchQueue.main.async { [weak self] in self?.events.uiSurfaceClose(close) }
+                events.uiSurfaceClose(close)
             }
         case EventType.taskUpdated:
             readingAnswerID = nil

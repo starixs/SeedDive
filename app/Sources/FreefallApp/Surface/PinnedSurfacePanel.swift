@@ -66,9 +66,28 @@ final class PinnedSurfaceController {
     static let marginRight: CGFloat = 16
     static let marginTop: CGFloat = 14
 
+    /// SwiftUI updates progress independently. Only remeasure when the card's
+    /// content, controls, or monospaced clock width might change.
+    static func samePanelLayout(_ old: [SurfaceStore.Entry], _ new: [SurfaceStore.Entry]) -> Bool {
+        old.elementsEqual(new) { before, after in
+            guard before.surface == after.surface, before.checklistChecked == after.checklistChecked else { return false }
+            for (id, countdown) in before.countdowns {
+                guard let current = after.countdowns[id],
+                      current.isPaused == countdown.isPaused, current.isFinished == countdown.isFinished,
+                      current.displaySeconds / 3600 == countdown.displaySeconds / 3600 else { return false }
+            }
+            for (id, stopwatch) in before.stopwatches {
+                guard let current = after.stopwatches[id], current.isPaused == stopwatch.isPaused,
+                      floor(current.elapsed / 3600) == floor(stopwatch.elapsed / 3600) else { return false }
+            }
+            return true
+        }
+    }
+
     init(store: SurfaceStore) {
         self.store = store
         self.cancellable = store.$pinnedSurfaces
+            .removeDuplicates(by: Self.samePanelLayout)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] entries in
                 self?.sync(entries: entries)

@@ -10,6 +10,7 @@ import FreefallCore
 final class SurfaceStore: ObservableObject {
     struct Entry: Identifiable, Equatable {
         var id: String { surface.surfaceID }
+        let instanceID = UUID()
         var surface: ParsedSurface
         var countdowns: [String: CountdownState]
         var stopwatches: [String: StopwatchState]
@@ -135,12 +136,24 @@ final class SurfaceStore: ObservableObject {
 
     // MARK: - User Interactions
 
+    /// Reject interactions from replaced views without blocking ordinary clock ticks.
+    func isCurrent(_ snapshot: Entry) -> Bool {
+        guard let current = findEntry(surfaceID: snapshot.id) else { return false }
+        return current.instanceID == snapshot.instanceID && current.surface.data == snapshot.surface.data
+    }
+
     func performLocalOp(_ localOp: SurfaceLocalOp, surfaceID: String) {
         switch localOp.op {
         case .dismiss:
             dismiss(surfaceID: surfaceID)
         case .togglePause:
             let now = monotonicNow()
+            // A pause can arrive after the deadline but before the next timer tick.
+            // Consume the finish through the normal callback and sound path.
+            if var timer = findEntry(surfaceID: surfaceID)?.countdowns[localOp.target], timer.tick(now: now) {
+                tickNow()
+                return
+            }
             mutateEntry(surfaceID: surfaceID) { entry in
                 entry.countdowns[localOp.target]?.togglePause(now: now)
                 entry.stopwatches[localOp.target]?.togglePause(now: now)
@@ -212,10 +225,13 @@ final class SurfaceStore: ObservableObject {
         let now = monotonicNow()
         var newlyFinished: [(surfaceID: String, sound: Bool, action: UIAction?)] = []
 
-        func tickEntry(_ entry: inout Entry) {
-            for (cid, var state) in entry.countdowns {
-                if state.tick(now: now) {
-                    entry.countdowns[cid] = state
+        func tickEntry(_ entry: inout Entry) -> Bool {
+            var changed = false
+            for (cid, var state) in entry.countdowns where !state.isPaused && !state.isFinished {
+                changed = true
+                let finished = state.tick(now: now)
+                entry.countdowns[cid] = state
+                if finished {
                     if case .countdown(_, _, _, _, let soundOnEnd, let onFinish)? = entry.surface.nodes[cid] {
                         let callback: UIAction?
                         if let onFinish, !state.finishCallbackInvalidated {
@@ -230,25 +246,29 @@ final class SurfaceStore: ObservableObject {
                         }
                         newlyFinished.append((entry.id, soundOnEnd, callback))
                     }
-                } else {
-                    entry.countdowns[cid] = state
                 }
             }
-            for (cid, var sw) in entry.stopwatches {
+            for (cid, var sw) in entry.stopwatches where !sw.isPaused {
+                changed = true
                 sw.tick(now: now)
                 entry.stopwatches[cid] = sw
             }
+            return changed
         }
 
-        if var eph = ephemeralSurface {
-            tickEntry(&eph)
+        if var eph = ephemeralSurface, tickEntry(&eph) {
             ephemeralSurface = eph
         }
-        for i in pinnedSurfaces.indices {
-            var entry = pinnedSurfaces[i]
-            tickEntry(&entry)
-            pinnedSurfaces[i] = entry
+        var pinned = pinnedSurfaces
+        var changed = false
+        for i in pinned.indices {
+            var entry = pinned[i]
+            if tickEntry(&entry) {
+                pinned[i] = entry
+                changed = true
+            }
         }
+        if changed { pinnedSurfaces = pinned }
 
         for item in newlyFinished {
             if item.sound { playChime() }
@@ -294,9 +314,13 @@ final class SurfaceStore: ObservableObject {
 
         switch parsed.lifecycle {
         case .ephemeral:
+            if let index = pinnedSurfaces.firstIndex(where: { $0.id == entry.id }) {
+                pinnedSurfaces.remove(at: index)
+            }
             if let old = ephemeralSurface { cancelTTL(for: old.id) }
             ephemeralSurface = entry
         case .pinned:
+            if ephemeralSurface?.id == entry.id { ephemeralSurface = nil }
             if let idx = pinnedSurfaces.firstIndex(where: { $0.id == parsed.surfaceID }) {
                 cancelTTL(for: parsed.surfaceID)
                 pinnedSurfaces[idx] = entry
