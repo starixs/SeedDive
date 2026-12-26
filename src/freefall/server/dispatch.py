@@ -394,6 +394,57 @@ def _same_scaled_surface(frame, latest) -> bool:
     )
 
 
+def _same_tiled_surface(frame, latest) -> bool:
+    """Match both capture sizes after the shared geometry has been checked."""
+    if not (frame.meta.get("meta_received") and latest.meta.get("meta_received")):
+        return False
+    from ..config import Config
+    from ..live.qwen_direct import INSPECT_CAPTURE_MAX_EDGE
+    from ..skydive.vision import compute_tile_dimensions
+
+    first = (frame.width, frame.height)
+    second = (latest.width, latest.height)
+    region = frame.meta.get("region")
+    scale = frame.meta.get("scale")
+    if scale is not None and (type(scale) not in (int, float) or not 0 < scale < 1e8):
+        return False
+    if region is not None:
+        if (
+            scale is None
+            or not isinstance(region, list)
+            or len(region) != 4
+            or not all(type(v) in (int, float) and abs(v) < 1e8 for v in region)
+        ):
+            return False
+        w, h = region[2] * scale, region[3] * scale
+        if not (0 < w < 1e8 and 0 < h < 1e8):
+            return False
+        # Mapping.alignedFrameSize truncates physical pixels. Mapping.frameSize
+        # instead caps the unrounded dimensions, then rounds ties away from zero.
+        cruise = compute_tile_dimensions(int(w), int(h))[:2]
+        if cruise not in (first, second):
+            return False
+        for edge in (INSPECT_CAPTURE_MAX_EDGE, Config.max_edge):
+            k = min(1, edge / max(w, h))
+            source = (max(1, int(w * k + 0.5)), max(1, int(h * k + 0.5)))
+            if {first, second} == {source, cruise}:
+                return True
+        return False
+
+    # Uncropped frames omit the source rectangle. Only a capped inspect
+    # frame can need rounding compensation. Probe the short edge at +/-0.5
+    # pixels using doubled dimensions, still requiring an exact tile grid.
+    for (w, h), cruise in ((first, second), (second, first)):
+        if compute_tile_dimensions(w, h)[:2] == cruise:
+            return True
+        if scale is not None and max(w, h) == INSPECT_CAPTURE_MAX_EDGE:
+            for delta in (-1, 1):
+                candidate = (2 * w, 2 * h + delta) if w > h else (2 * w + delta, 2 * h)
+                if compute_tile_dimensions(*candidate)[:2] == cruise:
+                    return True
+    return False
+
+
 def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
@@ -408,17 +459,8 @@ def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False
     ):
         return "geometry"
     if (frame.width, frame.height) != (latest.width, latest.height):
-        if allow_scaled_surface:
-            if _same_scaled_surface(frame, latest):
-                return "pixels"
-            # A tiled cruise frame can differ from inspect by more than rounding.
-            # Require the exact cruise grid, after checking the shared geometry above.
-            from ..skydive.vision import compute_tile_dimensions
-
-            if frame.meta.get("meta_received") and latest.meta.get("meta_received"):
-                for source, cruise in ((frame, latest), (latest, frame)):
-                    if compute_tile_dimensions(source.width, source.height)[:2] == (cruise.width, cruise.height):
-                        return "pixels"
+        if allow_scaled_surface and (_same_scaled_surface(frame, latest) or _same_tiled_surface(frame, latest)):
+            return "pixels"
         return "geometry"
     if latest.jpeg != frame.jpeg:
         return "pixels"

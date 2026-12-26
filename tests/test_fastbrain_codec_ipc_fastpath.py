@@ -17,9 +17,10 @@ from freefall.config import Config
 from freefall.elements import ElementTable
 from freefall.live import qwen_direct
 from freefall.server import session
-from freefall.server.dispatch import LiveStep
+from freefall.server.dispatch import LiveStep, _approval_mismatch
 from freefall.server.session import HEADER, Session
-from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
+from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, compute_tile_dimensions, scale_frame
+from freefall.types import Frame
 
 
 @pytest.fixture
@@ -62,6 +63,61 @@ def test_aligned_cruise_after_inspect_preserves_the_same_surface_only(mac):
     mac.media(packet(3, (1088, 736)))
     mac.ring.newest().meta.update(meta_received=True, scale=2)
     assert not step.valid(mac)
+
+
+@pytest.mark.parametrize(
+    "region, scale, inspect, cruise",
+    [
+        ([100, 100, 1040, 570], 2, (2048, 1122), (1152, 640)),
+        ([100, 100, 992, 1170], 2, (1736, 2048), (800, 928)),
+        ([100, 100, 2064, 444], 1, (2048, 441), (1824, 384)),
+        ([100, 100, 321, 303], 1.5, (482, 455), (576, 544)),
+        (None, 2, (2048, 1122), (1152, 640)),
+        (None, 2, (1736, 2048), (800, 928)),
+        (None, 1, (2048, 441), (1824, 384)),
+    ],
+)
+def test_live_step_accepts_inspect_and_cruise_in_both_directions(mac, region, scale, inspect, cruise):
+    if region:
+        mac.capture_mode, mac.target_app = "app", "FixtureApp"
+    step = None
+    for seq, size in enumerate((inspect, cruise, inspect), 1):
+        mac.media(packet(seq, size))
+        frame = mac.ring.newest()
+        frame.meta.update(meta_received=True, scale=scale)
+        if region:
+            frame.meta.update(region=region, windows=1)
+        if step is not None:
+            assert step.valid(mac)
+        step = LiveStep(frame, mac.mode)
+
+
+@pytest.mark.parametrize("scale, max_w, max_h, stride", [(2, 1800, 1200, 10), (1, 2560, 1440, 16)])
+def test_window_sizes_survive_inspect_rounding_but_not_a_resize(scale, max_w, max_h, stride):
+    for w in range(320, max_w + 1, stride):
+        for h in range(300, max_h + 1, stride):
+            pw, ph = w * scale, h * scale
+            k = min(1, 2048 / max(pw, ph))
+            meta = dict(meta_received=True, display=1, scale=scale, region=[0, 0, w, h], windows=1)
+            inspect = Frame(b"inspect", int(pw * k + 0.5), int(ph * k + 0.5), 0, meta=meta)
+            cruise = Frame(b"cruise", *compute_tile_dimensions(pw, ph)[:2], 0, meta=meta.copy())
+            for source, latest in ((inspect, cruise), (cruise, inspect)):
+                assert _approval_mismatch(source, latest, 0, allow_scaled_surface=True) == "pixels", meta
+            cruise.meta["region"] = [0, 0, w + 1, h]
+            assert _approval_mismatch(inspect, cruise, 0, allow_scaled_surface=True) == "geometry"
+
+
+def test_window_metadata_cannot_authorize_an_unrelated_frame():
+    meta = dict(meta_received=True, display=1, scale=2, region=[0, 0, 1040, 570], windows=1)
+    inspect = Frame(b"inspect", 2048, 1122, 0, meta=meta)
+    cruise = Frame(b"cruise", 1152, 640, 0, meta=meta)
+    assert _approval_mismatch(inspect, cruise, 0) == "geometry"
+    for other in (Frame(b"wrong grid", 1184, 640, 0, meta=meta), Frame(b"unrelated", 800, 600, 0, meta=meta)):
+        assert _approval_mismatch(inspect, other, 0, allow_scaled_surface=True) == "geometry"
+        assert _approval_mismatch(other, cruise, 0, allow_scaled_surface=True) == "geometry"
+    for change in (dict(windows=2), dict(scale=1), dict(region=[1, 0, 1040, 570]), dict(hold_generation=1)):
+        cruise.meta = meta | change
+        assert _approval_mismatch(inspect, cruise, 0, allow_scaled_surface=True) == "geometry"
 
 
 def test_live_step_skips_ax_wait_and_planner_setup(mac, monkeypatch, tmp_path):

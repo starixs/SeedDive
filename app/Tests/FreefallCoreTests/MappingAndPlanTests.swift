@@ -23,6 +23,19 @@ import Testing
         }
     }
 
+    @Test func inspectRoundingDoesNotSetTheCruiseGrid() {
+        let cases: [(Double, Double, Double, (Int, Int), (Int, Int))] = [
+            (1040, 570, 2, (2048, 1122), (1152, 640)),
+            (992, 1170, 2, (1736, 2048), (800, 928)),
+            (2064, 444, 1, (2048, 441), (1824, 384)),
+            (321, 303, 1.5, (482, 455), (576, 544)),
+        ]
+        for (width, height, scale, inspect, cruise) in cases {
+            #expect(Mapping.frameSize(widthPt: width, heightPt: height, scale: scale, maxEdge: 2048) == inspect)
+            #expect(Mapping.alignedFrameSize(widthPt: width, heightPt: height, scale: scale) == cruise)
+        }
+    }
+
     @Test func toGlobalAndBack() {
         let m = Mapping(shotW: 1280, shotH: 831, display: main)
         let p = m.toGlobal(640, 415)
