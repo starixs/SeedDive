@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl as _ssl
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -11,11 +12,94 @@ from typing import Any, AsyncIterator, Literal
 from urllib.request import getproxies
 
 import anyio
+import certifi
 import httpx
+from websockets.asyncio.client import connect as _ws_client_connect
 
-from ..config import _is_loopback
-from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming, parse_retry_after
+from freefall.config import _is_loopback
+from freefall.redact import redact_provider_text
+from freefall.providers.base import ProviderError, StreamTiming, parse_retry_after
+
+WS_SEND_TIMEOUT_S = 5.0
+WS_CLOSE_TIMEOUT_S = 2.0
+_UNSET = object()
+
+
+class NoRedirectWebSocketConnect(_ws_client_connect):
+    """WebSocket connect subclass that refuses HTTP 3xx redirects so auth headers never leak cross-origin."""
+
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc
+
+
+def no_redirect_ws_connect(
+    uri: str,
+    *args: Any,
+    open_timeout: float | None = 10,
+    ssl: Any = _UNSET,
+    **kwargs: Any,
+) -> NoRedirectWebSocketConnect:
+    """Open a WebSocket without following HTTP 3xx redirects, with default open_timeout and certifi TLS."""
+    if ssl is _UNSET:
+        ssl = _ssl.create_default_context(cafile=certifi.where()) if uri.lower().startswith("wss:") else None
+    return NoRedirectWebSocketConnect(uri, *args, open_timeout=open_timeout, ssl=ssl, **kwargs)
+
+
+def abort_ws_transport(ws: Any) -> None:
+    transport = getattr(ws, "transport", None)
+    if transport is not None and hasattr(transport, "abort"):
+        with suppress(Exception):
+            transport.abort()
+
+
+async def ws_send_bounded(ws: Any, data: str | bytes, *, timeout_s: float = WS_SEND_TIMEOUT_S) -> None:
+    try:
+        async with asyncio.timeout(timeout_s):
+            await ws.send(data)
+    except TimeoutError:
+        abort_ws_transport(ws)
+        raise
+
+
+async def ws_close_bounded(ws: Any, *, timeout_s: float = WS_CLOSE_TIMEOUT_S) -> None:
+    try:
+        async with asyncio.timeout(timeout_s):
+            await ws.close()
+    except TimeoutError:
+        abort_ws_transport(ws)
+    except asyncio.CancelledError:
+        abort_ws_transport(ws)
+        raise
+    except Exception:
+        pass
+
+
+async def ws_aexit_bounded(cm: Any, ws: Any = None, *, timeout_s: float = WS_CLOSE_TIMEOUT_S) -> None:
+    try:
+        async with asyncio.timeout(timeout_s):
+            await cm.__aexit__(None, None, None)
+    except TimeoutError:
+        if ws is not None:
+            abort_ws_transport(ws)
+        conn = getattr(cm, "connection", None)
+        if conn is not None:
+            abort_ws_transport(conn)
+    except asyncio.CancelledError:
+        if ws is not None:
+            abort_ws_transport(ws)
+        conn = getattr(cm, "connection", None)
+        if conn is not None:
+            abort_ws_transport(conn)
+        raise
+    except Exception:
+        pass
+
+
+def is_unrecoverable_ws_close_code(code: int | None) -> bool:
+    """Close codes indicating protocol/policy/app-level rejection that must not trigger reconnect loops."""
+    if code is None:
+        return False
+    return code in (1003, 1008) or (4000 <= code <= 4999)
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # Bounded first-byte/chunk read timeout for Windows hosted planner turns so a

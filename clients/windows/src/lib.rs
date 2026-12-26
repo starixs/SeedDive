@@ -49,6 +49,24 @@ pub const CLIENT_NAME: &str = concat!(
     env!("CARGO_PKG_VERSION_MINOR")
 );
 
+/// Win32 process creation flag allowing third-party user apps to escape
+/// StarDive's `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ChildJob.
+pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+/// Win32 `ERROR_ACCESS_DENIED` returned when a nested outer Job disallows breakaway.
+pub const ERROR_ACCESS_DENIED: i32 = 5;
+
+/// Attempt to spawn with `base_flags | CREATE_BREAKAWAY_FROM_JOB`, falling back
+/// to `base_flags` only when the OS rejects breakaway with `ERROR_ACCESS_DENIED`.
+pub fn spawn_breakaway_with<T, F>(base_flags: u32, mut attempt: F) -> std::io::Result<T>
+where
+    F: FnMut(u32) -> std::io::Result<T>,
+{
+    match attempt(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
+        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => attempt(base_flags),
+        other => other,
+    }
+}
+
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
@@ -493,6 +511,38 @@ mod tests {
             true,
             true
         ));
+    }
+
+    #[test]
+    fn spawn_breakaway_sets_flag_and_retries_only_on_access_denied() {
+        let mut seen = Vec::new();
+        let res = spawn_breakaway_with(0x0800_0000, |flags| {
+            seen.push(flags);
+            Ok("ok")
+        });
+        assert_eq!(res.unwrap(), "ok");
+        assert_eq!(seen, vec![0x0800_0000 | CREATE_BREAKAWAY_FROM_JOB]);
+
+        let mut seen = Vec::new();
+        let res = spawn_breakaway_with(0, |flags| {
+            seen.push(flags);
+            if flags & CREATE_BREAKAWAY_FROM_JOB != 0 {
+                Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            } else {
+                Ok("fallback")
+            }
+        });
+        assert_eq!(res.unwrap(), "fallback");
+        assert_eq!(seen, vec![CREATE_BREAKAWAY_FROM_JOB, 0]);
+
+        let mut seen = Vec::new();
+        let err = spawn_breakaway_with(0, |flags| -> std::io::Result<()> {
+            seen.push(flags);
+            Err(std::io::Error::from_raw_os_error(2))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2));
+        assert_eq!(seen, vec![CREATE_BREAKAWAY_FROM_JOB]);
     }
 
     #[test]

@@ -285,18 +285,50 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if stopped { throw Self.stoppedError }
         // Linked displays share discovery but their starts are staggered.
         guard options.preflight() else { throw ScreenCaptureInterruption.permission }
-        try await s.startCapture()
-        stream = s
-        lastRegionCheck = now()
-        queue.async { [self] in
+        // Synchronously initialize queue-owned state and publish `_stream` atomically
+        // with the `_stopped` check BEFORE `startCapture()` begins delivering frames.
+        let startedAt = now()
+        queue.sync {
+            lastRegionCheck = startedAt
             snapshotFilter = filter
             appliedSamplingFPS = startedFPS
+        }
+        let published: Bool = stopLock.withLock {
+            guard !_stopped else { return false }
+            _stream = s
+            return true
+        }
+        guard published else { throw Self.stoppedError }
+        do {
+            try await s.startCapture()
+        } catch {
+            stopLock.withLock {
+                if _stream === s { _stream = nil }
+            }
+            throw error
+        }
+        queue.async { [self] in
             if !stopped {
                 startWatchdog()
                 applyStreamRateIfNeeded()
             }
         }
-        if stopped { stop() }  // stop() raced the asynchronous start
+        if stopped {
+            stop()
+            try? await s.stopCapture()
+        }  // stop() raced the asynchronous start
+    }
+
+    deinit {
+        let observer: NSObjectProtocol? = stopLock.withLock {
+            let o = _drawObserver
+            _drawObserver = nil
+            return o
+        }
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        watchdog?.cancel()
+        trailingTimer?.cancel()
+        actionFallbackTimer?.cancel()
     }
 
     static let stoppedError = NSError(domain: "StarDive", code: 3, userInfo: [NSLocalizedDescriptionKey: "capture stopped"])
@@ -605,6 +637,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 try await s.updateContentFilter(filter)
                 try await s.updateConfiguration(cfg)
             } catch {
+                let ns = error as NSError
+                ClientLogs.shared.log(.capture, level: .error,
+                                      "updateContentFilter/updateConfiguration failed during display move domain=\(ns.domain) code=\(ns.code)")
                 return done(nil)
             }
             done(DisplayMove(full: full, area: area, filter: filter, appliedFPS: appliedFPS))
@@ -672,7 +707,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Follow the target app's windows (moved to another display, moved,
     /// resized, a dialog opened). Runs on the capture queue at most once a second.
     func refreshRegionIfDue() {
-        guard let id = bound, !regionPending, !rateUpdatePending, now() - lastRegionCheck >= 1 else { return }
+        guard !stopped, let id = bound, !regionPending, !rateUpdatePending, now() - lastRegionCheck >= 1 else { return }
         lastRegionCheck = now()
         if followDisplay(id) { return }
         guard let pid = targetPID, let s = stream else { return }
@@ -701,6 +736,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let configuredFPS = samplingFPS(for: active)
         s.updateConfiguration(configuration(for: next, skydive: active)) { [weak self] error in
             guard let self else { return }
+            if let error {
+                let ns = error as NSError
+                ClientLogs.shared.log(.capture, level: .warning,
+                                      "updateConfiguration failed for crop region domain=\(ns.domain) code=\(ns.code)")
+            }
             let applied = mach_absolute_time()
             self.queue.async {
                 if error == nil {
@@ -785,8 +825,16 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 else { return }
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
-                try? await s.updateContentFilter(filter)
+                do {
+                    try await s.updateContentFilter(filter)
+                } catch {
+                    let ns = error as NSError
+                    ClientLogs.shared.log(.capture, level: .error,
+                                          "updateContentFilter failed for draw layer domain=\(ns.domain) code=\(ns.code)")
+                    return
+                }
                 self.queue.async {
+                    guard !self.stopped else { return }
                     self.snapshotFilter = filter
                     self.filterGeneration &+= 1
                     self.cancelPending()
@@ -921,7 +969,30 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Replaceable in tests.
     lazy var snapshot: (SCStreamConfiguration, @escaping (CVPixelBuffer?) -> Void) -> Void = { [weak self] cfg, done in
         guard let self, !self.stopped, let filter = self.snapshotFilter, self.options.preflight() else { return done(nil) }
-        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { sb, _ in done(sb?.imageBuffer) }
+        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] sb, error in
+            if let error {
+                self?.handleSnapshotError(error)
+            }
+            done(sb?.imageBuffer)
+        }
+    }
+
+    var captureLogger: ClientLogStore = .shared
+
+    func handleSnapshotError(_ error: Error) {
+        let ns = error as NSError
+        if let interruption = ScreenCaptureInterruption.reason(for: error) {
+            captureLogger.log(.capture, level: .error,
+                              "screenshot capture interrupted kind=\(interruption.sharingCode) domain=\(ns.domain) code=\(ns.code)")
+            onLog?("screenshot interrupted: \(interruption.sharingCode) (\(ns.domain) \(ns.code))")
+            if !stopped {
+                streamStopped(error)
+            }
+        } else {
+            captureLogger.log(.capture, level: .error,
+                              "screenshot capture failed domain=\(ns.domain) code=\(ns.code)")
+            onLog?("screenshot failed: \(ns.domain) (\(ns.code))")
+        }
     }
 
     private var pendingInspectMaxEdge: Int?
@@ -1118,6 +1189,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?,
                  afterHold: Bool = false, fromSnapshot: Bool = false, bypassPace: Bool = false,
                  maxEdge: Int? = nil) {
+        guard !stopped else { return }
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: displayTime, maxEdge: maxEdge) else { return }

@@ -376,6 +376,10 @@ public struct FrameHistory: Sendable {
     public var staleMs: Double
     public var capacity: Int
     public private(set) var entries: [Entry] = []
+    /// Minimum retained sequence number once at least one frame has been recorded.
+    public private(set) var oldestKeptSeq: UInt32?
+    /// True once at least one frame has ever been recorded into this history.
+    public private(set) var hasRecordedFrames: Bool = false
 
     public init(staleMs: Double = 1500, capacity: Int = 64) {
         self.staleMs = staleMs
@@ -389,6 +393,8 @@ public struct FrameHistory: Sendable {
         entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid,
                              captured: captured, display: display))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
+        hasRecordedFrames = true
+        oldestKeptSeq = entries.map(\.seq).min()
     }
 
     public var latest: Entry? { entries.last }
@@ -401,8 +407,16 @@ public struct FrameHistory: Sendable {
     /// True when the command written against `seq` should be dropped. `point`
     /// is the command's target in frame pixels; when given, only changes that
     /// touch a small box around it count.
+    /// Fail-closed: if `seq` is explicitly specified (`!= nil`) and missing from
+    /// retained `entries` once frames have been recorded (or `< oldestKeptSeq`),
+    /// treat the command as stale rather than silently passing it.
     public func isStale(seq: UInt32?, now: Double, point: (x: Int, y: Int)? = nil, radius: Int = 48) -> Bool {
-        guard let seq, let base = entries.first(where: { $0.seq == seq }) else { return false }
+        guard let seq else { return false }
+        guard let base = entries.first(where: { $0.seq == seq }) else {
+            if !entries.isEmpty || hasRecordedFrames { return true }
+            if let oldest = oldestKeptSeq, seq < oldest { return true }
+            return false
+        }
         guard (now - base.effectiveTs) * 1000 > staleMs else { return false }
         let later = entries.filter { $0.seq > seq }
         guard !later.isEmpty else { return false }

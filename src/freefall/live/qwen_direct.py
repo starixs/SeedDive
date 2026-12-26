@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -827,11 +828,16 @@ class QwenDirectLiveAgent:
         if not hosted and raixis_auth.is_official_build():
             raise ProviderError(raixis_auth.RAIXIS_ONLY_ERROR)
         self.adapter: ModelSessionAdapter
+        policy = CompactionPolicy(max_hot_images=2, max_turns_before_compact=10)
         if hosted:
             if not session.voice_session_id:
                 raise ProviderError("缺少锐识语音会话，请重新启动监听。")
             self.adapter = QwenRealtimeAdapter(
-                "", model=self.model, hosted_session=session.voice_session_id, max_hot_ws_turns=4
+                "",
+                model=self.model,
+                hosted_session=session.voice_session_id,
+                max_hot_ws_turns=policy.max_hot_images,
+                prune_high_water=policy.max_turns_before_compact,
             )
         elif adapter is not None:
             self.adapter = adapter
@@ -850,7 +856,16 @@ class QwenDirectLiveAgent:
                     host = session.cfg.qwen_host()
                 except Exception:
                     host = "dashscope.aliyuncs.com"
-            self.adapter = QwenRealtimeAdapter(api_key, model=self.model, host=host, max_hot_ws_turns=4)
+            self.adapter = QwenRealtimeAdapter(
+                api_key,
+                model=self.model,
+                host=host,
+                max_hot_ws_turns=policy.max_hot_images,
+                prune_high_water=policy.max_turns_before_compact,
+            )
+
+        if isinstance(self.adapter, QwenRealtimeAdapter):
+            self.adapter.live_context = self._current_live_context
 
         self.backend = SimpleNamespace(name=spec if hosted else f"qwen-direct:{self.model}", max_fps=4.0)
 
@@ -892,12 +907,9 @@ class QwenDirectLiveAgent:
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_fg: Any = None
         self._custom_system_prompt = system_prompt
-        self._base_system_prompt = self._effective_base_prompt()
-        self._synced_live_context = ""
-        self._synced_open_enabled = self._can_open()
         self.context = _LiveContext(
-            system_prompt=self._build_system_prompt(),
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10),
+            system_prompt=self._effective_base_prompt(),
+            policy=policy,
             store=store,
             scope_key=resolved_scope,
         )
@@ -936,6 +948,7 @@ class QwenDirectLiveAgent:
         self._write_queue = self.context.writes
         self._worker: asyncio.Task[None] | None = None
         self._write_worker: asyncio.Task[None] | None = None
+        self._vision_executor: ThreadPoolExecutor | None = None
         self._active_turn: asyncio.Task[None] | None = None
         self._idle_timer: asyncio.Task[None] | None = None
         self._revoke_close_task: asyncio.Task[None] | None = None
@@ -1082,15 +1095,6 @@ class QwenDirectLiveAgent:
         )
         return prompt
 
-    def _build_system_prompt(self, *, mark_synced: bool = False) -> str:
-        base = self._effective_base_prompt()
-        self._base_system_prompt = base
-        extra = self._current_live_context()
-        if mark_synced:
-            self._synced_live_context = extra
-            self._synced_open_enabled = self._can_open()
-        return f"{base}\n\n{extra}" if extra else base
-
     def _compute_scope_key(self, db_path: str | Path) -> str:
         profile_id = "|".join(
             (
@@ -1142,7 +1146,7 @@ class QwenDirectLiveAgent:
         self._managed_disk_db = True
 
     def refresh_user_context(self) -> None:
-        """Synchronize latest Session.memory + AppNotes into system instructions without marking warm WS synced."""
+        """Resume persistence after the session enables memory."""
         self._memory_revoked = False
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
@@ -1164,7 +1168,6 @@ class QwenDirectLiveAgent:
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
-        self.context.system_prompt = self._build_system_prompt(mark_synced=False)
 
     def _has_crop_context(self) -> bool:
         return (
@@ -1194,7 +1197,11 @@ class QwenDirectLiveAgent:
 
     def _is_speaking(self) -> bool:
         if self.duplex is not None:
-            return self.duplex.gate.state == "open" or self.duplex.current is not None
+            return (
+                self.duplex.gate.state == "open"
+                or self.duplex.current is not None
+                or self.duplex.finishing is not None
+            )
         return bool(self.vad.is_speaking)
 
     def _arm_idle_disconnect(self) -> None:
@@ -1230,7 +1237,7 @@ class QwenDirectLiveAgent:
 
     async def start(self) -> None:
         try:
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
+            self.context.system_prompt = self._effective_base_prompt()
             if self._record_replay:
                 self.replay = await asyncio.to_thread(
                     PrivateReplay, model=self.model, mode=self.s.mode, capture=self.s.capture_mode
@@ -1277,7 +1284,7 @@ class QwenDirectLiveAgent:
         self._discard_pending_audio(cancel_in_flight=not (self.is_running_task() or self._busy))
         if self.duplex:
             self.duplex.gate.reset()
-            self.duplex.reset_candidate("cancelled")
+            self.duplex.reset_candidate("cancelled", include_finishing=True)
         self._pcm16_buf.clear()
         self._speech_authority = None
         self.vad.reset()
@@ -1343,6 +1350,31 @@ class QwenDirectLiveAgent:
                     )
                 if self.flywheel is not None:
                     await self.flywheel.close()
+                executor, self._vision_executor = self._vision_executor, None
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _run_vision(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """Run CPU-heavy image scaling/JPEG encoding on a dedicated single-thread executor off the event loop."""
+        if self._closed:
+            raise asyncio.CancelledError("agent closed")
+        if self._vision_executor is None:
+            self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skydive-vision")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._vision_executor, partial(fn, *args, **kwargs))
+
+    def _frame_is_readonly_display(self, frame: Frame | None) -> bool:
+        """Ground-truth multi-display topology check: True when `frame` comes from a read-only secondary display."""
+        if frame is None:
+            return False
+        inbox = getattr(self.s, "display_inbox", None)
+        frame_disp = frame.meta.get("display")
+        return (
+            inbox is not None
+            and frame_disp is not None
+            and inbox.foreground is not None
+            and frame_disp != inbox.foreground
+        )
 
     def _diag_caps(self) -> list[str]:
         raw_caps = getattr(self.s, "capabilities", ()) or ()
@@ -1633,14 +1665,24 @@ class QwenDirectLiveAgent:
             return
         if self.duplex:
             self._pcm16_buf.extend(payload)
-            complete = len(self._pcm16_buf) // 960 * 960
-            if self.flywheel and complete:
-                self.flywheel.record_audio(
-                    time.monotonic(),
-                    resample_pcm16(bytes(self._pcm16_buf[:complete]), self.rate, SAMPLE_RATE),
-                    seq=seq,
-                    client_ts=client_ts,
-                )
+            if self.flywheel is not None:
+                # Resample once to 16 kHz (640B per 20ms packet) and feed the same 16 kHz packets
+                # to both FlywheelRecorder and AudioGate so AudioGate skips a duplicate resample_pcm16.
+                resampled_packets: list[bytes] = []
+                while len(self._pcm16_buf) >= 960:
+                    packet_24k = bytes(self._pcm16_buf[:960])
+                    del self._pcm16_buf[:960]
+                    resampled_packets.append(resample_pcm16(packet_24k, self.rate, SAMPLE_RATE))
+                if resampled_packets:
+                    self.flywheel.record_audio(
+                        time.monotonic(),
+                        b"".join(resampled_packets),
+                        seq=seq,
+                        client_ts=client_ts,
+                    )
+                    for packet_16k in resampled_packets:
+                        self.duplex.feed(packet_16k, seq, client_ts)
+                return
             while len(self._pcm16_buf) >= 960:
                 packet = bytes(self._pcm16_buf[:960])
                 del self._pcm16_buf[:960]
@@ -1815,8 +1857,6 @@ class QwenDirectLiveAgent:
         active = self._active_turn
         if active is not None and not active.done() and active is not asyncio.current_task():
             active.cancel()
-        self._synced_live_context = ""
-        self.context.system_prompt = self._base_system_prompt
         self._unconfirmed = ""
         self._unknown_lines.clear()
         self._unknown_norm_keys.clear()
@@ -1970,7 +2010,7 @@ class QwenDirectLiveAgent:
         self._audio_paused = True
         if self.duplex:
             self.duplex.gate.reset()
-            self.duplex.reset_candidate("cancelled")
+            self.duplex.reset_candidate("cancelled", include_finishing=True)
         # Preserve an already-queued utterance or text turn if `_loop` has not
         # dequeued it yet, and never cancel an in-flight prestream send on an
         # active turn (doing so would close the WS mid-step-0).
@@ -2127,6 +2167,9 @@ class QwenDirectLiveAgent:
         if raw_frame is None or self.s.frame_hold(raw_frame) is not None or self._sharing_disabled():
             return False
 
+        display_readonly = self._frame_is_readonly_display(raw_frame)
+        effective_readonly = bool(readonly or display_readonly)
+
         turn_authority = self._capture_authority() if authority is None else authority
         if reason := self._turn_block_reason(turn_authority):
             await self._reject_blocked(reason, text_input=text_input)
@@ -2144,6 +2187,22 @@ class QwenDirectLiveAgent:
         planned = plan_fast_lane(intent, frame=raw_frame, pointer_px=pointer_px, match_ms=match_ms)
         if planned is None:
             return False
+
+        # Reuse the main-path multi-display readonly topology guard: block any write action
+        # targeting a read-only secondary display before dispatching to the client.
+        ro_decisions = [evaluate_readonly_dispatch(cmd.verb, readonly=effective_readonly) for cmd in planned.commands]
+        if any(dec.blocked for dec in ro_decisions):
+            if prestreamed_audio:
+                await self._retire_prestreamed_audio("read_only_display" if display_readonly else "readonly_mode")
+            self.stats["readonly_blocks"] += 1
+            self.stats["last_error"] = "read_only_display" if display_readonly else "readonly_mode"
+            await self._emit_reply(
+                "当前屏幕属于只读参考屏，未执行键鼠操作。如需操作该屏，请先在「隐私与共享」中将其设为操作屏。"
+                if display_readonly
+                else _failure_reply_message("readonly_mode"),
+                text_input=text_input,
+            )
+            return True
 
         # Pre-click zero-decode ROI mutation guard for local pointer clicks:
         # if a sudden popup mutated the target before dispatch, fall back to cloud on the fresh frame.
@@ -2170,14 +2229,15 @@ class QwenDirectLiveAgent:
         await self.s.label("Working")
         frame_ts = time.monotonic()
         wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
-        from ..server.dispatch import LiveStep
+        from freefall.server.dispatch import LiveStep
 
         step = LiveStep(
             raw_frame,
             self.s.mode,
             frame_ts=wire_ts,
             epoch=self._interrupt_seq,
-            sensitive_intent=True if is_sensitive_intent(cleaned) else None,
+            readonly_mode=True if (effective_readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
+            sensitive_intent=True if (not effective_readonly and is_sensitive_intent(cleaned)) else None,
             confirm_handoff=True if self.s.direct_live_client else None,
         )
         step.target_valid = lambda: (
@@ -2436,7 +2496,6 @@ class QwenDirectLiveAgent:
                 text_input=True,
             ):
                 return
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
             # Adapter selection can change before start. Never dial a transport
             # bound to a different backend.
             if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
@@ -2969,14 +3028,12 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        current_live_ctx = self._current_live_context()
-        if current_live_ctx != self._synced_live_context or self._can_open() != self._synced_open_enabled:
-            self.context.system_prompt = self._build_system_prompt(mark_synced=True)
+        base_prompt = self._effective_base_prompt()
+        if base_prompt != self.context.system_prompt:
+            self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
             if callable(update_prompt):
-                await update_prompt(self.context.system_prompt)
-            if current_live_ctx:
-                pending_text = f"{current_live_ctx}\n{pending_text}".rstrip()
+                await update_prompt(base_prompt)
         if text_input:
             display_readonly = self._display_readonly(user_note)
             readonly_intent = display_readonly or is_readonly_intent(user_note)
@@ -3481,7 +3538,8 @@ class QwenDirectLiveAgent:
                     display, region, point = speech_cursor
                     if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
                         marker = point
-                scaled: ScaledFrame = scale_frame(
+                scaled: ScaledFrame = await self._run_vision(
+                    scale_frame,
                     raw_frame.jpeg,
                     cursor_norm=marker,
                     # The session clock timestamps receipt of this exact image.
@@ -4796,14 +4854,7 @@ class QwenDirectLiveAgent:
         mode = self.s.mode
         # Enforce display read-only from ground-truth display topology even in pure-audio turns
         # where no user transcript text is available.
-        inbox = getattr(self.s, "display_inbox", None)
-        frame_disp = raw_frame.meta.get("display")
-        if (
-            inbox is not None
-            and frame_disp is not None
-            and inbox.foreground is not None
-            and frame_disp != inbox.foreground
-        ):
+        if self._frame_is_readonly_display(raw_frame):
             display_readonly = True
             readonly = True
         ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly)
