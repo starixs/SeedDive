@@ -12,6 +12,7 @@ import time
 
 from PIL import Image, ImageDraw
 
+import brain_host
 from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.live.qwen_direct import (
@@ -121,7 +122,9 @@ def test_copy_view_changed_allows_static_inspect_to_cruise_and_rejects_scroll():
     assert _copy_view_changed(hires, moved_cruise) is True
 
 
-def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked():
+def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked(monkeypatch):
+    brain_host.as_brain_host(monkeypatch, "macos")
+
     async def _run():
         events: list[dict] = []
         holder: list[Session | None] = [None]
@@ -162,6 +165,7 @@ def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked():
                     )
 
         s = Session(Config(stt="none"), _WS())
+        s.platform = "macos"
         s.owner = True
         s.modes = {"drive", "background"}
         s.mode = "drive"

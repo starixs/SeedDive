@@ -262,6 +262,39 @@ def test_windows_desktop_session_encrypted(tmp_path, monkeypatch):
     assert store.load() is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows user DPAPI")
+def test_windows_persistent_brain_reuses_encrypted_desktop_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+
+    # Plain CLI retains default plaintext store path.
+    cli_store = raixis_auth.default_store()
+    assert isinstance(cli_store, FileCredentialStore)
+    assert cli_store.path.name == "raixis_session.json"
+    assert cli_store.protected is False
+
+    # Desktop UI (bridge.py) writes the DPAPI-protected raixis_session.bin.
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    ui_store = raixis_auth.default_store()
+    assert isinstance(ui_store, FileCredentialStore)
+    assert ui_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert ui_store.protected is True
+    session = _sample_session()
+    ui_store.save(session)
+
+    # Persistent WS Brain (brain_manager.rs) sets FREEFALL_EXIT_WITH_APP=1 without STARDIVE_DESKTOP_UI.
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    brain_store = raixis_auth.default_store()
+    assert isinstance(brain_store, FileCredentialStore)
+    assert brain_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert brain_store.protected is True
+    assert brain_store.load() == session
+
+
 def _store_symlink(monkeypatch, link, target):
     try:
         link.symlink_to(target, target_is_directory=target.is_dir())
@@ -2996,7 +3029,7 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
 
     # 2. Logged out: `run` and `serve` fail with exit code 3.
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
-    assert cli.main(["run", "--config", str(cfg_path), "--text", "hi", "--no-tap"]) == 3
+    assert cli.main(["run", "--config", str(cfg_path), "--text", "hi"]) == 3
     assert "stardive login" in capsys.readouterr().err
     assert cli.main(["serve", "--config", str(cfg_path), "--port", "0"]) == 3
     assert "stardive login" in capsys.readouterr().err

@@ -25,6 +25,7 @@ UploadPolicy = Literal["strict_zero_upload", "speculative_lock"]
 Status = Literal["idle", "collecting", "verifying", "verified", "rejected", "fast_stop", "disabled"]
 Decision = Literal["pending", "verified", "cancel_to_closed", "fast_stop", "disabled"]
 _MAX_VERIFY_BYTES = 8 * RATE * 2  # Keep up to 8s post-onset speech so 4–6s borderline utterances verify intact.
+_MAX_PREROLL_BYTES = round(0.16 * RATE) * 2  # Keep soft onsets without counting them as voiced.
 _MAX_INTERWORD_SILENCE_BYTES = round(0.4 * RATE) * 2  # Preserve natural micro-pauses, exclude trailing EOU silence.
 
 
@@ -50,16 +51,16 @@ class SpeakerExecutionLock:
         *,
         encoder: SpeakerEncoder | None = None,
         verify_window_s: float = 1.0,
-        min_final_voiced_s: float = 0.45,
+        min_final_voiced_s: float = 0.30,
         threshold: float | None = None,
         defer_floor: float | None = None,
         upload_policy: UploadPolicy = "strict_zero_upload",
     ):
         eff_threshold = default_threshold() if threshold is None else float(threshold)
-        eff_defer_floor = min(0.30, eff_threshold) if defer_floor is None else float(defer_floor)
+        eff_defer_floor = min(0.28, eff_threshold) if defer_floor is None else float(defer_floor)
         if not 0.85 <= verify_window_s <= 1 or not 0 < eff_threshold <= 1:
             raise ValueError("Invalid speaker verification settings")
-        if not 0.30 <= min_final_voiced_s <= verify_window_s or not 0 <= eff_defer_floor <= eff_threshold:
+        if not 0.25 <= min_final_voiced_s <= verify_window_s or not 0 <= eff_defer_floor <= eff_threshold:
             raise ValueError("Invalid speaker verification settings")
         if upload_policy not in ("strict_zero_upload", "speculative_lock"):
             raise ValueError("Unknown upload policy")
@@ -73,12 +74,13 @@ class SpeakerExecutionLock:
         self._min_final_bytes = round(min_final_voiced_s * RATE) * 2
         self._threshold = eff_threshold
         self._defer_floor = eff_defer_floor
+        # Never lower a configured threshold past 0.38, or discount an already lower override.
+        self._short_threshold = min(eff_threshold, max(0.38, eff_defer_floor, eff_threshold - 0.05))
         self._policy = upload_policy
         self._serial = asyncio.Lock()
         self._speech = bytearray()
-        self._trailing_silence = bytearray()
+        self._unvoiced = bytearray()
         self._voiced_bytes = 0
-        self._onset_seen = False
         self._mid_checked = False
         self._inflight_done: asyncio.Event | None = None
         self._pending = bytearray()
@@ -96,9 +98,8 @@ class SpeakerExecutionLock:
 
     def _clear(self):
         self._speech.clear()
-        self._trailing_silence.clear()
+        self._unvoiced.clear()
         self._voiced_bytes = 0
-        self._onset_seen = False
         self._mid_checked = False
         if self._inflight_done is not None:
             self._inflight_done.set()
@@ -195,9 +196,18 @@ class SpeakerExecutionLock:
         # Publish the ticket before scheduling extraction so even a queued final frame joins it.
         self._state = ticket = replace(self.state, status="verifying")
         self._inflight_done = done = asyncio.Event()
-        return self._run_verify(ticket, done, bytes(self._speech), final=final, minimum_s=minimum_s)
+        return self._run_verify(
+            ticket,
+            done,
+            bytes(self._speech),
+            voiced_bytes=self._voiced_bytes,
+            final=final,
+            minimum_s=minimum_s,
+        )
 
-    async def _run_verify(self, ticket, done, audio: bytes, *, final: bool, minimum_s: float) -> Decision:
+    async def _run_verify(
+        self, ticket, done, audio: bytes, *, voiced_bytes: int, final: bool, minimum_s: float
+    ) -> Decision:
         t0 = time.perf_counter()
 
         # The worker owns the serial lock until native inference actually ends.
@@ -206,6 +216,13 @@ class SpeakerExecutionLock:
                 if self.state is not ticket:
                     return None
                 try:
+                    if isinstance(self._encoder, SpeakerEncoder):
+                        return await asyncio.to_thread(
+                            self._encoder.extract_16k,
+                            audio,
+                            minimum_s=minimum_s,
+                            allow_untrimmed_short=final,
+                        )
                     return await asyncio.to_thread(self._encoder.extract_16k, audio, minimum_s=minimum_s)
                 except Exception:
                     if self.state is ticket:
@@ -251,9 +268,10 @@ class SpeakerExecutionLock:
                 score = cosine_similarity(self._profile.vector, vector)
             except ValueError:
                 return self._reject("invalid_embedding")
-            if score >= self._threshold:
+            short_final = final and voiced_bytes < RATE * 2
+            if score >= (self._short_threshold if short_final else self._threshold):
                 self._speech.clear()
-                self._trailing_silence.clear()
+                self._unvoiced.clear()
                 self._state = replace(ticket, status="verified", verified=True, similarity=score, reason="")
                 _log.info(
                     "speaker_lock_verified session_id=%s epoch=%d utterance_id=%s final=%s similarity=%.3f dur_ms=%.1f",
@@ -308,18 +326,17 @@ class SpeakerExecutionLock:
             self._pending.extend(pcm16)
         if pcm16:
             if voiced:
-                if self._onset_seen and self._trailing_silence:
-                    self._speech.extend(self._trailing_silence)
-                    self._trailing_silence.clear()
-                self._onset_seen = True
+                if self._unvoiced:
+                    self._speech.extend(self._unvoiced)
+                    self._unvoiced.clear()
                 self._voiced_bytes += len(pcm16)
                 self._speech.extend(pcm16)
                 if len(self._speech) > _MAX_VERIFY_BYTES:
                     del self._speech[: len(self._speech) - _MAX_VERIFY_BYTES]
-            elif self._onset_seen:
-                self._trailing_silence.extend(pcm16)
-                if len(self._trailing_silence) > _MAX_INTERWORD_SILENCE_BYTES:
-                    del self._trailing_silence[: len(self._trailing_silence) - _MAX_INTERWORD_SILENCE_BYTES]
+            else:
+                limit = _MAX_INTERWORD_SILENCE_BYTES if self._voiced_bytes else _MAX_PREROLL_BYTES
+                self._unvoiced.extend(pcm16)
+                del self._unvoiced[:-limit]
 
         while self.state.status == "verifying":
             if not final:
@@ -348,5 +365,5 @@ class SpeakerExecutionLock:
 
         if self.too_short(epoch, utterance_id):
             return self._reject("too_short")
-        min_s = min(0.40, self._min_final_s)
+        min_s = min(0.28, self._min_final_s)
         return await self._start_verify(final=True, minimum_s=min_s)

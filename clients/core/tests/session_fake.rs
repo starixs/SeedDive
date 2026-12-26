@@ -1279,6 +1279,43 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 }
 
 #[test]
+fn windows_open_capability_requires_native_input_and_owner_full_screen_drive() {
+    for (mode, private, owner, native, offered) in [
+        (Mode::Drive, false, true, true, true),
+        (Mode::Background, false, true, true, false),
+        (Mode::Drive, true, true, true, false),
+        (Mode::Drive, false, false, true, false),
+        (Mode::Drive, false, true, false, false),
+    ] {
+        let mut cfg = ClientConfig::new("stardive-windows/test");
+        cfg.mode = mode;
+        cfg.owner_token = owner.then(|| "owner-secret".into());
+        if private {
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "FixtureApp".into(),
+            };
+        }
+        let (mut b, _) = fakes::backends(private.then_some(APP));
+        if native {
+            b.input = Box::new(OffTargetInput {
+                inner: b.input,
+                error: "off_target_window",
+            });
+        }
+        let (_, _, create) = start_with_owner(cfg, b);
+        assert_eq!(
+            create["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("input.open_app")),
+            offered
+        );
+    }
+}
+
+#[test]
 fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
     for (private, owner, reaches_backend) in [(false, true, true), (false, false, false), (true, true, false)] {
         let (mut c, mut brain, h) = session(Mode::Drive, private);
@@ -1415,6 +1452,10 @@ struct OffTargetInput {
 }
 
 impl Input for OffTargetInput {
+    fn supports_open_app(&self) -> bool {
+        true
+    }
+
     fn open_app(&mut self, name: &str) -> Result<(), String> {
         if name == "FixtureApp" {
             Ok(())
@@ -2024,15 +2065,37 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     use std::rc::Rc;
 
     struct TestOverlay {
+        pointer: Rc<RefCell<Vec<String>>>,
         drawn: Rc<RefCell<Vec<String>>>,
         cleared: Rc<RefCell<u32>>,
     }
     impl Overlay for TestOverlay {
+        fn supports_draw(&self) -> bool {
+            true
+        }
         fn supports_norm1000(&self) -> bool {
             true
         }
         fn draw(&mut self, ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {
             self.drawn.borrow_mut().push(ink.shape.clone());
+        }
+        fn begin_pointer(
+            &mut self,
+            _serial: u64,
+            _region: [f64; 4],
+            _frame: [u32; 2],
+            _x: f64,
+            _y: f64,
+            verb: &str,
+            live: bool,
+        ) {
+            assert!(live);
+            self.pointer.borrow_mut().push(format!("pointer:{verb}"));
+        }
+        fn finish_pointer(&mut self, _serial: u64, ok: bool, verb: &str) {
+            if ok && verb == "click" {
+                self.pointer.borrow_mut().push("ripple".into());
+            }
         }
         fn clear(&mut self) {
             *self.cleared.borrow_mut() += 1;
@@ -2103,6 +2166,7 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
 
     let (mut b, h) = fakes::backends(None);
     let drawn = Rc::new(RefCell::new(Vec::new()));
+    let pointer = Rc::new(RefCell::new(Vec::new()));
     let cleared = Rc::new(RefCell::new(0));
     let mutated = Rc::new(RefCell::new(false));
     let risk_outcome = Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
@@ -2122,6 +2186,7 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
         input: b.input,
         probe: b.probe,
         overlay: Some(Box::new(TestOverlay {
+            pointer: pointer.clone(),
             drawn: drawn.clone(),
             cleared: cleared.clone(),
         })),
@@ -2134,6 +2199,8 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     let caps = create["capabilities"].as_array().unwrap();
     assert!(caps.contains(&json!("vision.tile_grid")));
     assert!(caps.contains(&json!("ink.norm1000")));
+    assert!(caps.contains(&json!("draw")));
+    assert!(!caps.contains(&json!("input.open_app")));
 
     // Capture populates FrameMeta.tile_grid (4096 base64 chars = 3072 RGB bytes), ratios & changed_rect.
     assert!(c.capture_once().unwrap());
@@ -2171,6 +2238,16 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     assert_eq!(r[0]["error"], "stale_target");
     *mutated.borrow_mut() = false;
 
+    // Local cursor and click feedback do not require the draw command vocabulary.
+    c.cfg.pointer_visual = true;
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "click1", "line": "click 100 100", "frame_seq": 1, "mode": "drive", "epoch": 1}]),
+    );
+    assert_eq!(r[0]["ok"], true);
+    assert_eq!(*pointer.borrow(), ["pointer:click", "ripple"]);
+
     // Gate 1: interrupt advances epoch floor to 2 and watermarks ts -> stale command & ink vetoed.
     c.final_gate().record_interrupt(50.0, true);
     let r = command(
@@ -2180,6 +2257,8 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     );
     assert_eq!(r[0]["ok"], false);
     assert_eq!(r[0]["error"], "stale_context");
+
+    assert_eq!(pointer.borrow().iter().filter(|e| *e == "ripple").count(), 1);
 
     // Stale ink.draw is dropped; fresh ink.norm1000 renders.
     let stale_ink = json!({
