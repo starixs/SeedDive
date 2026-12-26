@@ -749,11 +749,15 @@ class QwenDuplex:
         paused_resume_eligible = bool(
             a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
         )
-        arbitrate = c.busy or self.rebind or paused_resume_eligible
-        check_stop = self.speaker.state.status == "collecting" and 0 < c.eou.voiced_ms < 800
+        duration_s = c.eou.voiced_ms / 1000
+        arbitrate = not self.speaker.too_short and (c.busy or self.rebind or paused_resume_eligible)
+        check_stop = self.speaker.can_fast_stop(duration_s)
         wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
         if c.probe:
-            c.transcript = await _await_probe_bounded(c.probe, wait_s)
+            if c.probe.done() or arbitrate or check_stop or self.speaker.state.status != "collecting":
+                c.transcript = await _await_probe_bounded(c.probe, wait_s)
+            else:
+                c.probe.cancel()
         elif (arbitrate or check_stop) and (self.recognizer is not None or self.has_bundled_speech()):
             try:
                 async with asyncio.timeout(wait_s):
@@ -763,7 +767,7 @@ class QwenDuplex:
         if self.current is not c:  # A cancelled recognizer may still return text.
             return
         text = c.transcript or ""
-        fast = self.speaker.check_fast_stop(*c.key, text, duration_s=c.eou.voiced_ms / 1000) == "fast_stop"
+        fast = self.speaker.check_fast_stop(*c.key, text, duration_s=duration_s) == "fast_stop"
         if not fast:
             if await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True) == "cancel_to_closed":
                 await self.discard(c, "speaker_rejected")

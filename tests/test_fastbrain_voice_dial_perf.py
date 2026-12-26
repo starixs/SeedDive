@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from freefall import raixis_auth as auth
+from freefall.live import qwen_duplex
 from freefall.live.base import resample_pcm16
 from freefall.skydive.adapters import qwen_realtime as wire
 from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, until, uploaded
@@ -241,5 +242,32 @@ def test_empty_handshake_only_after_onset_and_authorization(monkeypatch, locked,
             await until(lambda: agent.turn and agent.turn.done())
             assert dial.call_count == 1
             assert uploaded(peer) == resample_pcm16(VOICE, 24000, 16000) * frames
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("frames, busy", [(10, True), (40, False)])
+def test_collecting_probe_wait_is_bounded_by_stop_eligibility(monkeypatch, frames, busy):
+    async def run():
+        lock = make_lock(lambda _: OWNER)
+        peer = _Peer([_Turn("done ok")])
+        async with live(monkeypatch, [peer], lock) as (agent, _, mic, dial):
+            agent._busy = busy
+            await mic.feed(frames)
+            candidate = agent.duplex.current
+            candidate.probe = asyncio.create_task(asyncio.Event().wait())
+
+            wait = AsyncMock(return_value=None)
+            monkeypatch.setattr(qwen_duplex, "_await_probe_bounded", wait)
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            if busy:
+                wait.assert_awaited_once_with(candidate.probe, qwen_duplex.IDLE_PROBE_WAIT_S)
+                assert lock.state.reason == "too_short"
+                dial.assert_not_called()
+            else:
+                wait.assert_not_awaited()
+                assert lock.state.verified
+                await until(lambda: agent.turn and agent.turn.done())
 
     asyncio.run(run())

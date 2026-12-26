@@ -150,16 +150,19 @@ class SpeakerExecutionLock:
         self._state = replace(self.state, verified=False, status="rejected", reason=reason, similarity=score)
         return "cancel_to_closed"
 
+    @property
+    def too_short(self) -> bool:
+        return self.state.status == "collecting" and self._voiced_bytes < self._min_final_bytes
+
+    def can_fast_stop(self, duration_s: float) -> bool:
+        return self.state.status in ("collecting", "verifying") and 0 < duration_s < 0.8
+
     def check_fast_stop(self, epoch, utterance_id, transcript: str, *, duration_s: float) -> Decision:
         if self.state.status == "disabled":
             return "disabled"
         if not self._matches(epoch, utterance_id):
             return "cancel_to_closed"
-        if (
-            self.state.status in ("collecting", "verifying")
-            and 0 < duration_s < 0.8
-            and (is_stop(transcript) or is_abort_phrase(transcript))
-        ):
+        if self.can_fast_stop(duration_s) and (is_stop(transcript) or is_abort_phrase(transcript)):
             self._clear()
             self._state = replace(self.state, status="fast_stop", reason="local_stop")
             return "fast_stop"
@@ -285,7 +288,7 @@ class SpeakerExecutionLock:
                 return asyncio.create_task(verification)
             return await verification
 
-        if self._voiced_bytes < self._min_final_bytes:
+        if self.too_short:
             return self._reject("too_short")
         min_s = min(0.40, self._min_final_s)
         return await self._start_verify(final=True, minimum_s=min_s)
