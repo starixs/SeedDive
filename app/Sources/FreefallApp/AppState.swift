@@ -3051,6 +3051,8 @@ final class AppState: ObservableObject {
 
     // MARK: - Microphone audio arrival
 
+    private static let audioLog = Logger(subsystem: "com.starixs.StarDive", category: "Audio")
+
     /// Starts the watchdog for one capture run and wires the mic callbacks to
     /// that run's generation, so a late callback from an earlier run is ignored.
     private func beginAudioCapture(requiresLive: Bool) {
@@ -3127,6 +3129,23 @@ final class AppState: ObservableObject {
             }
             self.noteAudio(gen, at: self.audioClock())
         }
+        mic.onFailure = { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let current = self.audioWatchLock.withLock { self.audioGeneration }
+                guard current == gen else { return }
+                Self.audioLog.error("microphone stream failed: \(String(describing: error), privacy: .public)")
+                let message = self.microphoneFailureMessage(error)
+                self.problemPane = Self.microphoneFailurePane(error)
+                if self.live {
+                    self.endLive(notify: true)
+                    self.overlay.model.showError(message)
+                } else if self.listening {
+                    self.stopListening()
+                    self.overlay.model.showError(message)
+                }
+            }
+        }
         stopAudioWatch?()
         stopAudioWatch = startAudioWatch { [weak self] in self?.checkMicrophoneAudio() }
     }
@@ -3137,6 +3156,7 @@ final class AppState: ObservableObject {
         stopAudioWatch?()
         stopAudioWatch = nil
         audioWarningShowing = false
+        mic.onFailure = nil
         audioWatchLock.lock()
         audioGeneration &+= 1
         doubaoAudioSession = nil
@@ -3194,6 +3214,7 @@ final class AppState: ObservableObject {
         let stalledFor = audioWatch.stalledFor(now: now)
         audioWatchLock.unlock()
         if let stalledFor, stalledFor >= Self.micStopAfter {
+            Self.audioLog.error("microphone audio stalled for \(stalledFor, format: .fixed(precision: 1))s; stopping capture (live=\(self.live))")
             if live {
                 endLive(notify: true)
                 overlay.model.showError(Self.liveMicStopped)
@@ -3206,7 +3227,10 @@ final class AppState: ObservableObject {
         // The first warning too waits for a free pill: over Waiting it would
         // answer the pending confirmation no. Once the pill is free, the next
         // check shows it (audioWarningShowing is set either way).
-        if stalled { audioWarningShowing = true }
+        if stalled {
+            Self.audioLog.warning("no microphone audio received within watchdog timeout (live=\(self.live))")
+            audioWarningShowing = true
+        }
         if audioWarningShowing, stalledFor != nil, pillShowsMicState, overlay.model.labelText != Self.noAudioWarning {
             overlay.model.showError(Self.noAudioWarning)
         }
