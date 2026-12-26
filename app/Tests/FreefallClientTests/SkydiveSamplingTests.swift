@@ -9,8 +9,8 @@ import Testing
 /// Behavioral contrast, trace proofs, and lifecycle regressions for Skydive
 /// 30 fps local sampling with event-driven throttling (`capture/skydive-sampling`).
 @Suite struct SkydiveSamplingTests {
-    static func buffer(fill bgra: UInt32) throws -> CVPixelBuffer {
-        let pb = try SecureFieldMaskTests.white()
+    static func buffer(fill bgra: UInt32, skydive: Bool = true) throws -> CVPixelBuffer {
+        let pb = try skydive ? SecureFieldMaskTests.white(width: 256, height: 192) : SecureFieldMaskTests.white()
         CVPixelBufferLockBaseAddress(pb, [])
         let base = CVPixelBufferGetBaseAddress(pb)!
         let bpr = CVPixelBufferGetBytesPerRow(pb)
@@ -98,6 +98,38 @@ import Testing
         return c
     }
 
+    @Test func onlySkydiveCruiseUsesAlignedJPEGsEvenAtSameFPS() throws {
+        let box = TraceBox()
+        let c = Self.makeCapturer(maxFPS: 30, skydive: false, clockNow: { 1 }, box: box)
+        defer { c.stop() }
+        let area = DisplayGeometry(id: 1, x: -1512, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
+        c.display = area
+        c.fullDisplay = area
+        var widths: [Int] = []
+        c.updateStreamConfiguration = { cfg, done in widths.append(cfg.width); done(nil) }
+        c.setSkydiveSampling(true)
+        try c.queue.sync {
+            let cfg = c.configuration(for: area)
+            #expect(cfg.width == 1088 && cfg.height == 704 && !cfg.preservesAspectRatio)
+            let inspect = c.configuration(for: area, maxEdge: 2048)
+            #expect(inspect.width == 2048 && inspect.height == 1330)
+            let pb = try SecureFieldMaskTests.white(width: cfg.width, height: cfg.height)
+            c.process(pb, status: .complete, displayTime: nil, captured: 1)
+            let frame = try #require(box.frames.first)
+            let decoded = MaskTests.luma(frame.jpeg)
+            #expect(decoded.w == 1088 && decoded.h == 704)
+            let point = frame.mapping.toGlobal(1087, 703)
+            let shot = frame.mapping.toShot(point.x, point.y)
+            #expect(shot?.x == 1087 && shot?.y == 703)
+        }
+        c.setSkydiveSampling(false)
+        c.queue.sync {
+            let cfg = c.configuration(for: area)
+            #expect(cfg.width == 1280 && cfg.height == 831)
+            #expect(widths == [1088, 1280])
+        }
+    }
+
     // MARK: - Pure FramePacer deterministic trace
 
     @Test func pacerLimitsRapid30FPSBurstAndPreservesStaticHeartbeat() {
@@ -154,7 +186,7 @@ import Testing
         naive.queue.sync {
             for i in 0..<30 {
                 naiveTime = Double(i) / 30.0
-                let pb = try! Self.buffer(fill: Self.grayBGRA(UInt8(i * 8)))
+                let pb = try! Self.buffer(fill: Self.grayBGRA(UInt8(i * 8)), skydive: false)
                 naive.process(pb, status: .complete, displayTime: nil, captured: naiveTime)
             }
         }
@@ -172,7 +204,7 @@ import Testing
         let sky = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { skyTime }, box: skyBox)
         sky.snapshot = { cfg, done in
             snapshotCalls += 1
-            #expect(cfg.width == 160 && cfg.height == 120)
+            #expect(cfg.width == 256 && cfg.height == 192)
             done(finalScreen)
         }
         defer { sky.stop() }
@@ -202,7 +234,7 @@ import Testing
         let finalFrame = try #require(skyBox.frames.last)
         let luma = MaskTests.luma(finalFrame.jpeg)
         // Center of changed block (60..<100, 40..<80) matches fresh final screen, not an earlier frame.
-        #expect(abs(Int(luma.px[60 * 160 + 80]) - Int(finalShade)) <= 4)
+        #expect(abs(Int(luma.px[60 * luma.w + 80]) - Int(finalShade)) <= 4)
         #expect(try #require(finalFrame.captured) == 1.1)
         #expect(finalFrame.lumaGrid != nil)
         #expect(finalFrame.changedRect?.isEmpty == false)
@@ -706,9 +738,9 @@ import Testing
             let base = CVPixelBufferGetBaseAddress(postPasswordScreen)!
             let bpr = CVPixelBufferGetBytesPerRow(postPasswordScreen)
             let dark = Self.grayBGRA(20)
-            for y in 0..<120 {
+            for y in 0..<CVPixelBufferGetHeight(postPasswordScreen) {
                 let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt32.self)
-                for x in 0..<160 { row[x] = dark }
+                for x in 0..<CVPixelBufferGetWidth(postPasswordScreen) { row[x] = dark }
             }
             CVPixelBufferUnlockBaseAddress(postPasswordScreen, [])
             c.snapshot = { _, done in done(postPasswordScreen) }
@@ -729,7 +761,7 @@ import Testing
             await box.waitForCount(2)
             let sent = try #require(box.frames.last)
             #expect(sent.captured == 0.05)
-            #expect(MaskTests.luma(sent.jpeg).px[20 * 160 + 60] < 35)
+            #expect(MaskTests.luma(sent.jpeg).px[32 * 256 + 96] < 35)
         }
 
         // CE1a (still visible at flush): fresh snapshot is re-masked with current AX bounds.
@@ -756,7 +788,7 @@ import Testing
             await box.waitForCount(2)
             let sent = try #require(box.frames.last)
             #expect(sent.captured == 0.05)
-            #expect(MaskTests.luma(sent.jpeg).px[20 * 160 + 60] < 10)
+            #expect(MaskTests.luma(sent.jpeg).px[32 * 256 + 96] < 10)
         }
 
         // CE1b: held-era t=0.02 frame (.hold(.noBounds)) is never retained or leaked when hold clears at t=0.05.
@@ -796,15 +828,15 @@ import Testing
         defer { c.stop() }
 
         func uniformBlock(_ shade: UInt8) throws -> CVPixelBuffer {
-            let pb = try Self.buffer(fill: Self.grayBGRA(shade))
+            let pb = try Self.buffer(fill: Self.grayBGRA(shade), skydive: skydive)
             CVPixelBufferLockBaseAddress(pb, [])
             let base = CVPixelBufferGetBaseAddress(pb)!
             let bpr = CVPixelBufferGetBytesPerRow(pb)
             let bg = Self.grayBGRA(80)
             let val = Self.grayBGRA(shade)
-            for y in 0..<120 {
+            for y in 0..<CVPixelBufferGetHeight(pb) {
                 let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt32.self)
-                for x in 0..<160 { row[x] = (y >= 40 && y < 80 && x >= 60 && x < 100) ? val : bg }
+                for x in 0..<CVPixelBufferGetWidth(pb) { row[x] = (y >= 40 && y < 80 && x >= 60 && x < 100) ? val : bg }
             }
             CVPixelBufferUnlockBaseAddress(pb, [])
             return pb
@@ -942,7 +974,7 @@ import Testing
         let last = try #require(box.frames.last)
         #expect(try #require(last.captured) == 1.05)
         let luma = MaskTests.luma(last.jpeg)
-        #expect(abs(Int(luma.px[60 * 160 + 80]) - 220) <= 4)
+        #expect(abs(Int(luma.px[60 * luma.w + 80]) - 220) <= 4)
     }
 
     @Test func heldStreamDoesNotPollAXAt30HzOnCompleteOrIdleFrames() throws {
@@ -999,8 +1031,8 @@ import Testing
         c.setSkydiveSampling(false)
         c.queue.sync {}
         c.queue.sync {}
-        let bright = try Self.buffer(fill: Self.grayBGRA(220))
-        let dark = try Self.buffer(fill: Self.grayBGRA(40))
+        let bright = try Self.buffer(fill: Self.grayBGRA(220), skydive: false)
+        let dark = try Self.buffer(fill: Self.grayBGRA(40), skydive: false)
         c.queue.sync {
             for i in 0..<30 {
                 now = Double(i) / 30
@@ -1057,21 +1089,21 @@ import Testing
             c.queue.sync {}
             applied.removeAll()
 
-            // Retarget completes with unknown appliedFPS (nil, as in CE6) -> must reconcile to 4 fps.
+            // Retarget completes with unknown sampling mode (nil, as in CE6) -> must reconcile to 4 fps.
             retargetDone?(ScreenCapturer.DisplayMove(full: d2, area: d2, filter: nil))
             c.queue.sync {}
             c.queue.sync {}
             #expect(!c.skydiveSampling)
             #expect(applied == [CMTime(value: 1, timescale: 4)])
 
-            // Retarget completes with explicit appliedFPS == 30 while skydiveSampling == false -> must reconcile to 4 fps.
+            // Retarget completes with Skydive active while skydiveSampling == false -> must reconcile to 4 fps.
             applied.removeAll()
             c.appWindows = { _ in [DisplayMoveTests.onFirst] }
             c.queue.sync {
                 now = 3.0
                 c.refreshRegionIfDue()
             }
-            retargetDone?(ScreenCapturer.DisplayMove(full: d1, area: d1, filter: nil, appliedFPS: 30))
+            retargetDone?(ScreenCapturer.DisplayMove(full: d1, area: d1, filter: nil, appliedSkydive: true))
             c.queue.sync {}
             c.queue.sync {}
             #expect(applied == [CMTime(value: 1, timescale: 4)])
@@ -1137,7 +1169,7 @@ import Testing
         c.actionQuietDelay = 0.01
         c.snapshot = { cfg, done in
             snapshotCalls += 1
-            #expect(cfg.width == 160 && cfg.height == 120)
+            #expect(cfg.width == 256 && cfg.height == 192)
             done(staticPB)
         }
         session.capturer = c
@@ -1395,7 +1427,7 @@ import Testing
             }
             c.queue.sync {}
             #expect(box.frames.count == 2)
-            #expect(MaskTests.luma(try #require(box.frames.last?.jpeg)).px[20 * 160 + 60] < 10)
+            #expect(MaskTests.luma(try #require(box.frames.last?.jpeg)).px[32 * 256 + 96] < 10)
 
             verdict = .hold(.noBounds)
             c.noteSkydiveBoundary(after: 1.90, allowUnchanged: true)

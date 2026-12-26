@@ -12,6 +12,17 @@ import Testing
         #expect(w2 == 800 && h2 == 600)
     }
 
+    @Test func cruiseSizeMatchesPythonTileGrid() {
+        for (width, height, scale, w, h) in [
+            (1512, 982, 2, 1088, 704), (1920, 1080, 1, 1152, 640),
+            (2560, 1440, 2, 1152, 640), (1440, 900, 2, 1088, 672),
+            (800, 600, 1, 768, 576), (80, 60, 2, 256, 192),
+        ] {
+            let size = Mapping.alignedFrameSize(widthPt: Double(width), heightPt: Double(height), scale: Double(scale))
+            #expect(size == (w, h))
+        }
+    }
+
     @Test func toGlobalAndBack() {
         let m = Mapping(shotW: 1280, shotH: 831, display: main)
         let p = m.toGlobal(640, 415)

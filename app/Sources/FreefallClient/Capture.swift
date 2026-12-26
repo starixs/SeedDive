@@ -168,8 +168,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         self.onFrame = onFrame
         self.display = Displays.geometry(for: options.displayID)
         self.fullDisplay = display
-        let baseFPS = max(1, options.maxFPS.rounded())
-        self.appliedSamplingFPS = baseFPS
         let byFPS = 1.0 / max(1.0, options.maxFPS)
         self.pacer = FramePacer(minInterval: options.heartbeat > 0 ? min(byFPS, options.heartbeat) : byFPS)
     }
@@ -274,7 +272,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             throw Self.stoppedError  // handled above; never capture on refuse
         }
         let active = skydiveSampling
-        let startedFPS = samplingFPS(for: active)
         let s = SCStream(filter: filter, configuration: configuration(for: display, skydive: active), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if stopped { throw Self.stoppedError }
@@ -285,7 +282,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         lastRegionCheck = now()
         queue.async { [self] in
             snapshotFilter = filter
-            appliedSamplingFPS = startedFPS
+            appliedSkydive = active
             if !stopped {
                 startWatchdog()
                 applyStreamRateIfNeeded()
@@ -318,12 +315,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let base = max(1, options.maxFPS.rounded())
         return skydive ? max(Self.skydiveSamplingFPS, base) : base
     }
-    var samplingFPS: Double { samplingFPS(for: skydiveSampling) }
     var skydiveMinSendInterval: Double {
         let byFPS = 1.0 / max(1.0, options.maxFPS)
         return options.heartbeat > 0 ? min(byFPS, options.heartbeat) : byFPS
     }
-    private var appliedSamplingFPS: Double? = 4
+    // The two modes can have the same FPS but different output dimensions.
+    private var appliedSkydive: Bool? = false
     private var rateUpdatePending = false
     private var rateUpdateGeneration: UInt64 = 0
 
@@ -378,8 +375,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private func applyStreamRateIfNeeded(retryDecrease: Bool = true) {
         guard !stopped, !regionPending, movingTo == nil, !rateUpdatePending else { return }
         let active = skydiveSampling
-        let desired = samplingFPS(for: active)
-        guard appliedSamplingFPS != desired else { return }
+        guard appliedSkydive != active else { return }
         let cfg = configuration(for: display, skydive: active)
         let gen = rateUpdateGeneration
         let area = display
@@ -391,10 +387,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard !self.stopped else { return }
                 if error == nil {
                     if self.rateUpdateGeneration == gen, self.display == area {
-                        self.appliedSamplingFPS = desired
+                        self.appliedSkydive = active
                     }
                     self.applyStreamRateIfNeeded()
-                } else if self.samplingFPS != desired {
+                } else if self.skydiveSampling != active {
                     self.applyStreamRateIfNeeded()
                 } else if !active, retryDecrease {
                     self.applyStreamRateIfNeeded(retryDecrease: false)
@@ -485,12 +481,25 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var targetPID: pid_t?
     var lastRegionCheck: Double = 0
 
+    private func frameSize(for area: DisplayGeometry, skydive: Bool, maxEdge: Int?) -> (Int, Int) {
+        if skydive && maxEdge == nil {
+            return Mapping.alignedFrameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale)
+        }
+        return Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale,
+                                 maxEdge: maxEdge ?? options.maxEdge)
+    }
+
     /// `full`: the display the stream captures (default: the current one).
     func configuration(for area: DisplayGeometry, full: DisplayGeometry? = nil, skydive: Bool? = nil, maxEdge: Int? = nil) -> SCStreamConfiguration {
         let full = full ?? fullDisplay
         let active = skydive ?? skydiveSampling
         let cfg = SCStreamConfiguration()
-        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge ?? options.maxEdge)
+        let (w, h) = frameSize(for: area, skydive: active, maxEdge: maxEdge)
+        if active && maxEdge == nil {
+            // Mapping and privacy masks use the entire frame, without letterboxing.
+            cfg.preservesAspectRatio = false
+            cfg.scalesToFit = true
+        }
         cfg.width = w
         cfg.height = h
         if area != full {
@@ -559,12 +568,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: Display moves (public #844)
 
     /// A finished move: the new display, the area frames show, the filter now
-    /// on the stream, and the exact sampling FPS applied (nil when unknown).
+    /// on the stream, and the sampling mode applied (nil when unknown).
     struct DisplayMove {
         var full: DisplayGeometry
         var area: DisplayGeometry
         var filter: SCContentFilter?
-        var appliedFPS: Double? = nil
+        var appliedSkydive: Bool? = nil
     }
 
     /// The bound app's on-screen normal windows (Quartz points). Replaceable in tests.
@@ -592,7 +601,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let area = crop ? (ScreenCapturer.appRegion(pid: id.pid, in: full) ?? full) : full
             let filter = ScreenCapturer.appFilter(d, app: app)
             let active = self.skydiveSampling
-            let appliedFPS = self.samplingFPS(for: active)
             let cfg = self.configuration(for: area, full: full, skydive: active)
             do {
                 try await s.updateContentFilter(filter)
@@ -600,7 +608,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             } catch {
                 return done(nil)
             }
-            done(DisplayMove(full: full, area: area, filter: filter, appliedFPS: appliedFPS))
+            done(DisplayMove(full: full, area: area, filter: filter, appliedSkydive: active))
         }
     }
 
@@ -648,7 +656,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.cancelPending(resetPacer: true)
                 self.movingTo = nil
                 self.moveFailReported = nil
-                self.appliedSamplingFPS = move.appliedFPS
+                self.appliedSkydive = move.appliedSkydive
                 self.applyStreamRateIfNeeded()
                 self.onLog?("capture region \(Self.describe(move.area)) on display \(move.full.id)")
             }
@@ -685,7 +693,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         rateUpdateGeneration &+= 1
         cancelPending(resetPacer: true)
         let active = skydiveSampling
-        let configuredFPS = samplingFPS(for: active)
         s.updateConfiguration(configuration(for: next, skydive: active)) { [weak self] error in
             guard let self else { return }
             let applied = mach_absolute_time()
@@ -696,7 +703,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.gate.reset()
                     self.tileDiffer.reset()
                     self.cancelPending(resetPacer: true)
-                    self.appliedSamplingFPS = configuredFPS
+                    self.appliedSkydive = active
                 }
                 self.regionPending = false
                 self.applyStreamRateIfNeeded()
@@ -735,7 +742,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func geometry(of pb: CVPixelBuffer, displayTime: UInt64?, maxEdge: Int? = nil) -> DisplayGeometry? {
         if regionPending || movingTo != nil { return nil }
         if let t = displayTime, t < regionSince { return nil }
-        let (w, h) = Mapping.frameSize(widthPt: display.widthPt, heightPt: display.heightPt, scale: display.scale, maxEdge: maxEdge ?? options.maxEdge)
+        let (w, h) = frameSize(for: display, skydive: skydiveSampling, maxEdge: maxEdge)
         guard CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h else { return nil }
         return display
     }
@@ -1085,7 +1092,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if skydiveSampling, maxEdge == nil, let captured, captured < deliveryFloor { return }
         // A rejected or in-flight rate decrease can leave a 30 Hz stream
         // feeding ordinary capture. Cap work locally until the change lands.
-        if !skydiveSampling, maxEdge == nil, !afterHold, rateUpdatePending || appliedSamplingFPS != samplingFPS(for: false),
+        if !skydiveSampling, maxEdge == nil, !afterHold, rateUpdatePending || appliedSkydive != false,
            now() - max(lastSent, lastEmitAttempt) < skydiveMinSendInterval { return }
         // Only complete frames carry new pixels; idle/blank/suspended do not.
         if let status, status != .complete {
