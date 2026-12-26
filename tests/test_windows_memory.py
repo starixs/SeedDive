@@ -128,3 +128,187 @@ def test_two_windows_jobs_keep_results_private_and_expire(store, monkeypatch):
             assert not events[-1][1]["value"]["tasks"]
 
     asyncio.run(run())
+
+
+def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(tmp_path, monkeypatch):
+    """Persistent Windows WS session retains multi-turn history + VoiceContext + Skydive 4-table
+    cold/hot store naturally inside the resident Brain and cascade-clears all layers on memory.set('')."""
+    import sqlite3
+
+    from freefall.config import ARK_SEED, Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+    from freefall.skydive.context import TurnRecord
+    from test_qwen_direct_session import _StubAdapter
+
+    as_brain_host(monkeypatch, "windows")
+    # Exercise the encrypted disk store even on a non-interactive macOS host.
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-windows-resident-fixture")
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script='done "reply-108"\n'))
+
+    class _SinkWS:
+        def __init__(self):
+            self.events = []
+
+        async def send(self, raw):
+            self.events.append(json.loads(raw))
+
+    async def run():
+        ws = _SinkWS()
+        cfg = Config(provider=ARK_SEED, decider="local", stt="none")
+        cfg.data_dir = str(tmp_path)
+        s = Session(cfg, ws)
+        s.owner = True
+        s.owner_proof = "b" * 64
+        s.platform = "windows"
+        s.modes = {"drive", "background"}
+        s.mode = "drive"
+        s.capabilities.update({"ax.query", "live", "voice.out"})
+
+        # Enable memory via WS memory.set (no STARDIVE_CONTEXT_PIPE or windows_ui needed).
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "memory.set",
+                    "data": {"text": "Stated preferences: 默认使用中文", "enabled": True},
+                }
+            )
+        )
+        assert s.memory_on is True
+        assert "默认使用中文" in s.memory
+
+        # Turn 1 remembered directly inside resident Session._history + VoiceContext.
+        t1 = s.tasks.add("打开记事本写周报", activate=True)
+        s.user_tasks.add(t1.id)
+        s.remember(t1, "done reply-108")
+        s.voice_context.owner = "owner-turn"
+        s.voice_context.remember("task", "打开记事本写周报 — done")
+
+        # Start a fast-brain agent on managed disk SQLite and populate all 4 tables.
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=_StubAdapter(["done ok\n"]),
+        )
+        await agent.start()
+        try:
+            agent.context.queue_goal("完成周报", "active")
+            agent.context.queue_note("用户偏好简洁格式")
+            agent.context.queue_turn(
+                TurnRecord(step_id=1, ts=1.0, user_text="写周报", assistant_text="done ok", receipt="ok"),
+                "done ok",
+                "ok",
+            )
+            await agent.context.writes.join()
+
+            # Turn 2 planner sees BOTH memory_hint and multi-turn history_hint natively!
+            b = s.brain(planning=True, provider="fake:scripted")
+            assert any(MEMORY_START in hint and "默认使用中文" in hint for hint in b.private_hints)
+            assert any("reply-108" in hint for hint in b.private_hints)
+            assert s.voice_context.turns
+
+            db_path = tmp_path / "fastbrain-memory.sqlite"
+            assert db_path.exists()
+            with sqlite3.connect(db_path) as conn:
+                before_total = sum(
+                    conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                    for tbl in ("tasks", "files", "history_items", "history_blobs")
+                )
+            assert before_total > 0
+
+            # Sending memory.set("") cascade-clears short-term history, VoiceContext,
+            # and all 4 Skydive cold/hot tables in the resident Brain.
+            await s.receive(json.dumps({"type": "memory.set", "data": {"text": ""}}))
+            await agent.context.writes.join()
+
+            assert s.memory_on is False
+            assert s.memory == ""
+            assert not s.history
+            assert not s.voice_context.turns
+            assert agent.context._primary_goal is None
+            assert not agent.context._window_turns
+
+            with sqlite3.connect(db_path) as conn:
+                for tbl in ("tasks", "files", "history_items", "history_blobs"):
+                    assert conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0, tbl
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_windows_memory_edit_preference_and_reject_secrets(store):
+    store.update(dict(action="add", text="默认用中文回复"))
+    store.update(dict(action="add", text="回复尽量简短"))
+    assert store.preferences == ["回复尽量简短", "默认用中文回复"]
+
+    snap = store.update(dict(action="edit", old_text="默认用中文回复", text="记住：默认用飞书沟通"))
+    assert snap["preferences"] == ["回复尽量简短", "默认用飞书沟通"]
+
+    # Editing into an existing preference deduplicates cleanly.
+    snap = store.update(dict(action="edit", old_text="默认用飞书沟通", text="回复尽量简短"))
+    assert snap["preferences"] == ["回复尽量简短"]
+
+    # Rejects secrets and missing target.
+    with pytest.raises(ValueError):
+        store.update(dict(action="edit", old_text="回复尽量简短", text="密码 123456"))
+    with pytest.raises(ValueError):
+        store.update(dict(action="edit", old_text="不存在的条目", text="新的偏好"))
+    assert wm.Memory("ark").preferences == ["回复尽量简短"]
+
+
+def test_failed_stopped_and_asked_tasks_never_pollute_windows_memory(store, monkeypatch):
+    from freefall.config import ARK_SEED, Config
+    from freefall.server.session import Session
+
+    as_brain_host(monkeypatch, "windows")
+    store.update(dict(action="toggle", enabled=True))
+
+    class _SinkWS:
+        def __init__(self):
+            self.events = []
+
+        async def send(self, raw):
+            self.events.append(json.loads(raw))
+
+    async def run():
+        # 1. Fast-brain task: stopped and asked must NOT write to desktop_memory; done MUST write.
+        ws = _SinkWS()
+        cfg = Config(provider=ARK_SEED, decider="local", stt="none")
+        s = Session(cfg, ws)
+        s.desktop_memory = store
+        try:
+            await s.record_fastbrain_task("请记住：失败的偏好", outcome="stopped")
+            await s.record_fastbrain_task("请记住：追问中的偏好", outcome="asked")
+            assert store.tasks == [] and store.preferences == []
+
+            await s.record_fastbrain_task("请记住：完成后的偏好", outcome="done")
+            assert store.tasks == ["请记住：完成后的偏好"]
+            assert store.preferences == ["完成后的偏好"]
+        finally:
+            await s.close()
+
+        # 2. Regular planner task: max_turns / asked must NOT pollute desktop_memory.
+        store.update(dict(action="clear"))
+        monkeypatch.setattr(ui, "_enabled", True)
+        monkeypatch.setattr(ui, "_loop", None)
+        monkeypatch.setattr(ui, "_session", None)
+        monkeypatch.setattr(ui, "_previous", None)
+        monkeypatch.setattr(ui, "send", lambda *a, **kw: None)
+        monkeypatch.setenv("STARDIVE_MEMORY_PROVIDER", "ark")
+        monkeypatch.setattr(
+            "freefall.server.session.get_provider", lambda *_: FakeProvider(script='say "要发给谁？"\n')
+        )
+        async with client(platform="windows") as (cws, cs):
+            cs.cfg.provider = ARK_SEED
+            assert ui.attach(cs)
+            cs.cfg.provider = "fake"
+            await send(cws, "input.text.append", text="记住：别存这条未完成任务")
+            await ack(cws, (await until(cws, "computer.commands"))["cmds"][0])
+            await until(cws, "task.updated", state="done")
+            if cs.job:
+                await cs.job
+            assert wm.Memory("ark").tasks == []
+            assert wm.Memory("ark").preferences == []
+
+    asyncio.run(run())

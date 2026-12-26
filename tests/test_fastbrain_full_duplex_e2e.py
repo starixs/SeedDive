@@ -96,6 +96,14 @@ async def live(monkeypatch, peers, lock=None, client=None, *, record_replay=Fals
         await a.close()
 
 
+def _refresh_screen_before_click(client, monkeypatch):
+    # Frame 1 is the startup image. The synthetic desktop normally emits
+    # frame 2 only as the click receipt, so advance that receipt as well.
+    client.frame(2)
+    monkeypatch.setattr(client, "frame", lambda seq: Client.frame(client, seq + 1))
+    return client.session.ring.newest()
+
+
 def test_idle_noise_speech_and_warm_tail(monkeypatch):
     async def run():
         peer = _Peer([_Turn("click 500 500", "打开文件"), _Turn("ask 继续吗")])
@@ -111,6 +119,10 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             await mic.feed(4)
             await mic.feed(20, SILENCE)
             assert not dial.called and not peer.sent and not a.stats["turns"]
+            # The virtual microphone has delivered over a minute of idle
+            # audio. Supply a current observation before speech just as an
+            # active screen stream would, independent of runner speed.
+            frame = _refresh_screen_before_click(client, monkeypatch)
             await mic.feed(8)
             await until(lambda: uploaded(peer))
             assert dial.call_count == 1 and not client.commands
@@ -118,6 +130,11 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             await mic.feed(30, SILENCE)
             await until(lambda: a.turn and a.turn.done())
             assert client.commands == ["click 320 200"]
+            assert frame.seq == 2 and client.session.ring.newest().seq == 3
+            expected = scale_frame(
+                frame.jpeg, frame_ts=frame.t, seq=frame.seq, tier="cruise", budget_tokens=a.cruise_budget
+            )
+            assert next(e["image"] for e in peer.sent if "image" in e) == expected.b64()
             # The second (visual-only) step seeds exactly 40 ms of silence.
             assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 2
             assert uploaded(peer) == bytes(4800) + resample_pcm16(VOICE, 24000, 16000) * 30 + bytes(640 * 15 + 1280)
@@ -131,6 +148,30 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
                 patch.setattr(loop, "time", lambda: clock() + 31)
                 await until(lambda: peer.closed)
             assert a.adapter._ws is None
+
+    asyncio.run(run())
+
+
+def test_idle_speech_without_a_new_screen_rejects_the_expired_click(monkeypatch):
+    async def run():
+        peer = _Peer([_Turn("click 500 500", "打开文件")])
+        async with live(monkeypatch, [peer]) as (a, client, mic, dial):
+            initial = client.session.ring.newest()
+            await mic.feed(150, SILENCE)
+            assert not dial.called and not peer.sent
+            # Let the display age by the same three seconds as the virtual
+            # microphone, without sleeping or changing the dispatch budget.
+            clock = client.session.clock
+            now, idle = clock.now, mic.now
+            monkeypatch.setattr(clock, "now", lambda: now() + idle)
+            assert clock.now() - initial.t > 2.5
+            await mic.feed(30)
+            await mic.feed(30, SILENCE)
+            await until(lambda: a.turn and a.turn.done())
+            assert dial.call_count == 1 and uploaded(peer)
+            assert client.session.ring.newest() is initial
+            assert a.stats["last_error"] == "stale_target"
+            assert a.stats["commands_dispatched"] == 0 and not client.commands
 
     asyncio.run(run())
 
@@ -376,10 +417,7 @@ def test_preview_frame_change_recommits_latest(monkeypatch):
             await mic.feed(15, SILENCE)
             c = a.duplex.current
             await until(lambda: c.preview and c.preview.done())
-            client.frame(2)
-            # The receipt must advance beyond the intervening frame.
-            monkeypatch.setattr(client, "frame", lambda seq: Client.frame(client, seq + 1))
-            frame = a.s.ring.newest()
+            frame = _refresh_screen_before_click(client, monkeypatch)
             expected = scale_frame(
                 frame.jpeg, frame_ts=frame.t, seq=frame.seq, tier="cruise", budget_tokens=a.cruise_budget
             )

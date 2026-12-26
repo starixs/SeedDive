@@ -3,6 +3,8 @@
 import asyncio
 import errno
 import socket
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -118,3 +120,50 @@ def test_failed_startup_never_announces_readiness(start, failure):
     elif failure == "publish":
         # An unsuccessful publisher owns no metadata to retire.
         assert calls == [("control", 48137), "enter", ("publish", 48137), "cancel", "exit"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows stdin pipe + GetFileType lock")
+def test_windows_exit_with_app_does_not_deadlock_stdin_getfiletype_and_exits_on_eof():
+    """Blocking synchronous reads on a Windows stdin pipe hold the kernel
+    synchronous file-object lock and deadlock DLL initializers (e.g.
+    NumPy/OpenBLAS calling GetFileType(stdin)). exit_with_app must keep
+    GetFileType(stdin) non-blocking and still terminate on pipe EOF."""
+    script = (
+        "import ctypes, msvcrt, time\n"
+        "from ctypes import wintypes\n"
+        "from freefall import cli\n"
+        "cli.exit_with_app()\n"
+        "time.sleep(0.15)\n"
+        "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "k32.GetFileType.argtypes = [wintypes.HANDLE]\n"
+        "k32.GetFileType.restype = wintypes.DWORD\n"
+        "ft = k32.GetFileType(wintypes.HANDLE(msvcrt.get_osfhandle(0)))\n"
+        "assert ft == 3, f'expected FILE_TYPE_PIPE (3), got {ft}'\n"
+        "try:\n"
+        "    import numpy\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "print('READY', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        # Drain some bytes into stdin to also cover the PeekNamedPipe + ReadFile path.
+        proc.stdin.write("ping\n")
+        proc.stdin.flush()
+        ready = proc.stdout.readline().strip()
+        assert ready == "READY", f"child failed before READY: {proc.stderr.read() if proc.stderr else ''}"
+        proc.stdin.close()
+        out, err = proc.communicate(timeout=5)
+        assert proc.returncode == 15, f"expected SIGTERM exit (15), got rc={proc.returncode} out={out!r} err={err!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

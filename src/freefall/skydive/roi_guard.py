@@ -18,7 +18,14 @@ from typing import Any, Literal
 
 from PIL import Image
 
-from .vision import TILE_GRID_COLS, TILE_GRID_RGB_BYTES, TILE_GRID_ROWS, frame_tile_grid_rgb
+from .vision import (
+    TILE_GRID_COLS,
+    TILE_GRID_RGB_BYTES,
+    TILE_GRID_ROWS,
+    frame_tile_grid_rgb,
+    matches_capture_sizes,
+    same_surface_geometry,
+)
 
 ROIMode = Literal["pre_click", "post_click"]
 
@@ -35,6 +42,7 @@ DEFAULT_GRID_MIN_CHANGED_TILES = 3
 DEFAULT_GRID_NOISE_FLOOR = 4
 DEFAULT_GRID_CHROMA_NOISE_FLOOR = 5
 DEFAULT_POST_CLICK_GRID_THRESHOLD = 2.5
+_RESAMPLED_NOISE_FLOOR = 8
 
 # Pixel-patch fallback parameters (only used when tile_grid_rgb is unavailable).
 _PIXEL_CHANNEL_THRESHOLD = 24
@@ -70,6 +78,7 @@ def check_tile_grid_roi_mutation(
     mode: ROIMode = "pre_click",
     frame_width: int = 0,
     frame_height: int = 0,
+    resampled: bool = False,
     peak_threshold: float = DEFAULT_GRID_PEAK_THRESHOLD,
     sum_threshold: float = DEFAULT_GRID_SUM_THRESHOLD,
     chroma_threshold: float = DEFAULT_GRID_CHROMA_THRESHOLD,
@@ -120,8 +129,16 @@ def check_tile_grid_roi_mutation(
             eff_chroma = max(8.0, eff_chroma * scale)
             eff_chroma_sum = max(10.0, eff_chroma_sum * scale)
             eff_chroma_floor = max(2, int(round(eff_chroma_floor * scale)))
+            if resampled:
+                # A 60%-filled 20x20 glyph split four ways contributes 60 pixels
+                # per tile, with a 390-level red-minus-blue swing before averaging.
+                quarter_chroma = max(2, int(60 * 390 / tile_area))
+                eff_chroma_sum = min(eff_chroma_sum, 4 * quarter_chroma)
         elif mode == "post_click" and tile_area >= 1800.0:
             eff_post = max(2.0, min(eff_post, 2.5))
+
+    if resampled and mode == "pre_click":
+        noise_floor = max(noise_floor, _RESAMPLED_NOISE_FLOOR)
 
     nx = max(0.0, min(1000.0, float(x_norm)))
     ny = max(0.0, min(1000.0, float(y_norm)))
@@ -140,6 +157,7 @@ def check_tile_grid_roi_mutation(
     peak_chroma = 0
     sum_max = 0
     sum_chroma = 0
+    weak_r = weak_g = weak_b = 0
     changed_tiles = 0
 
     for row in range(r0, r1 + 1):
@@ -174,9 +192,19 @@ def check_tile_grid_roi_mutation(
             if t_max >= noise_floor:
                 sum_max += t_max
             if t_chroma >= eff_chroma_floor:
-                sum_chroma += t_chroma
+                if not resampled or t_max >= noise_floor:
+                    sum_chroma += t_chroma
+                else:
+                    # Signed deltas preserve even one-sided color shifts split
+                    # across tiles while alternating resampling jitter cancels.
+                    weak_r += dr
+                    weak_g += dg
+                    weak_b += db
             if t_max >= tile_changed_threshold:
                 changed_tiles += 1
+
+    if resampled:
+        sum_chroma += max(weak_r, weak_g, weak_b) - min(weak_r, weak_g, weak_b)
 
     score = float(max(peak_max, peak_chroma, sum_max * 0.5, sum_chroma * 0.5))
 
@@ -349,14 +377,18 @@ def check_frame_roi_mutation(
                 frame_height=fh,
                 post_click_threshold=max(2.0, min(mean_diff_threshold, DEFAULT_POST_CLICK_GRID_THRESHOLD)),
             )
-        # Honor caller-supplied non-default mean_diff_threshold as a sensitivity multiplier.
-        scale = 1.0
-        if (
-            mean_diff_threshold > 0
-            and abs(float(mean_diff_threshold) - 22.0) > 1e-6
-            and abs(float(mean_diff_threshold) - 28.0) > 1e-6
-        ):
-            scale = max(0.5, min(3.0, float(mean_diff_threshold) / 22.0))
+        aw = int(getattr(frame_after, "width", 0) or 0)
+        ah = int(getattr(frame_after, "height", 0) or 0)
+        resampled = (
+            (fw, fh) != (aw, ah)
+            and min(fw, fh, aw, ah) > 0
+            and same_surface_geometry(frame_before, frame_after)
+            and matches_capture_sizes(frame_before, frame_after)
+        )
+        if resampled and aw * ah > fw * fh:
+            # Calibrate for the most diluted icon, independent of frame order.
+            fw, fh = aw, ah
+        scale = max(0.5, min(3.0, mean_diff_threshold / 22.0)) if mean_diff_threshold > 0 else 1.0
         return check_tile_grid_roi_mutation(
             gb,
             ga,
@@ -365,6 +397,7 @@ def check_frame_roi_mutation(
             mode="pre_click",
             frame_width=fw,
             frame_height=fh,
+            resampled=resampled,
             peak_threshold=DEFAULT_GRID_PEAK_THRESHOLD * scale,
             sum_threshold=DEFAULT_GRID_SUM_THRESHOLD * scale,
             chroma_threshold=DEFAULT_GRID_CHROMA_THRESHOLD * scale,

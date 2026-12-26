@@ -16,7 +16,8 @@ import sqlite3
 import stat
 from typing import Any, NamedTuple
 
-from .context import ColdMemoryStore
+from freefall.raixis_auth import _while_shared
+from freefall.skydive.context import ColdMemoryStore
 
 MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
 
@@ -51,10 +52,15 @@ def _remove_store_files(path: Path, files: dict[Path, _FileStamp]) -> None:
         raise OSError("memory file identity unavailable")
     # Remove the main file first. A sharing violation must leave the WAL intact.
     remaining = files.copy()
-    for candidate in files:
+
+    def remove(candidate: Path) -> None:
+        # A replacement can arrive during the sharing backoff, even for a sidecar.
         if _store_identity(path) != remaining:
             raise OSError("memory database changed during recovery")
         candidate.unlink()
+
+    for candidate in files:
+        _while_shared(partial(remove, candidate))
         del remaining[candidate]
 
 
@@ -165,6 +171,20 @@ def resolve_managed_memory_policy(
     )
     if authorized:
         disk_path = Path(data_dir).expanduser() / MANAGED_DB_FILENAME
+        # A direct clear can fail before any writer records the request.
+        # A later enable must not transfer that request to a replacement file.
+        expected = getattr(session, "_pending_fastbrain_files", None)
+        if (
+            expected is not None
+            and getattr(session, "_pending_fastbrain_purge", False)
+            and not getattr(session, "_fastbrain_clear_recorded", False)
+        ):
+            try:
+                same_store = disk_path in expected and _store_identity(disk_path) == expected
+            except OSError:
+                same_store = False
+            if not same_store:
+                return ManagedMemoryPolicy(False, False, ":memory:", False)
         return ManagedMemoryPolicy(
             use_disk=True,
             managed_disk=True,

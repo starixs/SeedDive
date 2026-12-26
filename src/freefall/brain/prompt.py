@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 
-from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
-from ..platforms import local_platform, resolve_platform
-from ..types import Frame
+from freefall.commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
+from freefall.platforms import local_platform, resolve_platform
+from freefall.types import Frame
 
 # Sequences in a user's note that could pass for prompt structure: code fences,
 # chat-template tokens and role tags, heading or quote markers, separator runs.

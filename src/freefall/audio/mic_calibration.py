@@ -154,14 +154,17 @@ def gate_profile_for(
 
 def _replace(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp_name = None
     try:
-        with tmp as f:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp_name = f.name
             f.write(data)
-        # Windows requires both handles to be closed before replacement.
-        os.replace(tmp.name, path)
+            f.flush()
+        os.replace(tmp_name, path)
+        tmp_name = None
     finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 
 class MicProfileStore:

@@ -5,17 +5,135 @@
 //! Windows DirectComposition + Direct2D/DirectWrite overlay and unit-tested on
 //! any OS.
 
+use std::collections::hash_map::RandomState;
 use std::f32::consts::PI;
+use std::hash::BuildHasher;
+use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 pub const MAX_ON_SCREEN: usize = 24;
 pub const MAX_KEPT: usize = 8;
 pub const DEFAULT_LIFE_S: f64 = 6.0;
+pub const MIN_LIFE_S: f64 = 0.2;
+pub const MAX_LIFE_S: f64 = 60.0;
 pub const DEFAULT_DRAW_TIME_S: f64 = 0.45;
 pub const FADE_IN_S: f64 = 0.15;
 pub const FADE_OUT_S: f64 = 0.80;
 pub const MIN_ALPHA_BYTE: u8 = 0x40;
+pub const MAX_STROKE_POINTS: usize = 2048;
+pub const MAX_SURFACE_DIM: f32 = 32768.0;
+
+/// Win32 class name registered exclusively by StarDive's native DComp overlay.
+pub const OVERLAY_CLASS: &str = "StarDiveNativeDCompOverlay";
+/// Extended styles guaranteeing zero focus stealing and click-through behavior:
+/// `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+///  WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`.
+pub const OVERLAY_EX_STYLE_BITS: u32 =
+    0x0020_0000 | 0x0008_0000 | 0x0000_0020 | 0x0800_0000 | 0x0000_0008 | 0x0000_0080;
+
+pub fn overlay_ex_style_has_zero_focus(style: isize) -> bool {
+    (style as u32) & OVERLAY_EX_STYLE_BITS == OVERLAY_EX_STYLE_BITS
+}
+
+static ACTIVE_OVERLAY_INDICATOR: AtomicIsize = AtomicIsize::new(0);
+static NEXT_OVERLAY_INDICATOR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate an unpredictable, process-unique non-zero indicator tag for
+/// `GWLP_USERDATA` on our native DirectComposition overlay popup.
+pub fn allocate_overlay_indicator() -> NonZeroIsize {
+    loop {
+        let seq = NEXT_OVERLAY_INDICATOR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let h = RandomState::new().hash_one((std::process::id(), seq));
+        // Force bit 0 = 1 so the cast to `isize` is guaranteed non-zero on 32/64-bit.
+        let candidate = (h as isize) | 1;
+        if let Some(nz) = NonZeroIsize::new(candidate) {
+            return nz;
+        }
+    }
+}
+
+/// Register the active process-level DComp overlay indicator so `private_click`
+/// can exclude our own zero-focus overlay surface from Private-mode occluders.
+pub fn register_active_overlay_indicator(indicator: NonZeroIsize) {
+    ACTIVE_OVERLAY_INDICATOR.store(indicator.get(), Ordering::Release);
+}
+
+/// Read the active process-level DComp overlay indicator if one was registered.
+pub fn active_overlay_indicator() -> Option<NonZeroIsize> {
+    NonZeroIsize::new(ACTIVE_OVERLAY_INDICATOR.load(Ordering::Acquire))
+}
+
+/// Resolve a caller-supplied indicator tag, automatically allocating a valid
+/// non-zero tag whenever `requested == 0` so `GWLP_USERDATA == 0` is never used.
+pub fn resolve_overlay_indicator(requested: isize) -> NonZeroIsize {
+    NonZeroIsize::new(requested).unwrap_or_else(allocate_overlay_indicator)
+}
+
+/// Stepwise exponential backoff + circuit breaker for native overlay creation
+/// and `DXGI_ERROR_DEVICE_REMOVED` recovery so GPU/Win32 failures can never
+/// spin a 60 Hz create/destroy loop.
+#[derive(Debug, Clone)]
+pub struct OverlayBackoff {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+    max_failures: u32,
+}
+
+impl Default for OverlayBackoff {
+    fn default() -> Self {
+        Self::new(6)
+    }
+}
+
+impl OverlayBackoff {
+    pub const fn new(max_failures: u32) -> Self {
+        Self {
+            consecutive_failures: 0,
+            retry_after: None,
+            max_failures,
+        }
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    pub fn is_tripped(&self) -> bool {
+        self.consecutive_failures >= self.max_failures
+    }
+
+    pub fn can_attempt(&self, now: Instant) -> bool {
+        if self.is_tripped() {
+            return self.retry_after.is_some_and(|at| now >= at);
+        }
+        self.retry_after.is_none_or(|at| now >= at)
+    }
+
+    pub fn next_retry_wait(&self, now: Instant) -> Option<Duration> {
+        self.retry_after.map(|at| at.saturating_duration_since(now))
+    }
+
+    pub fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = if self.is_tripped() {
+            Duration::from_secs(30)
+        } else {
+            // 250 ms, 500 ms, 1 s, 2 s, 4 s, capped at 10 s.
+            let shift = (self.consecutive_failures.saturating_sub(1)).min(6);
+            let ms = (250u64).saturating_mul(1u64 << shift).min(10_000);
+            Duration::from_millis(ms)
+        };
+        self.retry_after = Some(now + delay);
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pt {
@@ -533,14 +651,17 @@ fn has_xy(args: &Value) -> bool {
 }
 
 fn has_segment(args: &Value) -> bool {
-    let (pairs, mut origin) = if let Some(points) = absolute_points(args) {
-        (points, None)
+    let (pairs, mut origin, max_pairs) = if let Some(points) = absolute_points(args) {
+        (points, None, MAX_STROKE_POINTS)
     } else if let Some(moves) = args["moves"].as_array().filter(|_| has_xy(args)) {
-        // Relative moves need at least one nonzero delta.
-        (moves, Some(Pt::new(0.0, 0.0)))
+        // Relative moves need at least one nonzero delta (plus origin counts as 1 point).
+        (moves, Some(Pt::new(0.0, 0.0)), MAX_STROKE_POINTS.saturating_sub(1))
     } else {
         return false;
     };
+    if pairs.len() > max_pairs {
+        return false;
+    }
     let mut moved = false;
     for pair in pairs {
         let Some(p) = point(&pair[0], &pair[1]) else {
@@ -556,6 +677,16 @@ fn has_rect(args: &Value) -> bool {
 }
 
 impl RawDrawEvent {
+    /// Conservative global footprint including curves, shadow, stroke and labels.
+    /// A glass card can be repositioned anywhere by DirectWrite layout.
+    pub fn protected_bounds(&self) -> Option<RectF> {
+        let region = self.region?.map(|v| v as f32);
+        let mut board = DrawBoard::new(region);
+        board.apply(self);
+        let item = board.items.first()?;
+        Some(item.protected_bounds(region))
+    }
+
     /// The desktop pipe always supplies a capture surface. Only the standalone
     /// renderer may use a default canvas. A clear has no projection to validate.
     pub fn from_desktop(v: &Value) -> Result<Self, String> {
@@ -633,6 +764,7 @@ impl RawDrawEvent {
     /// Convert a wire `ink.draw` event into a local [`RawDrawEvent`], supporting
     /// `coord_space = "norm_1000"` (`ink.norm1000` capability) by mapping `0..1000`
     /// directly onto the target monitor's physical geometry `region`.
+    #[cfg(feature = "client-core")]
     pub fn from_ink_draw(
         ink: &freefall_client_core::protocol::InkDraw,
         region: [f64; 4],
@@ -700,6 +832,23 @@ pub struct DrawItem {
 }
 
 impl DrawItem {
+    pub fn protected_bounds(&self, region: [f32; 4]) -> RectF {
+        let mut rect = self.rect;
+        if matches!(self.shape.as_str(), "answer" | "card") {
+            rect = RectF::new(0., 0., region[2], region[3]);
+        } else {
+            let mut margin = self.stroke_width.max(24.0) * 2.;
+            if matches!(self.shape.as_str(), "arrow" | "stroke" | "pen" | "marker") {
+                margin += rect.w.hypot(rect.h) * 0.5;
+            }
+            if self.label.is_some() || self.text.is_some() {
+                margin += 400.;
+            }
+            rect = rect.inset_by(-margin, -margin);
+        }
+        rect.offset_by(region[0], region[1])
+    }
+
     pub fn is_ink_or_stroke(&self) -> bool {
         matches!(self.shape.as_str(), "pen" | "marker" | "stroke")
     }
@@ -892,9 +1041,9 @@ impl DrawBoard {
             let x2 = arg_f32(&ev.args, "x2") * sx;
             let y2 = arg_f32(&ev.args, "y2") * sy;
 
-            // Accept both `pts` (windows_ui.py) and `points` (generic JSON).
+            // Accept both `pts` (windows_ui.py) and `points` (generic JSON), bounded to MAX_STROKE_POINTS.
             if let Some(arr) = absolute_points(&ev.args) {
-                for p in arr {
+                for p in arr.iter().take(MAX_STROKE_POINTS) {
                     if let Some(pair) = p.as_array() {
                         if pair.len() >= 2 {
                             let px = pair[0].as_f64().unwrap_or(0.0) as f32 * sx;
@@ -907,7 +1056,7 @@ impl DrawBoard {
                 let mut cx = x;
                 let mut cy = y;
                 points.push(Pt::new(cx, cy));
-                for m in moves {
+                for m in moves.iter().take(MAX_STROKE_POINTS.saturating_sub(1)) {
                     if let Some(pair) = m.as_array() {
                         if pair.len() >= 2 {
                             cx += pair[0].as_f64().unwrap_or(0.0) as f32 * sx;
@@ -954,10 +1103,11 @@ impl DrawBoard {
         } else {
             DEFAULT_DRAW_TIME_S
         };
+        let life_s = parse_life_s(&ev.args);
         let until_s = if keep {
             f64::INFINITY
         } else {
-            now_s + draw_time_s + DEFAULT_LIFE_S
+            now_s + draw_time_s + life_s
         };
 
         if let Some(ref nm) = name {
@@ -1046,6 +1196,24 @@ fn scale_factors(bounds: RectF, src_w: Option<f64>, src_h: Option<f64>) -> (f32,
     (bounds.w / sw, bounds.h / sh)
 }
 
+fn parse_life_s(args: &Value) -> f64 {
+    if let Some(ms) = args
+        .get("ttl_ms")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return (ms / 1000.0).clamp(MIN_LIFE_S, MAX_LIFE_S);
+    }
+    if let Some(secs) = args
+        .get("life")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return secs.clamp(MIN_LIFE_S, MAX_LIFE_S);
+    }
+    DEFAULT_LIFE_S
+}
+
 fn parse_speed(args: &Value) -> f32 {
     if let Some(s) = args.get("speed") {
         if let Some(n) = s.as_f64() {
@@ -1072,6 +1240,446 @@ fn arg_f32_opt(v: &Value, key: &str) -> Option<f32> {
 
 fn arg_f32(v: &Value, key: &str) -> f32 {
     arg_f32_opt(v, key).unwrap_or(0.0)
+}
+
+/// Parameters for a native DirectComposition pointer / glass-cursor / click-ripple
+/// overlay animation (replaces the legacy `ink` WebView2 window and 8 ms poll thread).
+#[derive(Debug, Clone)]
+pub struct PointerSpec {
+    pub serial: u64,
+    pub region: [f32; 4],
+    pub frame: [f32; 2],
+    pub target_x: f32,
+    pub target_y: f32,
+    pub verb: String,
+    pub live: bool,
+}
+
+/// Snapshot sampled for a single 60 Hz frame of the pointer overlay.
+#[derive(Debug, Clone)]
+pub struct PointerFrame {
+    pub pos: Pt,
+    pub alpha: f32,
+    pub press: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    /// Wake trail points `(pos, alpha_0_to_1)` oldest to newest.
+    pub wake: Vec<(Pt, f32)>,
+    /// Optional click arrival ripple `(center, progress_0_to_1)`.
+    pub ripple: Option<(Pt, f32)>,
+}
+
+const POINTER_WAKE_WINDOW_S: f64 = 0.34;
+const POINTER_EXPIRE_S: f64 = 30.0;
+const POINTER_HOLD_AFTER_ARRIVAL_S: f64 = 0.85;
+const POINTER_RIPPLE_DURATION_S: f64 = 0.42;
+
+#[derive(Debug, Clone)]
+struct ActivePointer {
+    serial: u64,
+    region: [f32; 4],
+    to: Pt,
+    from: Pt,
+    verb: String,
+    live: bool,
+    start_s: f64,
+    duration_s: f64,
+    pixel_tol: f32,
+    live_sample: Option<Pt>,
+    history: Vec<(Pt, f64)>,
+    done: bool,
+    clicked: bool,
+    arrived_s: Option<f64>,
+    clicked_s: Option<f64>,
+}
+
+/// OS-neutral 60 Hz pointer/glass-cursor/ripple state machine owned by the
+/// DirectComposition overlay thread.
+#[derive(Debug, Default, Clone)]
+pub struct PointerState {
+    active: Option<ActivePointer>,
+    last_anchor_global: Option<Pt>,
+}
+
+impl PointerState {
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn region(&self) -> Option<[f32; 4]> {
+        self.active.as_ref().map(|a| a.region)
+    }
+
+    /// True only while an active foreground Drive pointer flight needs live OS
+    /// cursor sampling on the 60 Hz overlay loop (0% CPU when idle).
+    pub fn needs_live_cursor(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.live && !a.done)
+    }
+
+    /// Start a new pointer motion targeting `(target_x, target_y)` in frame coords.
+    pub fn begin(&mut self, spec: PointerSpec, now_s: f64, live_cursor_global: Option<(f32, f32)>) -> bool {
+        let [left, top, w, h] = spec.region;
+        let [fw, fh] = spec.frame;
+        if !(left.is_finite()
+            && top.is_finite()
+            && (1.0..=MAX_SURFACE_DIM).contains(&w)
+            && (1.0..=MAX_SURFACE_DIM).contains(&h)
+            && (1.0..=MAX_SURFACE_DIM).contains(&fw)
+            && (1.0..=MAX_SURFACE_DIM).contains(&fh)
+            && (left + w).is_finite()
+            && (top + h).is_finite())
+        {
+            return false;
+        }
+        let to = Pt::new((spec.target_x + 0.5) * w / fw, (spec.target_y + 0.5) * h / fh);
+        if !(to.x.is_finite() && to.y.is_finite() && to.x >= 0.0 && to.x <= w && to.y >= 0.0 && to.y <= h) {
+            return false;
+        }
+        let live_sample = if spec.live {
+            live_cursor_global.and_then(|(gx, gy)| relative_in_region(gx, gy, spec.region))
+        } else {
+            None
+        };
+        let from = if let Some(p) = live_sample {
+            p
+        } else if let Some(anchor) = self.last_anchor_global {
+            Pt::new(
+                (anchor.x - left).clamp(0.5, (w - 0.5).max(0.5)),
+                (anchor.y - top).clamp(0.5, (h - 0.5).max(0.5)),
+            )
+        } else {
+            Pt::new(w * 0.5, h * 0.5)
+        };
+
+        let dist = (to.x - from.x).hypot(to.y - from.y);
+        let duration_s = if spec.live || dist < 2.0 {
+            0.0
+        } else {
+            ((200.0 + 8.4 * dist.sqrt()) / 1000.0).min(0.508) as f64
+        };
+        let pixel_tol = (w / fw).hypot(h / fh).max(2.0);
+        let prev_history = self
+            .active
+            .as_ref()
+            .filter(|prev| {
+                prev.region == spec.region
+                    && prev
+                        .history
+                        .last()
+                        .is_some_and(|(p, _)| (p.x - from.x).hypot(p.y - from.y) < 3.0)
+            })
+            .map(|prev| prev.history.clone())
+            .unwrap_or_default();
+
+        self.active = Some(ActivePointer {
+            serial: spec.serial,
+            region: spec.region,
+            to,
+            from,
+            verb: spec.verb,
+            live: spec.live,
+            start_s: now_s,
+            duration_s,
+            pixel_tol,
+            live_sample,
+            history: prev_history,
+            done: false,
+            clicked: false,
+            arrived_s: None,
+            clicked_s: None,
+        });
+        true
+    }
+
+    /// Feed a physical OS cursor sample (global screen pixels) during foreground Drive.
+    pub fn update_live_cursor(&mut self, global: Option<(f32, f32)>, now_s: f64) {
+        let Some(act) = self.active.as_mut() else {
+            return;
+        };
+        if !act.live || act.done {
+            return;
+        }
+        match global.and_then(|(gx, gy)| relative_in_region(gx, gy, act.region)) {
+            Some(p) => {
+                act.live_sample = Some(p);
+                push_wake_point(&mut act.history, p, now_s);
+            }
+            None => {
+                act.live_sample = None;
+                act.history.clear();
+            }
+        }
+    }
+
+    /// Conclude an active pointer motion with the command execution receipt.
+    pub fn finish(&mut self, serial: u64, ok: bool, verb: &str, now_s: f64, live_cursor_global: Option<(f32, f32)>) {
+        let Some(act) = self.active.as_mut() else {
+            return;
+        };
+        if act.serial != serial || act.done {
+            return;
+        }
+        if !ok {
+            self.active = None;
+            return;
+        }
+        if act.verb != verb {
+            return;
+        }
+        act.done = true;
+        if act.live {
+            act.live_sample = live_cursor_global.and_then(|(gx, gy)| relative_in_region(gx, gy, act.region));
+            if let Some(p) = act.live_sample {
+                push_wake_point(&mut act.history, p, now_s);
+            }
+        }
+        let landed = if act.live {
+            act.live_sample
+                .is_some_and(|p| (p.x - act.to.x).hypot(p.y - act.to.y) <= act.pixel_tol)
+        } else {
+            true
+        };
+        act.clicked = landed && matches!(verb, "click" | "double");
+        if act.live {
+            act.arrived_s = Some(now_s);
+            if act.clicked {
+                act.clicked_s = Some(now_s);
+            }
+            if let Some(p) = act.live_sample {
+                self.last_anchor_global = Some(Pt::new(act.region[0] + p.x, act.region[1] + p.y));
+            }
+        } else {
+            self.last_anchor_global = Some(Pt::new(act.region[0] + act.to.x, act.region[1] + act.to.y));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.active = None;
+    }
+
+    /// Advance animation state to `now_s` and return the renderable frame if visible.
+    /// Automatically expires stale or completed animations.
+    pub fn sample_at(&mut self, now_s: f64, dpi_scale: f32) -> Option<PointerFrame> {
+        let act = self.active.as_mut()?;
+        if !act.done && now_s - act.start_s > POINTER_EXPIRE_S {
+            self.active = None;
+            return None;
+        }
+
+        let (pos, arrived_now) = if act.live {
+            let p = act.live_sample?;
+            (p, act.done)
+        } else {
+            let t = if act.duration_s > 0.0 {
+                ((now_s - act.start_s) / act.duration_s).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // Cubic ease-out travel for background projection.
+            let ease = (1.0 - (1.0 - t).powi(3)) as f32;
+            let p = Pt::new(
+                act.from.x + (act.to.x - act.from.x) * ease,
+                act.from.y + (act.to.y - act.from.y) * ease,
+            );
+            push_wake_point(&mut act.history, p, now_s);
+            (p, t >= 1.0 && act.done)
+        };
+
+        if arrived_now {
+            let arr = *act.arrived_s.get_or_insert(now_s);
+            if act.clicked {
+                act.clicked_s.get_or_insert(now_s);
+            }
+            if now_s - arr > POINTER_HOLD_AFTER_ARRIVAL_S {
+                self.active = None;
+                return None;
+            }
+        }
+
+        act.history.retain(|(_, t)| now_s - *t <= POINTER_WAKE_WINDOW_S);
+        let alpha = match act.arrived_s {
+            Some(arr) => ((1.0 - (now_s - arr) / POINTER_HOLD_AFTER_ARRIVAL_S).clamp(0.0, 1.0)) as f32,
+            None => 1.0,
+        };
+        if alpha <= 0.005 {
+            self.active = None;
+            return None;
+        }
+
+        let (ripple, press) = if let Some(cs) = act.clicked_s {
+            let rp = ((now_s - cs) / POINTER_RIPPLE_DURATION_S).clamp(0.0, 1.0) as f32;
+            let press = if rp < 0.35 { 1.0 - (rp / 0.35) } else { 0.0 };
+            let ripple = if rp < 1.0 { Some((pos, rp)) } else { None };
+            (ripple, press)
+        } else {
+            (None, 0.0)
+        };
+
+        let wake = act
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, &(pt, ts))| {
+                let age_k = (1.0 - (now_s - ts) / POINTER_WAKE_WINDOW_S).clamp(0.0, 1.0) as f32;
+                let ramp = ((i as f32) / 6.0).min(1.0);
+                (pt, age_k * ramp * alpha)
+            })
+            .collect();
+
+        let k = dpi_scale.max(1.0) * (1.0 - 0.1 * press);
+        let flip_x = pos.x > act.region[2] - 32.0 * k;
+        let flip_y = pos.y > act.region[3] - 41.0 * k;
+
+        Some(PointerFrame {
+            pos,
+            alpha,
+            press,
+            flip_x,
+            flip_y,
+            wake,
+            ripple,
+        })
+    }
+}
+
+fn relative_in_region(gx: f32, gy: f32, region: [f32; 4]) -> Option<Pt> {
+    let [left, top, w, h] = region;
+    if !(w >= 1.0 && h >= 1.0 && gx.is_finite() && gy.is_finite()) {
+        return None;
+    }
+    let rx = gx - left;
+    let ry = gy - top;
+    (rx >= 0.0 && rx < w && ry >= 0.0 && ry < h).then_some(Pt::new(rx, ry))
+}
+
+fn push_wake_point(history: &mut Vec<(Pt, f64)>, p: Pt, now_s: f64) {
+    if history
+        .last()
+        .is_none_or(|(prev, _)| (prev.x - p.x).hypot(prev.y - p.y) >= 1.5)
+    {
+        history.push((p, now_s));
+        if history.len() > 48 {
+            let excess = history.len() - 48;
+            history.drain(0..excess);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn background_pointer_scales_negative_origin_and_pulses_only_after_ack() {
+        let mut st = PointerState::default();
+        assert!(st.begin(
+            PointerSpec {
+                serial: 1,
+                region: [-1280.0, -100.0, 1280.0, 720.0],
+                frame: [640.0, 360.0],
+                target_x: 639.0,
+                target_y: 359.0,
+                verb: "click".into(),
+                live: false,
+            },
+            0.0,
+            None,
+        ));
+        let f0 = st.sample_at(0.0, 1.5).unwrap();
+        assert!((f0.pos.x - 640.0).abs() < 1.0);
+        assert!((f0.pos.y - 360.0).abs() < 1.0);
+        assert!(f0.ripple.is_none());
+
+        let f_end = st.sample_at(0.6, 1.5).unwrap();
+        assert!((f_end.pos.x - 1279.0).abs() < 0.5);
+        assert!((f_end.pos.y - 719.0).abs() < 0.5);
+        assert!(f_end.flip_x && f_end.flip_y);
+        assert!(f_end.ripple.is_none(), "no ripple before receipt");
+
+        st.finish(1, true, "click", 0.62, None);
+        let f_ack = st.sample_at(0.64, 1.5).unwrap();
+        assert!(f_ack.ripple.is_some());
+        assert!(st.sample_at(2.0, 1.5).is_none(), "fades out after arrival hold");
+    }
+
+    #[test]
+    fn foreground_drive_tracks_os_samples_and_refuses_off_target_ripple() {
+        let mut st = PointerState::default();
+        let region = [0.0, 0.0, 1280.0, 720.0];
+        assert!(st.begin(
+            PointerSpec {
+                serial: 5,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 500.0,
+                target_y: 20.0,
+                verb: "click".into(),
+                live: true,
+            },
+            1.0,
+            Some((1.0, 15.0)),
+        ));
+        // Does not move speculatively before Windows cursor moves.
+        let f1 = st.sample_at(1.35, 1.0).unwrap();
+        assert!((f1.pos.x - 1.0).abs() < 0.1 && (f1.pos.y - 15.0).abs() < 0.1);
+
+        // Moves when OS cursor samples arrive.
+        st.update_live_cursor(Some((1001.0, 41.0)), 1.40);
+        st.finish(5, true, "click", 1.42, Some((1001.0, 41.0)));
+        let landed = st.sample_at(1.44, 1.0).unwrap();
+        assert!(landed.ripple.is_some());
+
+        // Off-target final sample does not draw a success ripple.
+        assert!(st.begin(
+            PointerSpec {
+                serial: 6,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 190.0,
+                target_y: 12.0,
+                verb: "click".into(),
+                live: true,
+            },
+            3.0,
+            Some((10.0, 48.0)),
+        ));
+        st.finish(6, true, "click", 3.05, Some((10.0, 48.0)));
+        let off = st.sample_at(3.06, 1.0).unwrap();
+        assert!(off.ripple.is_none());
+
+        // Failed command immediately clears indicator.
+        assert!(st.begin(
+            PointerSpec {
+                serial: 7,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 100.0,
+                target_y: 100.0,
+                verb: "click".into(),
+                live: true,
+            },
+            5.0,
+            Some((200.0, 200.0)),
+        ));
+        st.finish(7, false, "click", 5.05, Some((200.0, 200.0)));
+        assert!(!st.is_active());
+
+        // Stale active flight expires after 30 s.
+        assert!(st.begin(
+            PointerSpec {
+                serial: 8,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 150.0,
+                target_y: 100.0,
+                verb: "click".into(),
+                live: true,
+            },
+            10.0,
+            Some((10.0, 10.0)),
+        ));
+        assert!(st.sample_at(41.0, 1.0).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1275,6 +1883,7 @@ mod tests {
         assert!(board.items.is_empty());
     }
 
+    #[cfg(feature = "client-core")]
     #[test]
     fn norm1000_maps_directly_to_monitor_physical_pixels() {
         let ink = freefall_client_core::protocol::InkDraw {
@@ -1301,5 +1910,163 @@ mod tests {
         assert!((r.y - (720.0 - 0.72)).abs() < 0.05);
         assert!((r.w - 1280.0).abs() < 0.05);
         assert!((r.h - 360.0).abs() < 0.05);
+        // ttl_ms = 4000 -> 4.0 s life honored instead of DEFAULT_LIFE_S (6.0 s).
+        assert!((board.items[0].until_s - (1.0 + DEFAULT_DRAW_TIME_S + 4.0)).abs() < 1e-6);
     }
+
+    #[test]
+    fn apply_at_honors_and_clamps_ttl_ms_and_caps_stroke_points() {
+        let mut board = DrawBoard::new([0.0, 0.0, 1920.0, 1080.0]);
+        let ev_short = RawDrawEvent::from_value(&json!({
+            "shape": "box",
+            "args": {"x": 10, "y": 10, "w": 50, "h": 50, "ttl_ms": 50}
+        }))
+        .unwrap();
+        board.apply_at(&ev_short, 2.0);
+        assert!((board.items[0].until_s - (2.0 + DEFAULT_DRAW_TIME_S + MIN_LIFE_S)).abs() < 1e-6);
+
+        let ev_long = RawDrawEvent::from_value(&json!({
+            "shape": "box",
+            "args": {"x": 10, "y": 10, "w": 50, "h": 50, "ttl_ms": 999_999}
+        }))
+        .unwrap();
+        board.apply_at(&ev_long, 2.0);
+        assert!((board.items[1].until_s - (2.0 + DEFAULT_DRAW_TIME_S + MAX_LIFE_S)).abs() < 1e-6);
+
+        // Excess pts (> 2048) rejected by from_value and capped defensively in apply_at.
+        let too_many_pts: Vec<Value> = (0..=(MAX_STROKE_POINTS + 10)).map(|i| json!([i, i])).collect();
+        assert!(RawDrawEvent::from_value(&json!({"shape": "stroke", "args": {"pts": too_many_pts}})).is_err());
+        let direct = RawDrawEvent {
+            event: None,
+            id: None,
+            shape: "stroke".into(),
+            args: json!({"pts": too_many_pts}),
+            region: None,
+            width: None,
+            height: None,
+        };
+        board.apply_at(&direct, 0.0);
+        assert_eq!(board.items.last().unwrap().points.len(), MAX_STROKE_POINTS);
+
+        // Excess moves (>= 2048 -> 2049 points with origin) rejected by from_value and capped in apply_at.
+        let too_many_moves: Vec<Value> = (0..MAX_STROKE_POINTS).map(|_| json!([1, 0])).collect();
+        assert!(
+            RawDrawEvent::from_value(&json!({"shape": "pen", "args": {"x": 0, "y": 0, "moves": too_many_moves}}))
+                .is_err()
+        );
+        let direct_moves = RawDrawEvent {
+            event: None,
+            id: None,
+            shape: "pen".into(),
+            args: json!({"x": 0, "y": 0, "moves": too_many_moves}),
+            region: None,
+            width: None,
+            height: None,
+        };
+        board.apply_at(&direct_moves, 0.0);
+        assert_eq!(board.items.last().unwrap().points.len(), MAX_STROKE_POINTS);
+    }
+
+    #[test]
+    fn pointer_state_rejects_oversized_or_non_finite_regions() {
+        let mut st = PointerState::default();
+        for bad_region in [
+            [0.0, 0.0, 32769.0, 1080.0],
+            [0.0, 0.0, 1920.0, 32769.0],
+            [0.0, 0.0, 0.0, 1080.0],
+            [f32::NAN, 0.0, 1920.0, 1080.0],
+            [0.0, f32::INFINITY, 1920.0, 1080.0],
+        ] {
+            assert!(
+                !st.begin(
+                    PointerSpec {
+                        serial: 1,
+                        region: bad_region,
+                        frame: [1280.0, 720.0],
+                        target_x: 100.0,
+                        target_y: 100.0,
+                        verb: "click".into(),
+                        live: false,
+                    },
+                    0.0,
+                    None,
+                ),
+                "expected invalid region {bad_region:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_indicator_is_always_nonzero_and_registers_globally() {
+        let a = allocate_overlay_indicator();
+        let b = allocate_overlay_indicator();
+        assert_ne!(a.get(), 0);
+        assert_ne!(b.get(), 0);
+        assert_ne!(a, b);
+
+        // Requesting 0 automatically allocates a valid non-zero tag.
+        let resolved_zero = resolve_overlay_indicator(0);
+        assert_ne!(resolved_zero.get(), 0);
+        let explicit = NonZeroIsize::new(4242).unwrap();
+        assert_eq!(resolve_overlay_indicator(4242), explicit);
+
+        register_active_overlay_indicator(explicit);
+        assert_eq!(active_overlay_indicator(), Some(explicit));
+    }
+
+    #[test]
+    fn overlay_backoff_steps_up_trips_breaker_and_resets_on_recovery() {
+        let t0 = Instant::now();
+        let mut backoff = OverlayBackoff::default();
+        assert!(backoff.can_attempt(t0));
+        assert!(!backoff.is_tripped());
+
+        // Step 1: 250 ms cooldown.
+        backoff.record_failure(t0);
+        assert_eq!(backoff.consecutive_failures(), 1);
+        assert!(!backoff.can_attempt(t0 + Duration::from_millis(100)));
+        assert!(backoff.can_attempt(t0 + Duration::from_millis(260)));
+
+        // Step 2: 500 ms cooldown.
+        let t1 = t0 + Duration::from_millis(260);
+        backoff.record_failure(t1);
+        assert!(!backoff.can_attempt(t1 + Duration::from_millis(400)));
+        assert!(backoff.can_attempt(t1 + Duration::from_millis(510)));
+
+        // Trip breaker at 6 consecutive failures -> 30 s cooldown.
+        let mut t = t1;
+        for _ in 0..4 {
+            t += Duration::from_secs(11);
+            backoff.record_failure(t);
+        }
+        assert!(backoff.is_tripped());
+        assert!(!backoff.can_attempt(t + Duration::from_secs(15)));
+        assert!(backoff.can_attempt(t + Duration::from_secs(31)));
+
+        // Reset clears failures and allows immediate retry.
+        backoff.reset();
+        assert!(!backoff.is_tripped());
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert!(backoff.can_attempt(t));
+    }
+}
+
+#[test]
+fn protected_footprint_and_board_limits_use_projected_pixels() {
+    let mut board = DrawBoard::default();
+    for i in 0..48 {
+        let ev = RawDrawEvent::from_desktop(&serde_json::json!({
+            "shape":"box","args":{"x":100,"y":100,"w":20,"h":30,"keep":i<16},
+            "region":[-1600,0,1600,1200],"width":800,"height":600
+        }))
+        .unwrap();
+        let bounds = ev.protected_bounds().unwrap();
+        assert!(bounds.intersects(RectF::new(-1395., 205., 10., 10.)));
+        assert!(!bounds.intersects(RectF::new(100., 100., 10., 10.)));
+        board.apply(&ev);
+        assert!(board.items.len() <= MAX_ON_SCREEN);
+        assert!(board.items.iter().filter(|v| v.keep).count() <= MAX_KEPT);
+    }
+    assert_eq!(board.items.len(), 24);
+    assert_eq!(board.items.iter().filter(|v| v.keep).count(), 8);
 }

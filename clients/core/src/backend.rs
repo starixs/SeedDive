@@ -102,6 +102,10 @@ pub trait Capture {
     fn commit_sent_frame(&mut self) {}
     /// Reset any local change-detection baseline (e.g. on scope/layout reset).
     fn reset_sampling(&mut self) {}
+    /// Close active OS screen-capture streams (e.g. Windows WGC sessions so
+    /// the OS yellow capture border disappears immediately when a run stops
+    /// or goes idle), while keeping the backend reusable for future runs.
+    fn stop_capture(&mut self) {}
     /// True when this backend produces privacy-masked `32x32` RGB tile grids
     /// (`vision.tile_grid` capability).
     fn supports_tile_grid(&self) -> bool {
@@ -114,6 +118,14 @@ pub trait Capture {
     /// Associate the most recently grabbed uncompressed frame with wire `seq`
     /// so Gate 3 can run `<0.5 ms` local `64x64` ROI mutation checks before clicks.
     fn record_sent_frame(&mut self, _seq: u32) {}
+
+    /// Local-only window, focus and pixel evidence. Never serialized.
+    fn review_stamp(&mut self, _display: u32, _point: Option<(i32, i32)>) -> Option<Vec<u8>> {
+        None
+    }
+    fn copy_region(&mut self, _seq: u32, _rect: [u32; 4]) -> Result<(), String> {
+        Err("clipboard_unavailable".into())
+    }
     /// Gate 3 (`<0.5 ms`): compare a `64x64` (`radius`) patch around `(x, y)` in
     /// frame pixels between `source_seq` and the latest live captured frame.
     fn check_roi_mutated(&mut self, _source_seq: u32, _x: i32, _y: i32, _radius: u32) -> bool {
@@ -258,6 +270,11 @@ pub trait Input {
         Err("stale_target".into())
     }
 
+    /// Can activate an installed display name and recheck its foreground window.
+    fn supports_open_app(&self) -> bool {
+        false
+    }
+
     /// Only called for an owner-authorized full-display Drive session.
     /// Success requires a verified foreground window, never just a launch receipt.
     fn open_app(&mut self, _name: &str) -> Result<(), String> {
@@ -313,6 +330,29 @@ pub trait Input {
 
 /// Optional client-side screen annotation overlay (`ink.draw` / `ink.norm1000`).
 pub trait Overlay {
+    /// Dismiss the newest annotation, returning its optional model-assigned name.
+    fn dismiss_latest(&mut self) -> Option<Vec<String>> {
+        None
+    }
+    fn supports_draw(&self) -> bool {
+        false
+    }
+    fn check_area(
+        &mut self,
+        _shape: &str,
+        _args: &serde_json::Value,
+        _mapping: crate::plan::Mapping,
+    ) -> Result<(), String> {
+        Err("drawing_unavailable".into())
+    }
+    fn annotate(
+        &mut self,
+        _shape: &str,
+        _args: serde_json::Value,
+        _mapping: crate::plan::Mapping,
+    ) -> Result<(), String> {
+        Err("drawing_unavailable".into())
+    }
     /// Advertise `"ink.norm1000"` in `session.create` when the overlay maps
     /// `0..1000` normalized coordinates directly against physical display geometry.
     fn supports_norm1000(&self) -> bool {
@@ -324,6 +364,28 @@ pub trait Overlay {
     /// Render one validated annotation (`region` is `[x, y, w, h]` in display pixels,
     /// `frame` is `[w, h]` of the source screenshot if known).
     fn draw(&mut self, ink: &InkDraw, region: [f64; 4], frame: Option<[u32; 2]>);
+    /// Begin a native pointer / glass-cursor / click-dot motion animation
+    /// targeting `(x, y)` in `frame` coordinates mapped onto physical `region`.
+    /// When `live` is true (foreground Drive), the overlay tracks real OS cursor
+    /// motion rather than animating speculatively.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_pointer(
+        &mut self,
+        _serial: u64,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+        _x: f64,
+        _y: f64,
+        _verb: &str,
+        _live: bool,
+    ) {
+    }
+    /// Conclude an active pointer motion animation; displays a click arrival
+    /// ripple only when `ok` is true for click/double verbs and the landing check
+    /// passes.
+    fn finish_pointer(&mut self, _serial: u64, _ok: bool, _verb: &str) {}
+    /// Clear any active pointer indicator without waiting for fade-out.
+    fn clear_pointer(&mut self) {}
     /// Clear all active annotations (e.g. on interrupt or `shape == "clear"`).
     fn clear(&mut self);
 }

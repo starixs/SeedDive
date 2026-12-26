@@ -398,8 +398,11 @@ def test_cli_drains_voice_request_before_closing_the_http_pool(monkeypatch, tmp_
     # The CLI can exit with speech-to-text still in flight. Use an empty
     # utterance to exercise that exit path without touching a screen or mic.
     mock = httpx.AsyncClient(transport=httpx.MockTransport(wait_for_audio))
+    from freefall.act.quartz import RecordingBackend
+
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: mock)
     monkeypatch.setattr(cli, "_voice_start", start_voice)
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *a: SimpleNamespace(name="fake"))
     monkeypatch.setattr("freefall.capture.displays.pick_display", lambda *_: DisplayGeometry(1, 0, 0, 320, 200, 1))
     monkeypatch.setattr("freefall.capture.capturer.Capturer.start", lambda self: None)

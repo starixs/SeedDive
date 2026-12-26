@@ -178,3 +178,67 @@ def test_an_instant_command_does_nothing_and_names_a_hold_that_lasts():
             assert not s.acted
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "during_recovery, expected",
+    [
+        (None, "waiting for a fresh frame after capture resumed"),
+        (NO_ACCESS, NO_ACCESS),
+        (HELD, HELD),
+        ("frame held: private-focus-marker", "screen sharing is paused"),
+    ],
+)
+def test_recovery_timeout_reports_the_current_hold_without_echoing_focus_details(during_recovery, expected):
+    from test_brain import make
+
+    brain, provider, backend, _ = make("click 10 10\n")
+    changes = iter([(HELD, 1.0), None])
+    current = None
+    brain.frames_held = lambda: next(changes, current)
+
+    async def timeout(predicate, timeout, poll):
+        nonlocal current
+        assert not predicate(brain.ring.newest())
+        current = (during_recovery, 2.0) if during_recovery else None
+        return None
+
+    brain.frame_ready = lambda frame: False
+    brain.ring.wait_for = timeout
+    assert asyncio.run(brain._wait_frames()) == expected
+    assert not provider.calls and not backend.posted
+
+
+def test_unknown_hold_does_not_echo_client_text():
+    from test_brain import make
+
+    brain, provider, backend, _ = make("", frames_held_max_s=0)
+    messages = []
+    brain.print = messages.append
+    brain.frames_held = lambda: ("private-focus-marker", 0.0)
+    assert asyncio.run(brain._wait_frames()) == "screen sharing is paused"
+    assert "private-focus-marker" not in " ".join(messages)
+    assert not provider.calls and not backend.posted
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+def test_user_stop_during_a_screen_hold_keeps_the_stop_reason(recovering):
+    from test_brain import make
+
+    brain, provider, backend, _ = make("click 10 10\n")
+
+    async def stop_during_recovery(*args, **kwargs):
+        brain.killswitch.trigger("user stop")
+
+    def held():
+        if recovering:
+            brain.frames_held = lambda: None
+            brain.ring.wait_for = stop_during_recovery
+        else:
+            brain.killswitch.trigger("user stop")
+        return HELD, 1.0
+
+    brain.frames_held = held
+    result = asyncio.run(brain.run("Read the page"))
+    assert result.status == "stopped" and result.summary == "user stop"
+    assert not result.error and not provider.calls and not backend.posted

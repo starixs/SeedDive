@@ -670,3 +670,154 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     #expect(ossText.contains { $0.contains("SenseVoice") })
     #expect(ossText.contains { $0.contains(tr("本机 Whisper", "local Whisper")) })
 }
+
+@MainActor
+@Test func activationFunnelDeduplicatesPerAccountAndRetriesAfterFailure() {
+    let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-funnel")
+    defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-funnel") }
+    state.raixisStatus = .signedIn(.init(email: "alice@example.com", displayName: "Alice", credits: 30))
+
+    var calls: [[String]] = []
+    var shouldFail = true
+    state.runRaixisCLI = { args, _, done in
+        calls.append(args)
+        done(shouldFail ? 3 : 0, Data(), Data(), false)
+        return {}
+    }
+
+    // Transient failure must not permanently mark stage reported.
+    state.reportActivationFunnel("permissions_granted")
+    #expect(calls == [["funnel", "permissions_granted", "--json"]])
+
+    shouldFail = false
+    state.reportActivationFunnel("permissions_granted")
+    state.reportActivationFunnel("permissions_granted")  // deduplicated after success
+    #expect(calls == [
+        ["funnel", "permissions_granted", "--json"],
+        ["funnel", "permissions_granted", "--json"],
+    ])
+
+    state.reportActivationFunnel("share_selected", mode: "background")
+    #expect(calls.last == ["funnel", "share_selected", "--mode", "background", "--json"])
+}
+
+@MainActor
+@Test func starterCardsTaskCompletionMemoryAccuracyAndAccountRefresh() {
+    let suite = "com.starixs.StarDive.raixis-stage2-stage3"
+    let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("stardive-mem-\(UUID().uuidString)")
+    defer {
+        try? FileManager.default.removeItem(at: scratch)
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
+    let store = UserDefaults(suiteName: suite)!
+    store.removePersistentDomain(forName: suite)
+    store.set(RaixisAccount.providerName, forKey: "provider")
+    let mem = MemoryStore(directory: scratch)
+    let state = AppState(store: store, memory: mem)
+    state.keyIsSaved = { _ in false }
+    state.applyBrainSettings = {}
+    state.onboarded = true
+    state.status = .connected
+    // Legacy accounts (no onboarding unlock plan and no timed credits) must never see starter cards.
+    state.raixisStatus = .signedIn(.init(email: "legacy@example.com", displayName: "Legacy", credits: 100))
+    #expect(!state.showsStarterCards)
+
+    // New user who already made >=3 valid calls elsewhere also does not see starter cards.
+    state.raixisStatus = .signedIn(.init(
+        email: "active@example.com",
+        displayName: "ActiveNew",
+        credits: 50,
+        timedCredits: 20,
+        onboardingUnlock: .init(
+            status: "active",
+            totalUnlockable: 70,
+            unlockedCredits: 20,
+            remainingCredits: 50,
+            unlockedStage: 1,
+            totalStages: 4,
+            activeDays: 1,
+            totalValidCalls: 3,
+            nextStage: 2,
+            nextRewardCredits: 15
+        )
+    ))
+    #expect(!state.showsStarterCards)
+
+    state.raixisStatus = .signedIn(.init(
+        email: "new@example.com",
+        displayName: "NewUser",
+        credits: 30,
+        timedCredits: 30,
+        onboardingUnlock: .init(
+            status: "active",
+            totalUnlockable: 70,
+            unlockedCredits: 0,
+            remainingCredits: 70,
+            unlockedStage: 0,
+            totalStages: 4,
+            activeDays: 0,
+            totalValidCalls: 0,
+            nextStage: 1,
+            nextRewardCredits: 20
+        )
+    ))
+
+    var cliCalls: [[String]] = []
+    state.runRaixisCLI = { args, _, done in
+        cliCalls.append(args)
+        if args.first == "whoami" {
+            done(0, Data(#"{"ok":true,"authenticated":true,"email":"new@example.com","credits":50,"timed_credits":30}"#.utf8), Data(), false)
+        } else {
+            done(0, Data(#"{"ok":true,"stage":"first_command_sent","recorded":true}"#.utf8), Data(), false)
+        }
+        return {}
+    }
+
+    // Starter row shows on Day 1 for Raixis and expands island height cleanly.
+    #expect(state.showsStarterCards)
+    let island = IslandSession(state: state)
+    island.send(.edit)
+    #expect(island.phase == .typing)
+    #expect(island.showsStarterRow)
+    let expandedSize = island.size
+    #expect(expandedSize.width >= 468)
+    #expect(expandedSize.height >= IslandPhase.listening.size.height + 38)
+
+    // Active and stopped user tasks must NOT be saved to memory or trigger credit refresh.
+    state.taskUpdated(TaskUpdated(taskID: "t1", state: "active", title: "记住：不要存未完成偏好", origin: "user"))
+    #expect(mem.contents.isEmpty)
+    state.taskUpdated(TaskUpdated(taskID: "t1", state: "stopped", title: "记住：不要存未完成偏好", origin: "user"))
+    #expect(mem.contents.isEmpty)
+    #expect(state.completedUserTaskCount == 0)
+    #expect(!cliCalls.contains { $0.first == "whoami" })
+
+    // Completed user task IS saved to memory and triggers silent credit refresh.
+    state.taskUpdated(TaskUpdated(taskID: "t2", state: "done", title: "记住：默认用中文总结", origin: "user"))
+    #expect(mem.contents.tasks.map(\.text) == ["记住：默认用中文总结"])
+    #expect(mem.contents.preferences.map(\.text) == ["默认用中文总结"])
+    #expect(state.completedUserTaskCount == 1)
+    #expect(cliCalls.contains { $0 == ["whoami", "--json"] })
+
+    // Editing a preference in place updates MemoryStore cleanly.
+    let prefID = mem.contents.preferences.first!.id
+    #expect(state.updateMemoryPreference(id: prefID, text: "默认用三点总结"))
+    #expect(mem.contents.preferences.map(\.text) == ["默认用三点总结"])
+
+    // Dismissing starter cards shrinks the island back cleanly.
+    state.dismissStarterCards()
+    #expect(!state.showsStarterCards)
+    #expect(!island.showsStarterRow)
+    #expect(island.size.height < expandedSize.height)
+
+    // RaixisSignInCard renders timed credits & unlock progress card cleanly.
+    let host = NSHostingView(
+        rootView: RaixisSignInCard(state: state)
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.onboardingStatic, true)
+            .frame(width: 600, height: 320)
+    )
+    host.frame = CGRect(x: 0, y: 0, width: 600, height: 320)
+    host.layoutSubtreeIfNeeded()
+    let texts = collectAccessibilityText(host)
+    #expect(texts.contains { $0.contains("30") })
+}

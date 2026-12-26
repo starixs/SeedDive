@@ -25,6 +25,7 @@ UploadPolicy = Literal["strict_zero_upload", "speculative_lock"]
 Status = Literal["idle", "collecting", "verifying", "verified", "rejected", "fast_stop", "disabled"]
 Decision = Literal["pending", "verified", "cancel_to_closed", "fast_stop", "disabled"]
 _MAX_VERIFY_BYTES = 8 * RATE * 2  # Keep up to 8s post-onset speech so 4–6s borderline utterances verify intact.
+_MAX_PREROLL_BYTES = round(0.16 * RATE) * 2  # Keep soft onsets without counting them as voiced.
 _MAX_INTERWORD_SILENCE_BYTES = round(0.4 * RATE) * 2  # Preserve natural micro-pauses, exclude trailing EOU silence.
 
 
@@ -50,34 +51,36 @@ class SpeakerExecutionLock:
         *,
         encoder: SpeakerEncoder | None = None,
         verify_window_s: float = 1.0,
-        min_final_voiced_s: float = 0.45,
+        min_final_voiced_s: float = 0.30,
         threshold: float | None = None,
         defer_floor: float | None = None,
         upload_policy: UploadPolicy = "strict_zero_upload",
     ):
         eff_threshold = default_threshold() if threshold is None else float(threshold)
-        eff_defer_floor = min(0.30, eff_threshold) if defer_floor is None else float(defer_floor)
+        eff_defer_floor = min(0.28, eff_threshold) if defer_floor is None else float(defer_floor)
         if not 0.85 <= verify_window_s <= 1 or not 0 < eff_threshold <= 1:
             raise ValueError("Invalid speaker verification settings")
-        if not 0.30 <= min_final_voiced_s <= verify_window_s or not 0 <= eff_defer_floor <= eff_threshold:
+        if not 0.25 <= min_final_voiced_s <= verify_window_s or not 0 <= eff_defer_floor <= eff_threshold:
             raise ValueError("Invalid speaker verification settings")
         if upload_policy not in ("strict_zero_upload", "speculative_lock"):
             raise ValueError("Unknown upload policy")
         if profile is not None and (profile.model_sha256 != MODEL_SHA256 or not profile.valid()):
             raise ValueError("Invalid speaker profile")
         self._profile = profile
+        self._profile_stamp = self._vector_stamp() if profile else None
         self._encoder = encoder or SpeakerEncoder()
         self._window = round(verify_window_s * RATE) * 2
         self._min_final_s = float(min_final_voiced_s)
         self._min_final_bytes = round(min_final_voiced_s * RATE) * 2
         self._threshold = eff_threshold
         self._defer_floor = eff_defer_floor
+        # Never lower a configured threshold past 0.38, or discount an already lower override.
+        self._short_threshold = min(eff_threshold, max(0.38, eff_defer_floor, eff_threshold - 0.05))
         self._policy = upload_policy
         self._serial = asyncio.Lock()
         self._speech = bytearray()
-        self._trailing_silence = bytearray()
+        self._unvoiced = bytearray()
         self._voiced_bytes = 0
-        self._onset_seen = False
         self._mid_checked = False
         self._inflight_done: asyncio.Event | None = None
         self._pending = bytearray()
@@ -95,9 +98,8 @@ class SpeakerExecutionLock:
 
     def _clear(self):
         self._speech.clear()
-        self._trailing_silence.clear()
+        self._unvoiced.clear()
         self._voiced_bytes = 0
-        self._onset_seen = False
         self._mid_checked = False
         if self._inflight_done is not None:
             self._inflight_done.set()
@@ -119,8 +121,14 @@ class SpeakerExecutionLock:
     def _matches(self, epoch, utterance_id):
         return self.state.epoch == epoch and self.state.utterance_id == utterance_id
 
+    def _vector_stamp(self):
+        # Record fields are frozen, but the store zeroes the array in place on revocation.
+        # Keep no second copy of the template, including in permits copied at endpointing.
+        vector = self._profile.vector
+        return vector.shape, vector.dtype, hash(vector.tobytes())
+
     def _valid(self):
-        return self._profile is None or self._profile.valid()
+        return self._profile is None or self._vector_stamp() == self._profile_stamp
 
     def can_dispatch_action(self, epoch, utterance_id) -> bool:
         return self._valid() and (
@@ -157,25 +165,49 @@ class SpeakerExecutionLock:
         )
         return "cancel_to_closed"
 
+    def too_short(self, epoch, utterance_id) -> bool:
+        return (
+            self._matches(epoch, utterance_id)
+            and self.state.status == "collecting"
+            and self._voiced_bytes < self._min_final_bytes
+        )
+
+    def can_fast_stop(self, epoch, utterance_id, *, duration_s: float) -> bool:
+        return (
+            self._matches(epoch, utterance_id)
+            and self.state.status in ("collecting", "verifying")
+            and 0 < duration_s < 0.8
+        )
+
     def check_fast_stop(self, epoch, utterance_id, transcript: str, *, duration_s: float) -> Decision:
         if self.state.status == "disabled":
             return "disabled"
         if not self._matches(epoch, utterance_id):
             return "cancel_to_closed"
-        if (
-            self.state.status in ("collecting", "verifying")
-            and 0 < duration_s < 0.8
-            and (is_stop(transcript) or is_abort_phrase(transcript))
+        if self.can_fast_stop(epoch, utterance_id, duration_s=duration_s) and (
+            is_stop(transcript) or is_abort_phrase(transcript)
         ):
             self._clear()
             self._state = replace(self.state, status="fast_stop", reason="local_stop")
             return "fast_stop"
         return "pending"
 
-    async def _run_verify(self, audio: bytes, *, final: bool, minimum_s: float) -> Decision:
+    def _start_verify(self, *, final: bool, minimum_s: float):
+        # Publish the ticket before scheduling extraction so even a queued final frame joins it.
         self._state = ticket = replace(self.state, status="verifying")
-        done = asyncio.Event()
-        self._inflight_done = done
+        self._inflight_done = done = asyncio.Event()
+        return self._run_verify(
+            ticket,
+            done,
+            bytes(self._speech),
+            voiced_bytes=self._voiced_bytes,
+            final=final,
+            minimum_s=minimum_s,
+        )
+
+    async def _run_verify(
+        self, ticket, done, audio: bytes, *, voiced_bytes: int, final: bool, minimum_s: float
+    ) -> Decision:
         t0 = time.perf_counter()
 
         # The worker owns the serial lock until native inference actually ends.
@@ -184,6 +216,13 @@ class SpeakerExecutionLock:
                 if self.state is not ticket:
                     return None
                 try:
+                    if isinstance(self._encoder, SpeakerEncoder):
+                        return await asyncio.to_thread(
+                            self._encoder.extract_16k,
+                            audio,
+                            minimum_s=minimum_s,
+                            allow_untrimmed_short=final,
+                        )
                     return await asyncio.to_thread(self._encoder.extract_16k, audio, minimum_s=minimum_s)
                 except Exception:
                     if self.state is ticket:
@@ -229,9 +268,10 @@ class SpeakerExecutionLock:
                 score = cosine_similarity(self._profile.vector, vector)
             except ValueError:
                 return self._reject("invalid_embedding")
-            if score >= self._threshold:
+            short_final = final and voiced_bytes < RATE * 2
+            if score >= (self._short_threshold if short_final else self._threshold):
                 self._speech.clear()
-                self._trailing_silence.clear()
+                self._unvoiced.clear()
                 self._state = replace(ticket, status="verified", verified=True, similarity=score, reason="")
                 _log.info(
                     "speaker_lock_verified session_id=%s epoch=%d utterance_id=%s final=%s similarity=%.3f dur_ms=%.1f",
@@ -262,9 +302,11 @@ class SpeakerExecutionLock:
             if self._inflight_done is done:
                 self._inflight_done = None
 
-    async def feed_16k(self, epoch, utterance_id, pcm16: bytes, *, voiced: bool, final=False) -> Decision:
-        """Call once per frame with the local VAD verdict. Sample can_upload BEFORE feeding.
-        On verification drain take_buffered_audio once, then forward live frames normally.
+    async def feed_16k(
+        self, epoch, utterance_id, pcm16: bytes, *, voiced: bool, final=False, background=False
+    ) -> Decision | asyncio.Task[Decision]:
+        """Feed each frame in order. In background mode only the first extraction returns a task.
+        Final verification joins it. Drain take_buffered_audio once before forwarding live frames.
         """
         if self.state.status == "disabled" and self._valid():
             return "disabled"
@@ -284,18 +326,17 @@ class SpeakerExecutionLock:
             self._pending.extend(pcm16)
         if pcm16:
             if voiced:
-                if self._onset_seen and self._trailing_silence:
-                    self._speech.extend(self._trailing_silence)
-                    self._trailing_silence.clear()
-                self._onset_seen = True
+                if self._unvoiced:
+                    self._speech.extend(self._unvoiced)
+                    self._unvoiced.clear()
                 self._voiced_bytes += len(pcm16)
                 self._speech.extend(pcm16)
                 if len(self._speech) > _MAX_VERIFY_BYTES:
                     del self._speech[: len(self._speech) - _MAX_VERIFY_BYTES]
-            elif self._onset_seen:
-                self._trailing_silence.extend(pcm16)
-                if len(self._trailing_silence) > _MAX_INTERWORD_SILENCE_BYTES:
-                    del self._trailing_silence[: len(self._trailing_silence) - _MAX_INTERWORD_SILENCE_BYTES]
+            else:
+                limit = _MAX_INTERWORD_SILENCE_BYTES if self._voiced_bytes else _MAX_PREROLL_BYTES
+                self._unvoiced.extend(pcm16)
+                del self._unvoiced[:-limit]
 
         while self.state.status == "verifying":
             if not final:
@@ -316,12 +357,13 @@ class SpeakerExecutionLock:
             if self._mid_checked or self._voiced_bytes < self._window:
                 return "pending"
             self._mid_checked = True
-            audio = bytes(self._speech)
             min_s = min(0.85, self._window / (RATE * 2))
-            return await self._run_verify(audio, final=False, minimum_s=min_s)
+            verification = self._start_verify(final=False, minimum_s=min_s)
+            if background:
+                return asyncio.create_task(verification)
+            return await verification
 
-        if self._voiced_bytes < self._min_final_bytes:
+        if self.too_short(epoch, utterance_id):
             return self._reject("too_short")
-        audio = bytes(self._speech)
-        min_s = min(0.40, self._min_final_s)
-        return await self._run_verify(audio, final=True, minimum_s=min_s)
+        min_s = min(0.28, self._min_final_s)
+        return await self._start_verify(final=True, minimum_s=min_s)

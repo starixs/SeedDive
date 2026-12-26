@@ -296,8 +296,8 @@ def test_empty_ab_oscillation_keeps_watchdog_full_screen_then_halts_early(monkey
             assert agent.stats["watchdog_fires"] >= 1
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in txt and "震荡" in txt for txt in adapter.seen_texts)
-            assert adapter.seen_tiers[2] == "cruise"
-            assert agent.stats["auto_inspect_steps"] == 0
+            assert adapter.seen_tiers[2] == "inspect"
+            assert agent.stats["auto_inspect_steps"] == 1
             say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
             assert len(say_msgs) == 1
             assert "停滞" in say_msgs[0]["text"] and "循环" in say_msgs[0]["text"]
@@ -313,20 +313,41 @@ def test_empty_ab_oscillation_keeps_watchdog_full_screen_then_halts_early(monkey
 # ---------------------------------------------------------------------------
 
 
-def test_anti_pseudo_progress_monotonic_scroll_decay_halts_infinite_feed(monkeypatch):
+@pytest.mark.parametrize("moving", [False, True], ids=["repaint", "translated"])
+def test_anti_pseudo_progress_monotonic_scroll_decay_halts_infinite_feed(monkeypatch, moving):
+    from random import Random
+
     brain_host.as_brain_host(monkeypatch, "macos")
 
+    # In the scrolling feed, the same content moves up by 25 px (two
+    # grid rows) per step. The original fixture just repaints the screen.
+    bands = Random(17).sample(range(256), 48)
+
+    def image(step):
+        if not moving:
+            return _distinct_jpeg(step)
+        page = Image.new("RGB", (640, 400))
+        draw = ImageDraw.Draw(page)
+        for i, shade in enumerate(bands[step : step + 16]):
+            draw.rectangle((0, i * 25, 639, i * 25 + 24), fill=(shade,) * 3)
+        out = BytesIO()
+        page.save(out, format="JPEG", quality=80)
+        return out.getvalue()
+
     async def run():
-        # Every scroll produces a brand new distinct screen (simulating infinite feed)
-        ws = _SteppingWS(lambda step, _line: _distinct_jpeg(step))
+        ws = _SteppingWS(lambda step, _line: image(step))
         s = _new_session(ws)
+        if moving:
+            s.media(HEADER.pack(1, 2.0, 2) + image(0))
         adapter = _ScriptedAdapter(["scroll 500 500 0 360\n"] * 25)
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=64, stall_limit=5.0, milestone_interval=0)
         await agent.start()
         try:
             await agent._run_utterance(None, "往下找目标条目", text_input=True)
-            # 6 productive scrolls allowed, then 5 decay steps -> halts at 11 steps (not 25 or 64!)
-            assert 10 <= len(adapter.seen_texts) <= 12
+            # Keep both budgets and the watchdog inspection before pausing.
+            expected = 17 if moving else 11
+            assert len(adapter.seen_texts) == expected
+            assert adapter.seen_tiers[expected - 2] == "inspect"
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in t and "连续滚动" in t for t in adapter.seen_texts)
             say_msgs = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]

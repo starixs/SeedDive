@@ -553,9 +553,9 @@ def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
     finally:
         sys.path.remove(str(root / "scripts"))
 
-    # Mark SPEC as bundled and seed local cache so staging stays completely offline.
+    # Mark SPEC as the only bundled model and seed local cache so staging stays completely offline.
     bundled_model = dataclasses.replace(local_speech.MODELS[SPEC], bundled=True)
-    monkeypatch.setitem(local_speech.MODELS, SPEC, bundled_model)
+    monkeypatch.setattr(local_speech, "MODELS", {SPEC: bundled_model})
     cache = tmp_path / "cache"
     seed = cache / "models" / bundled_model.folder
     seed.mkdir(parents=True)

@@ -185,7 +185,7 @@ def test_inspect_hires_then_cruise_frame_dispatches_without_not_dispatched(verb)
     asyncio.run(run())
 
 
-def test_realtime_key_watchdog_does_not_request_fullscreen_inspect(capsys):
+def test_realtime_key_watchdog_requests_fullscreen_inspect(capsys):
     from test_progress_driven_autonomy import _distinct_jpeg, _new_session, _SteppingWS
 
     async def run():
@@ -198,8 +198,8 @@ def test_realtime_key_watchdog_does_not_request_fullscreen_inspect(capsys):
         try:
             await agent._run_utterance(None, "移动方块", text_input=True)
             assert agent.stats["watchdog_fires"] >= 1
-            assert not any(msg.get("type") == "frame.request" for msg in ws.messages)
-            assert agent.stats["auto_inspect_steps"] == 0
+            assert any(msg.get("type") == "frame.request" for msg in ws.messages)
+            assert agent.stats["auto_inspect_steps"] == 1
         finally:
             await agent.close()
 
@@ -252,10 +252,7 @@ def test_macos_pre_click_roi_mutated_reobserves_then_completes():
     asyncio.run(run())
 
 
-def test_proven_no_visual_change_observes_twice_then_pauses_with_resume_and_keeps_anti_replay():
-    """Reproduces 2048 blocked key & Baidu already-focused click: client-clock proven post-action
-    unchanged frames allow up to 2 observe steps (with anti-replay lock), then pause cleanly with 继续."""
-
+def test_proven_no_visual_change_keeps_observing_after_three_actions():
     async def run():
         holder: list[Session | None] = [None]
         same_img = _jpeg(1280, 831, (20, 20, 20))
@@ -272,8 +269,7 @@ def test_proven_no_visual_change_observes_twice_then_pauses_with_resume_and_keep
         s = _make_mac_session(ws)
         holder[0] = s
 
-        # 3 distinct commands with zero visual change: first 2 observe, 3rd pauses with ["继续"]
-        adapter = _ScriptedAdapter(["key up", "key down", "key left", "done should_not_reach"])
+        adapter = _ScriptedAdapter(["key up", "key down", "key left", "done ok"])
         agent = s.live = QwenDirectLiveAgent(
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
@@ -287,12 +283,8 @@ def test_proven_no_visual_change_observes_twice_then_pauses_with_resume_and_keep
             _push_frame(s, 1, 1280, 831, same_img)
             await agent._run_utterance(bytes(640))
             assert [c["line"] for c in ws.commands] == ["press up", "press down", "press left"]
-            assert agent._checkpoint_paused is True
-            assert agent._pending_ask_options == ["继续"]
-            assert ws.answers[-1]["kind"] == "question"
-            assert ws.answers[-1]["options"] == ["继续"]
-            assert "未见明显变化" in ws.answers[-1]["text"]
-            assert "press up" in agent._unknown_lines
+            assert ws.answers[-1]["text"] == "ok"
+            assert all("dispatched_no_visual_change" in t for t in adapter.seen_texts[1:])
         finally:
             await agent.close()
 
@@ -344,6 +336,7 @@ def test_macos_open_already_frontmost_and_barge_in_clears_stale_unknown_lines():
             assert [c["line"] for c in ws.commands] == ['open "Google Chrome"', "click 640 332"]
             assert [a["text"] for a in ws.answers] == ["ok"]
 
+            assert not agent._unknown_lines
             # Simulate stale _unknown_lines from prior completed turn + steering/interrupted=True
             agent._unknown_lines.add('type "hello"')
             assert agent._unconfirmed == ""
@@ -800,11 +793,7 @@ def test_fast_lane_handoff_off_topic_clear_and_zero_delivery_confirm_fail_closed
 
 
 def test_unknown_lines_replay_lock_across_inspect_resume_confirm_and_early_trace(capsys):
-    """P1-13, P1-14, P2-16:
-    - Normalized replay lock blocks re-clicking the same normalized target after inspect resolution change.
-    - Resuming from checkpoint ('继续') and approving confirm ('允许本次') preserve _unknown_lines.
-    - Early confirm_token dispatch failure records ev=step and turn verbs/err in agent.trace.
-    """
+    """An ordinary ACK allows a new decision across scales and turns. A confirmed action remains one-shot."""
 
     async def run():
         holder: list[Session | None] = [None]
@@ -870,7 +859,7 @@ def test_unknown_lines_replay_lock_across_inspect_resume_confirm_and_early_trace
 
         s.emit = emit_hires
 
-        # Case A (P1-13): click 500 500 at 1280x800 -> inspect (2048x1280) -> click 500 500 blocked
+        # Case A (P1-13): click 500 500 at 1280x800 -> inspect (2048x1280) -> click 500 500 at the new scale
         ad_a = _ScriptedAdapter(["click 500 500", "inspect", "click 500 500", "done ok"])
         agent_a = s.live = QwenDirectLiveAgent(
             s,
@@ -883,12 +872,11 @@ def test_unknown_lines_replay_lock_across_inspect_resume_confirm_and_early_trace
         await agent_a.start()
         try:
             await agent_a._run_utterance(bytes(640))
-            assert [c["line"] for c in ws.commands] == ["click 640 400"]
-            assert "norm:click:500,500" in agent_a._unknown_norm_keys
+            assert [c["line"] for c in ws.commands] == ["click 640 400", "click 1024 640"]
         finally:
             await agent_a.close()
 
-        # Case B (P1-14 resume): checkpoint pause -> 继续 preserves _unknown_lines
+        # Case B (P1-14 resume): a real step ceiling permits a new request on resume
         ws.commands.clear()
         ws.answers.clear()
         ws.seq += 1
@@ -898,7 +886,7 @@ def test_unknown_lines_replay_lock_across_inspect_resume_confirm_and_early_trace
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
             adapter=ad_b,
-            max_steps=6,
+            max_steps=3,
             heartbeat_s=0.06,
             db_path=":memory:",
         )
@@ -906,16 +894,15 @@ def test_unknown_lines_replay_lock_across_inspect_resume_confirm_and_early_trace
         try:
             await agent_b._run_utterance(bytes(640))
             assert agent_b._checkpoint_paused is True
-            assert "press left" in agent_b._unknown_lines
             await agent_b._run_utterance(None, "继续", text_input=True)
-            assert [c["line"] for c in ws.commands] == ["press up", "press down", "press left"]
+            assert [c["line"] for c in ws.commands] == ["press up", "press down", "press left", "press left"]
         finally:
             await agent_b.close()
 
         # Case C (P1-14 confirm + P2-16 trace): confirm preserves _unknown_lines; early failure traces ev=step & verbs
         ws.commands.clear()
         ws.answers.clear()
-        ad_c = _ScriptedAdapter(["type hello", "click 800 900", "type hello", "done ok"])
+        ad_c = _ScriptedAdapter(["type hello", "click 800 900", "click 800 900", "done ok"])
         agent_c = s.live = QwenDirectLiveAgent(
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
@@ -928,10 +915,11 @@ def test_unknown_lines_replay_lock_across_inspect_resume_confirm_and_early_trace
         try:
             await agent_c._run_utterance(bytes(640))
             assert agent_c._pending_confirm is not None
-            assert 'type "hello"' in agent_c._unknown_lines
             await agent_c._run_utterance(None, "允许本次", text_input=True)
-            # type "hello" must NOT be replayed after confirming click 800 900
-            assert [c["line"] for c in ws.commands].count('type "hello"') == 1
+            # One confirmation handoff and exactly one approved attempt. No third dispatch.
+            assert [c["line"] for c in ws.commands] == ['type "hello"', "click 1024 720", "click 1024 720"]
+            assert ws.commands[-1]["confirm_token"] == "cfm_trace"
+            assert agent_c.stats["last_error"] == "effect_unknown"
         finally:
             await agent_c.close()
 

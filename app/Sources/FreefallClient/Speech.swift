@@ -60,7 +60,10 @@ public enum Speech {
 
 public final class SystemSpeech: SpeechEngine {
     public let name = "system"
-    let synth = AVSpeechSynthesizer()
+    // Settings changes and cloud fallback setup often never play local audio.
+    // Only allocate the controller for an actual utterance, never for stop().
+    private let playback = NSLock()
+    private(set) var synth: AVSpeechSynthesizer?
     let voice: AVSpeechSynthesisVoice?
     let rate: Float
 
@@ -83,10 +86,16 @@ public final class SystemSpeech: SpeechEngine {
 
     public func speak(_ text: String) {
         guard let u = utterance(text) else { return }
-        synth.speak(u)  // queued after anything still speaking
+        playback.withLock {
+            let controller = synth ?? AVSpeechSynthesizer()
+            synth = controller
+            controller.speak(u)  // queued after anything still speaking
+        }
     }
 
-    public func stop() { synth.stopSpeaking(at: .immediate) }
+    public func stop() {
+        playback.withLock { _ = synth?.stopSpeaking(at: .immediate) }
+    }
 
     /// Installed voices for the Settings picker: (identifier, "Name (language)").
     public static var voices: [(id: String, name: String)] {

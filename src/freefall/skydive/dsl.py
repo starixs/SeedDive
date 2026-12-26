@@ -10,6 +10,7 @@ Design goals:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -46,6 +47,7 @@ VERBS = frozenset(
         "callout",
         "draw_ink",
         "clear",
+        "ui",
         "done",
         "confirm_allow",
         "confirm_deny",
@@ -531,6 +533,18 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:
             return None
         return ActionCommand(verb, {"text": _strip_quotes(rest)}, raw=raw)
+
+    if verb == "ui":
+        payload_text = rest.strip()
+        if not payload_text.startswith("{"):
+            return None
+        try:
+            parsed = json.loads(payload_text)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        return ActionCommand("ui", parsed, raw=raw)
 
     return None
 

@@ -15,12 +15,12 @@ import Testing
     static let area = DisplayGeometry(id: 1, x: -240, y: 40, widthPt: 80, heightPt: 60, scale: 2)
     static let field = CGRect(x: -220, y: 45, width: 20, height: 12)
 
-    static func white() throws -> CVPixelBuffer {
+    static func white(width: Int = 160, height: Int = 120) throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(nil, 160, 120, kCVPixelFormatType_32BGRA, nil, &buffer)
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
         let pixels = try #require(buffer)
         CVPixelBufferLockBaseAddress(pixels, [])
-        memset(CVPixelBufferGetBaseAddress(pixels), 255, CVPixelBufferGetBytesPerRow(pixels) * 120)
+        memset(CVPixelBufferGetBaseAddress(pixels), 255, CVPixelBufferGetBytesPerRow(pixels) * height)
         CVPixelBufferUnlockBaseAddress(pixels, [])
         return pixels
     }

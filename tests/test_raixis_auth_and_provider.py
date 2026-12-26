@@ -262,6 +262,39 @@ def test_windows_desktop_session_encrypted(tmp_path, monkeypatch):
     assert store.load() is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows user DPAPI")
+def test_windows_persistent_brain_reuses_encrypted_desktop_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+
+    # Plain CLI retains default plaintext store path.
+    cli_store = raixis_auth.default_store()
+    assert isinstance(cli_store, FileCredentialStore)
+    assert cli_store.path.name == "raixis_session.json"
+    assert cli_store.protected is False
+
+    # Desktop UI (bridge.py) writes the DPAPI-protected raixis_session.bin.
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    ui_store = raixis_auth.default_store()
+    assert isinstance(ui_store, FileCredentialStore)
+    assert ui_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert ui_store.protected is True
+    session = _sample_session()
+    ui_store.save(session)
+
+    # Persistent WS Brain (brain_manager.rs) sets FREEFALL_EXIT_WITH_APP=1 without STARDIVE_DESKTOP_UI.
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    brain_store = raixis_auth.default_store()
+    assert isinstance(brain_store, FileCredentialStore)
+    assert brain_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert brain_store.protected is True
+    assert brain_store.load() == session
+
+
 def _store_symlink(monkeypatch, link, target):
     try:
         link.symlink_to(target, target_is_directory=target.is_dir())
@@ -562,6 +595,9 @@ def test_logout_revokes_remotely_and_always_clears_local_store(tmp_path):
 
 
 def test_macos_keychain_store_uses_stdin_never_argv_and_decodes_formats(monkeypatch):
+    # This case checks the production default even on a test host using
+    # an isolated Keychain service. All security invocations are mocked.
+    monkeypatch.delenv("FREEFALL_KEYCHAIN_SERVICE", raising=False)
     calls: list[tuple[list[str], str | None]] = []
     stored_value: list[str] = []
 
@@ -629,6 +665,33 @@ def test_macos_keychain_store_uses_stdin_never_argv_and_decodes_formats(monkeypa
     ]
     assert kc.load() is None
     kc.clear()
+
+
+def test_macos_keychain_service_override_is_consistent_for_each_operation(monkeypatch):
+    service = "com.example.StarDive.isolated"
+    monkeypatch.setenv("FREEFALL_KEYCHAIN_SERVICE", service)
+    calls = []
+
+    def fake_run(argv, *, input=None, **kwargs):
+        calls.append((argv, input))
+        if argv[1] == "find-generic-password":
+            return subprocess.CompletedProcess(argv, 44, "", "not found")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    store = MacOSKeychainStore(runner=fake_run)
+    session = _sample_session()
+    store.save(session)
+    assert store.load() is None
+    store.clear()
+    assert len(calls) == 3
+    assert calls[0][0] == ["/usr/bin/security", "-i"]
+    assert f'-s "{service}"' in calls[0][1]
+    assert calls[1][0] == ["/usr/bin/security", "find-generic-password", "-s", service, "-a", KEYCHAIN_ACCOUNT, "-w"]
+    assert calls[2][0] == ["/usr/bin/security", "delete-generic-password", "-s", service, "-a", KEYCHAIN_ACCOUNT]
+    for argv, _ in calls:
+        assert session.access_token not in " ".join(argv)
+        assert session.refresh_token not in " ".join(argv)
+    assert MacOSKeychainStore(service=KEYCHAIN_SERVICE, runner=fake_run).service == KEYCHAIN_SERVICE
 
 
 def test_macos_keychain_store_error_handling_and_default_store(monkeypatch, tmp_path):

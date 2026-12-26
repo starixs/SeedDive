@@ -9,14 +9,18 @@
 
 use std::collections::VecDeque;
 
-/// Target audio rate expected by `windows_frontend.py` and the live pipeline.
+/// Target audio rate expected by the FireRedVAD live pipeline (24 kHz mono PCM16).
 pub const TARGET_SAMPLE_RATE: u32 = 24_000;
-/// Samples per wire packet (1024 @ 24 kHz = 42.67 ms = 2048 bytes PCM16LE).
+/// Samples per legacy wire packet (1024 @ 24 kHz = 42.67 ms = 2048 bytes PCM16LE).
 pub const PACKET_SAMPLES: usize = 1024;
-/// Byte length of one mono PCM16LE wire packet.
+/// Byte length of one legacy mono PCM16LE wire packet.
 pub const PACKET_BYTES: usize = PACKET_SAMPLES * 2;
 /// Base64 character length of one 2048-byte wire packet (`ceil(2048/3)*4`).
 pub const PACKET_BASE64_LEN: usize = 2732;
+/// Samples per direct WebSocket binary audio packet (480 @ 24 kHz = 20 ms).
+pub const LIVE_PACKET_SAMPLES: usize = 480;
+/// Byte length of one direct WebSocket 20 ms mono PCM16LE packet (960 bytes).
+pub const LIVE_PACKET_BYTES: usize = LIVE_PACKET_SAMPLES * 2;
 
 /// Sample encoding reported by WASAPI `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,61 @@ pub struct AudioDeviceInfo {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+}
+
+/// Hard upper bound (in samples) for resampled hardware-rate playback output
+/// (`<= 8 seconds` at `hardware_sample_rate`).
+pub fn max_render_pending_samples(hardware_sample_rate: u32) -> usize {
+    (hardware_sample_rate.max(TARGET_SAMPLE_RATE) as usize).saturating_mul(8)
+}
+
+/// Push resampled output samples into `pending_out`, dropping the oldest samples
+/// if the buffer would exceed `cap` so memory stays strictly bounded to `<= 8s`.
+pub fn push_render_pending(pending_out: &mut VecDeque<f32>, samples: &[f32], cap: usize) {
+    let cap = cap.max(1);
+    if samples.len() >= cap {
+        pending_out.clear();
+        pending_out.extend(samples[samples.len() - cap..].iter().copied());
+        return;
+    }
+    let total = pending_out.len() + samples.len();
+    if total > cap {
+        let drop_n = total - cap;
+        pending_out.drain(0..drop_n);
+    }
+    pending_out.extend(samples.iter().copied());
+}
+
+/// Inspect the playback queue under lock before popping samples:
+/// - When `flush_epoch != *seen_flush`, advances `*seen_flush` and returns `true`
+///   WITHOUT popping from `queue` so samples pushed AFTER `flush()` (e.g. a new
+///   utterance after barge-in) are never pulled into `in_scratch` and discarded.
+/// - When `pending_out_len >= pending_out_cap`, pauses draining from `queue` to
+///   respect the hardware-rate `<= 8s` bound.
+pub fn pop_playback_batch(
+    queue: &mut VecDeque<f32>,
+    flush_epoch: u64,
+    seen_flush: &mut u64,
+    pending_out_len: usize,
+    pending_out_cap: usize,
+    max_take: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    if flush_epoch != *seen_flush {
+        *seen_flush = flush_epoch;
+        return true;
+    }
+    out.clear();
+    if pending_out_len >= pending_out_cap {
+        return false;
+    }
+    let take = queue.len().min(max_take);
+    for _ in 0..take {
+        if let Some(s) = queue.pop_front() {
+            out.push(s);
+        }
+    }
+    false
 }
 
 /// Mix raw interleaved WASAPI bytes into mono `f32` samples in `[-1.0, 1.0]`.
@@ -546,6 +605,105 @@ impl PcmPacketizer {
     }
 }
 
+/// Accumulates 24 kHz mono `f32` samples and emits exact 20 ms (480-sample /
+/// 960-byte) raw little-endian PCM16 packets for direct WebSocket binary frames
+/// (`MediaKind::AudioIn`, kind 2).
+#[derive(Debug, Default)]
+pub struct Pcm20msPacketizer {
+    pending: Vec<i16>,
+}
+
+impl Pcm20msPacketizer {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::with_capacity(LIVE_PACKET_SAMPLES * 2),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.fill(0);
+        self.pending.clear();
+    }
+
+    /// Push 24 kHz mono `f32` samples and invoke `emit` with `(pcm16le_960b, rms)`
+    /// for every complete 20 ms frame.
+    pub fn push<F>(&mut self, samples: &[f32], mut emit: F)
+    where
+        F: FnMut(Vec<u8>, f32),
+    {
+        for &s in samples {
+            let scaled = (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            self.pending.push(scaled);
+        }
+        while self.pending.len() >= LIVE_PACKET_SAMPLES {
+            let mut raw = vec![0u8; LIVE_PACKET_BYTES];
+            let mut sum_sq = 0.0f64;
+            for (idx, &sample) in self.pending[..LIVE_PACKET_SAMPLES].iter().enumerate() {
+                let le = sample.to_le_bytes();
+                raw[idx * 2] = le[0];
+                raw[idx * 2 + 1] = le[1];
+                let f = sample as f64 / 32768.0;
+                sum_sq += f * f;
+            }
+            self.pending.drain(..LIVE_PACKET_SAMPLES);
+            let rms = (sum_sq / LIVE_PACKET_SAMPLES as f64).sqrt() as f32;
+            emit(raw, rms);
+        }
+    }
+}
+
+/// Decode little-endian 16-bit mono PCM bytes into normalized `f32` samples in `[-1.0, 1.0]`.
+pub fn pcm16_mono_to_f32(pcm: &[u8], out: &mut Vec<f32>) {
+    let samples = pcm.len() / 2;
+    out.reserve(samples);
+    for chunk in pcm.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        out.push((s as f32 / 32768.0).clamp(-1.0, 1.0));
+    }
+}
+
+/// Encode mono `f32` samples (already at `fmt.sample_rate`) into interleaved
+/// WASAPI hardware render bytes matching `fmt.channels` and `fmt.format`.
+pub fn write_mono_f32_to_output(mono: &[f32], fmt: StreamFormat, out: &mut [u8]) {
+    let ch = fmt.channels.max(1) as usize;
+    let bps = match fmt.format {
+        SampleFormat::Float32 | SampleFormat::Int32 => 4usize,
+        SampleFormat::Int16 => 2usize,
+        SampleFormat::Int24 => 3usize,
+    };
+    let stride = ch * bps;
+    let frames = mono.len().min(out.len() / stride.max(1));
+    for (f, &raw_sample) in mono.iter().take(frames).enumerate() {
+        let s = if raw_sample.is_finite() {
+            raw_sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let base = f * stride;
+        for c in 0..ch {
+            let offset = base + c * bps;
+            match fmt.format {
+                SampleFormat::Float32 => {
+                    out[offset..offset + 4].copy_from_slice(&s.to_le_bytes());
+                }
+                SampleFormat::Int16 => {
+                    let v = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+                    out[offset..offset + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                SampleFormat::Int24 => {
+                    let v = (s * 8_388_607.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+                    let le = v.to_le_bytes();
+                    out[offset..offset + 3].copy_from_slice(&le[..3]);
+                }
+                SampleFormat::Int32 => {
+                    let v = (s * 2_147_483_647.0).round().clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
+                    out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// Zero-dependency standard RFC 4648 base64 encoder.
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -694,6 +852,69 @@ mod tests {
     }
 
     #[test]
+    fn packetizer_20ms_emits_exact_960_byte_raw_pcm16le_packets() {
+        let mut pkt = Pcm20msPacketizer::new();
+        let mut emitted = Vec::new();
+        let samples = vec![0.5f32; LIVE_PACKET_SAMPLES * 3 + 77];
+        pkt.push(&samples, |raw, rms| emitted.push((raw, rms)));
+        assert_eq!(emitted.len(), 3);
+        for (raw, rms) in &emitted {
+            assert_eq!(raw.len(), LIVE_PACKET_BYTES);
+            assert!((*rms - 0.5).abs() < 0.01);
+            let first = i16::from_le_bytes([raw[0], raw[1]]);
+            assert!((first - 16384).abs() <= 1);
+        }
+        pkt.clear();
+        let mut after_clear = Vec::new();
+        pkt.push(&vec![0.0f32; LIVE_PACKET_SAMPLES - 1], |raw, rms| {
+            after_clear.push((raw, rms));
+        });
+        assert!(after_clear.is_empty());
+    }
+
+    #[test]
+    fn voice_playback_converts_pcm16_to_stereo_float32_and_int16() {
+        let mut pcm = Vec::new();
+        pcm.extend_from_slice(&16384i16.to_le_bytes());
+        pcm.extend_from_slice(&(-16384i16).to_le_bytes());
+        let mut mono = Vec::new();
+        pcm16_mono_to_f32(&pcm, &mut mono);
+        assert_eq!(mono.len(), 2);
+        assert!((mono[0] - 0.5).abs() < 1e-4);
+        assert!((mono[1] + 0.5).abs() < 1e-4);
+
+        let mut stereo_f32 = vec![0u8; 2 * 2 * 4];
+        write_mono_f32_to_output(
+            &mono,
+            StreamFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Float32,
+            },
+            &mut stereo_f32,
+        );
+        let l0 = f32::from_le_bytes(stereo_f32[0..4].try_into().unwrap());
+        let r0 = f32::from_le_bytes(stereo_f32[4..8].try_into().unwrap());
+        let l1 = f32::from_le_bytes(stereo_f32[8..12].try_into().unwrap());
+        assert!((l0 - 0.5).abs() < 1e-4 && (r0 - 0.5).abs() < 1e-4);
+        assert!((l1 + 0.5).abs() < 1e-4);
+
+        let mut stereo_i16 = vec![0u8; 2 * 2 * 2];
+        write_mono_f32_to_output(
+            &mono,
+            StreamFormat {
+                sample_rate: 24_000,
+                channels: 2,
+                format: SampleFormat::Int16,
+            },
+            &mut stereo_i16,
+        );
+        let s0 = i16::from_le_bytes(stereo_i16[0..2].try_into().unwrap());
+        let s1 = i16::from_le_bytes(stereo_i16[2..4].try_into().unwrap());
+        assert!((s0 - 16384).abs() <= 2 && s0 == s1);
+    }
+
+    #[test]
     fn local_aec_cancels_delayed_speaker_echo_and_preserves_near_end_speech() {
         let mut aec = LocalAec::new();
         let n = TARGET_SAMPLE_RATE as usize * 2; // 2.0 seconds
@@ -773,5 +994,55 @@ mod tests {
             Some("{0.0.1.00000000}.{bbb}")
         );
         assert_eq!(match_device(&list, Some("missing"), Some("Nonexistent Mic")), None);
+    }
+
+    #[test]
+    fn playback_flush_preserves_post_flush_samples_and_pending_out_caps_at_8s() {
+        let mut queue: VecDeque<f32> = VecDeque::new();
+        let mut seen_flush = 0u64;
+        let mut scratch = Vec::new();
+        let cap_48k = max_render_pending_samples(48_000);
+        assert_eq!(cap_48k, 48_000 * 8);
+
+        // Simulate flush() having already cleared old samples and incremented epoch to 1,
+        // followed immediately by the first 170 ms (4080 samples @ 24 kHz) of a new reply.
+        let flush_epoch = 1u64;
+        for i in 0..4080 {
+            queue.push_back(i as f32 * 0.0001);
+        }
+
+        // First worker poll sees flushed=true and MUST NOT consume the new post-flush samples.
+        let flushed = pop_playback_batch(&mut queue, flush_epoch, &mut seen_flush, 0, cap_48k, 4096, &mut scratch);
+        assert!(flushed);
+        assert_eq!(seen_flush, 1);
+        assert!(scratch.is_empty());
+        assert_eq!(queue.len(), 4080, "post-flush samples must stay intact in queue");
+
+        // Next iteration drains the post-flush samples cleanly without losing the first 170 ms.
+        let flushed2 = pop_playback_batch(&mut queue, flush_epoch, &mut seen_flush, 0, cap_48k, 4096, &mut scratch);
+        assert!(!flushed2);
+        assert_eq!(scratch.len(), 4080);
+        assert_eq!(scratch[0], 0.0);
+
+        // When pending_out reaches cap, pop_playback_batch pauses draining from queue.
+        queue.push_back(0.5);
+        let flushed3 = pop_playback_batch(
+            &mut queue,
+            flush_epoch,
+            &mut seen_flush,
+            cap_48k,
+            cap_48k,
+            4096,
+            &mut scratch,
+        );
+        assert!(!flushed3);
+        assert!(scratch.is_empty());
+        assert_eq!(queue.len(), 1);
+
+        // push_render_pending enforces the hardware-rate cap and retains freshest samples.
+        let mut pending_out = VecDeque::new();
+        push_render_pending(&mut pending_out, &[1.0, 2.0, 3.0], 4);
+        push_render_pending(&mut pending_out, &[4.0, 5.0, 6.0], 4);
+        assert_eq!(pending_out.into_iter().collect::<Vec<_>>(), vec![3.0, 4.0, 5.0, 6.0]);
     }
 }

@@ -1,8 +1,10 @@
-# The merge gate. Push to main and manual runs execute the full check set
-# (`make ci` in CONTRIBUTING.md). Pull requests do not run CI automatically
-# (avoiding macOS runner queue congestion across active PRs); push to main
-# cancels any superseded in-flight main run and executes Python tests across
-# parallel shards. Release tags run separately in release.yml.
+# The merge gate. Push to main and manual runs (on main or branches with an open
+# ready-for-review PR) execute the full check set (`make ci` in CONTRIBUTING.md).
+# Pull requests do not run CI automatically, and Draft PRs / untracked branches
+# are blocked from manual dispatch (avoiding macOS/Windows runner queue
+# congestion; run local checks instead). Push to main cancels any superseded
+# in-flight main run and executes Python tests across parallel shards. Release
+# tags run separately in release.yml.
 # Read-only token, no secrets, no pull_request_target, actions pinned by commit.
 name: CI
 
@@ -24,8 +26,85 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
+  # A skipped ancestor blocks the implicit success() on the jobs below
+  # changes, even if changes itself runs. Succeed explicitly on main.
+  dispatch-guard:
+    name: dispatch-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Require an open ready-for-review PR for non-main manual CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from urllib.parse import quote
+
+          repo = os.environ["GH_REPO"]
+          owner = repo.split("/", 1)[0]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+
+          if ref_type == "branch" and ref_name == "main":
+              print("CI allowed on main.")
+              sys.exit(0)
+
+          if ref_type != "branch":
+              print(
+                  f"::error::Manual CI (workflow_dispatch) only runs on main or a branch with an open "
+                  f"ready-for-review PR (got {ref_type}={ref_name!r}). Run checks locally instead."
+              )
+              sys.exit(1)
+
+          head = quote(f"{owner}:{ref_name}", safe="")
+          res = subprocess.run(
+              ["gh", "api", f"repos/{repo}/pulls?state=open&head={head}&per_page=100"],
+              capture_output=True,
+              text=True,
+          )
+          if res.returncode != 0:
+              sys.stderr.write(f"gh api failed: {res.stderr}\n")
+              sys.exit(res.returncode)
+
+          pulls = json.loads(res.stdout) if res.stdout.strip() else []
+          ready = [
+              pr
+              for pr in pulls
+              if pr.get("state") == "open"
+              and pr.get("draft") is False
+              and (pr.get("head") or {}).get("ref") == ref_name
+              and ((pr.get("head") or {}).get("repo") or {}).get("full_name", "").lower() == repo.lower()
+          ]
+          if ready:
+              nums = ", ".join(f"#{pr['number']}" for pr in ready)
+              print(f"Manual CI allowed for branch {ref_name!r} (open ready PR: {nums}).")
+              sys.exit(0)
+
+          drafts = [pr["number"] for pr in pulls if pr.get("draft") is True]
+          if drafts:
+              detail = f"Draft PR #{', #'.join(str(n) for n in drafts)}"
+          else:
+              detail = "no open ready-for-review PR"
+          print(
+              f"::error::Manual CI (workflow_dispatch) is disabled for Draft PRs and untracked branches "
+              f"(branch={ref_name!r}: {detail}). Please run local checks (make ci / pytest) instead, "
+              f"or mark the PR Ready for Review."
+          )
+          sys.exit(1)
+          PY
+
   changes:
     name: changes
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -52,6 +131,7 @@ jobs:
 
   lint:
     name: lint
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -367,6 +447,7 @@ jobs:
 
   gitleaks:
     name: gitleaks
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -429,6 +510,7 @@ jobs:
 
   leak-scan:
     name: leak-scan
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

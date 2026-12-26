@@ -107,6 +107,39 @@ def test_small_repaint_evidence_excludes_screen_edges(with_grid):
         frame.meta["tile_rgb_diff_ratio"] = 0.004
         assert detector.frame_change_ratio(first, frame) == 0.004
         assert (detector.frame_change_ratio(first, frame, interior_only=True) >= 0.001) is interior
+        assert detector.post_click_change(first, frame) == (False, interior)
+
+
+@pytest.mark.parametrize("x, y, interior", [(620, 0, False), (220, 90, True)])
+def test_post_click_reuses_only_the_current_pair_of_jpeg_grids(monkeypatch, x, y, interior):
+    base = Image.new("RGB", (640, 400), "white")
+    first = _make_frame(base, with_grid=False)
+    ImageDraw.Draw(base).rectangle((x, y, x + 18, y + 18), fill="black")
+    second = _make_frame(base, seq=2, with_grid=False)
+    detector = TileDiffDetector()
+    reads = []
+    rgb_grid = detector._rgb_grid
+
+    def read_grid(frame):
+        reads.append(frame.seq)
+        return rgb_grid(frame)
+
+    monkeypatch.setattr(detector, "_rgb_grid", read_grid)
+    for _ in range(2):
+        reads.clear()
+        assert detector.post_click_change(first, second) == (False, interior)
+        assert reads == [1, 2]
+        assert all("tile_grid_rgb" not in f.meta for f in (first, second))
+
+
+def test_post_click_ratio_shortcuts_do_not_need_images(monkeypatch):
+    detector = TileDiffDetector()
+    first = _make_frame(Image.new("RGB", (64, 64)), with_grid=False)
+    second = _make_frame(Image.new("RGB", (64, 64)), seq=2, with_grid=False)
+    monkeypatch.setattr(detector, "_rgb_grid", lambda _: pytest.fail("unnecessary image read"))
+    for ratio, expected in [(0.0, (False, False)), (detector.changed_tile_ratio, (True, False))]:
+        second.meta["tile_rgb_diff_ratio"] = ratio
+        assert detector.post_click_change(first, second) == expected
 
 
 def _base_app_screen(w: int = 1280, h: int = 800, *, dark: bool = False) -> Image.Image:
@@ -385,11 +418,20 @@ def test_qwen_direct_pre_click_roi_guard_uses_zero_decode_grid_and_blocks_20x20_
         assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
         # Receipt must never leak physical pixel dimensions
         assert not PIXEL_DIM_RE.search(receipt)
-        # After 2 re-observations on mutated frames, the 3rd consecutive mutation fails closed.
-        _, ctrl2 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
-        _, ctrl3 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
-        assert ctrl2 == "observe" and ctrl3 == "failed"
-        assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
+        # Replan on the previously seen swap. A further change goes to the native gate.
+        delivered = []
+
+        async def accept(lines, *, step):
+            delivered.extend(lines)
+            step.sent = True
+            step.acknowledged_at = s.clock.now()
+
+        monkeypatch.setattr(s, "live_act", accept)
+        agent.heartbeat_s = 0
+        s.ring.push(_make_frame(before, seq=3, t=10.4, with_grid=True))
+        receipt, control = await agent._dispatch_dsl(cmd, newer_frame, time.monotonic())
+        assert control == "observe" and receipt.startswith("dispatched_")
+        assert delivered == [f"click {bx} {by}"]
         await agent.close()
 
     asyncio.run(run())

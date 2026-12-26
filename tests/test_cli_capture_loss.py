@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from cli_input import record_cli_input
 from freefall import cli, providers
+from freefall.act import backend
 from freefall.act.quartz import RecordingBackend
 from freefall.capture import backends, displays
 from freefall.config import Config
@@ -68,8 +68,11 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
         yield 'click 10 10\ndone "ok"\n'
 
     provider.stream = stream
+    from test_voice_local import _NoopInputMonitor
+
     monkeypatch.setattr(providers, "get_provider", lambda *_: provider)
-    record_cli_input(monkeypatch, recorder)
+    monkeypatch.setattr(backend, "make_input_backend", lambda live: recorder)
+    monkeypatch.setattr("freefall.act.interrupt.UserInputMonitor", _NoopInputMonitor)
     monkeypatch.setattr(displays, "pick_display", lambda _: display)
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fake", grab=grab))

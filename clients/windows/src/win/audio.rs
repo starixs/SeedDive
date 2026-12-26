@@ -25,11 +25,11 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IAudioClient3, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
-    eRender,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IAudioClient3,
+    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
@@ -46,13 +46,23 @@ use windows::core::{GUID, Interface, PCWSTR, PWSTR, Result as WinResult, impleme
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 
 use crate::audio::{
-    AudioDeviceInfo, HighPassFilter, LinearResampler, LocalAec, PcmPacketizer, SampleFormat, StreamFormat,
-    TARGET_SAMPLE_RATE, match_device, mix_to_mono_f32,
+    AudioDeviceInfo, HighPassFilter, LinearResampler, LocalAec, Pcm20msPacketizer, PcmPacketizer, SampleFormat,
+    StreamFormat, TARGET_SAMPLE_RATE, match_device, max_render_pending_samples, mix_to_mono_f32, pcm16_mono_to_f32,
+    pop_playback_batch, push_render_pending, write_mono_f32_to_output,
 };
 
-/// Callback invoked for each 24 kHz mono PCM16 wire packet (2732-char base64)
+/// Callback invoked for each legacy 24 kHz mono PCM16 wire packet (2732-char base64)
 /// along with its normalized RMS signal level (`0.0..=1.0`).
 pub type PacketCallback = Arc<dyn Fn(&str, String, f32) + Send + Sync>;
+
+/// Callback invoked for each direct WebSocket 20 ms (480 samples / 960 bytes)
+/// raw 24 kHz mono PCM16LE packet along with its normalized RMS signal level (`0.0..=1.0`).
+pub type RawPcmCallback = Arc<dyn Fn(&str, Vec<u8>, f32) + Send + Sync>;
+
+enum PacketSink {
+    Base64(PacketCallback),
+    Raw20ms(RawPcmCallback),
+}
 
 /// Optional callback invoked when the active capture device changes (e.g.
 /// hot-plug recovery) or when an unrecoverable error terminates capture.
@@ -808,13 +818,35 @@ impl NativeAudioService {
         }
     }
 
-    /// Start native WASAPI mic capture (and optional loopback + local AEC).
+    /// Start native WASAPI mic capture (and optional loopback + local AEC), emitting
+    /// legacy 1024-sample (2048 B / 2732-char base64) packets.
     /// Blocks briefly until the capture stream is initialized and started so
     /// device errors (`device_not_found`, etc.) are reported synchronously.
     pub fn start(
         &self,
         config: CaptureConfig,
         on_packet: PacketCallback,
+        on_status: Option<StatusCallback>,
+    ) -> Result<StartInfo, String> {
+        self.start_inner(config, PacketSink::Base64(on_packet), on_status)
+    }
+
+    /// Start native WASAPI mic capture (and optional loopback + local AEC), emitting
+    /// 20 ms (480 samples / 960 bytes) raw PCM16LE `Vec<u8>` frames for direct
+    /// WebSocket binary streaming (`MediaKind::AudioIn`, kind 2).
+    pub fn start_raw_20ms(
+        &self,
+        config: CaptureConfig,
+        on_pcm: RawPcmCallback,
+        on_status: Option<StatusCallback>,
+    ) -> Result<StartInfo, String> {
+        self.start_inner(config, PacketSink::Raw20ms(on_pcm), on_status)
+    }
+
+    fn start_inner(
+        &self,
+        config: CaptureConfig,
+        sink: PacketSink,
         on_status: Option<StatusCallback>,
     ) -> Result<StartInfo, String> {
         let (my_gen, prev) = {
@@ -888,7 +920,7 @@ impl NativeAudioService {
                     render_dirty_cap,
                     ring_cap,
                     packets_sent,
-                    on_packet,
+                    sink,
                     on_status,
                     ready_tx,
                 );
@@ -1049,7 +1081,7 @@ fn run_capture_worker(
     render_dirty: Arc<AtomicBool>,
     ring: Arc<LoopbackRing>,
     packets_sent: Arc<AtomicU64>,
-    on_packet: PacketCallback,
+    sink: PacketSink,
     on_status: Option<StatusCallback>,
     ready_tx: std::sync::mpsc::SyncSender<Result<StartInfo, String>>,
 ) {
@@ -1113,7 +1145,8 @@ fn run_capture_worker(
     let mut current = Some(initial);
     let mut high_pass = HighPassFilter::new(TARGET_SAMPLE_RATE, 100.0);
     let mut aec = LocalAec::new();
-    let mut packetizer = PcmPacketizer::new();
+    let mut packetizer_b64 = PcmPacketizer::new();
+    let mut packetizer_20ms = Pcm20msPacketizer::new();
 
     let mut mono = Vec::with_capacity(2048);
     let mut resampled = Vec::with_capacity(2048);
@@ -1154,7 +1187,8 @@ fn run_capture_worker(
                         resampler.reset(rebuilt.format.sample_rate);
                         high_pass.reset();
                         aec.clear();
-                        packetizer.clear();
+                        packetizer_b64.clear();
+                        packetizer_20ms.clear();
                         ring.clear();
                         if let Some(cb) = &on_status {
                             cb(&config.stream_id, "reconnected", &rebuilt.device_name);
@@ -1208,10 +1242,20 @@ fn run_capture_worker(
                     ring.pop_into(resampled.len(), &mut ref_buf);
                     aec.process_in_place(&mut resampled, &ref_buf);
                 }
-                packetizer.push(&resampled, |b64, rms| {
-                    packets_sent.fetch_add(1, Ordering::Relaxed);
-                    on_packet(&config.stream_id, b64, rms);
-                });
+                match &sink {
+                    PacketSink::Base64(cb) => {
+                        packetizer_b64.push(&resampled, |b64, rms| {
+                            packets_sent.fetch_add(1, Ordering::Relaxed);
+                            cb(&config.stream_id, b64, rms);
+                        });
+                    }
+                    PacketSink::Raw20ms(cb) => {
+                        packetizer_20ms.push(&resampled, |raw, rms| {
+                            packets_sent.fetch_add(1, Ordering::Relaxed);
+                            cb(&config.stream_id, raw, rms);
+                        });
+                    }
+                }
             }
             Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
                 capture_dirty.store(true, Ordering::Release);
@@ -1231,11 +1275,460 @@ fn run_capture_worker(
         }
     }
     aec.clear();
-    packetizer.clear();
+    packetizer_b64.clear();
+    packetizer_20ms.clear();
     ring.clear();
     if notifier_registered {
         unsafe {
             let _ = enumerator.UnregisterEndpointNotificationCallback(&notifier);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native WASAPI streaming audio playback (`MediaKind::VoiceOut`, kind 3)
+// ---------------------------------------------------------------------------
+
+struct OpenedRender {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    format: StreamFormat,
+    buffer_frames: u32,
+    event_driven: bool,
+}
+
+unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HANDLE) -> Result<OpenedRender, String> {
+    let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| format!("wasapi: no default render device: {e}"))?;
+    let mut client: IAudioClient =
+        unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| format!("wasapi: activate render IAudioClient: {e}"))?;
+    let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| format!("wasapi: render GetMixFormat: {e}"))?;
+    let format = unsafe { parse_wave_format(mix_ptr) };
+
+    let mut event_driven = true;
+    let init_res = (|| -> Result<(), String> {
+        let _ = format.as_ref().map_err(|e| e.clone())?;
+        // 40 ms shared-mode event-driven render buffer (low latency + glitch-free).
+        if unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                400_000,
+                0,
+                mix_ptr,
+                None,
+            )
+        }
+        .is_ok()
+            && unsafe { client.SetEventHandle(ready_event) }.is_ok()
+        {
+            return Ok(());
+        }
+        event_driven = false;
+        // Re-activate a fresh IAudioClient before polling fallback so a partial
+        // event-driven initialization (Initialize OK, SetEventHandle failed)
+        // never fails with AUDCLNT_E_ALREADY_INITIALIZED.
+        client = unsafe { dev.Activate(CLSCTX_ALL, None) }
+            .map_err(|e| format!("wasapi: re-activate render IAudioClient: {e}"))?;
+        unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 500_000, 0, mix_ptr, None) }
+            .map_err(|e| format!("wasapi: render Initialize: {e}"))
+    })();
+
+    unsafe {
+        CoTaskMemFree(Some(mix_ptr.cast()));
+    }
+    init_res?;
+    let format = format?;
+
+    let buffer_frames = unsafe { client.GetBufferSize() }.map_err(|e| format!("wasapi: render GetBufferSize: {e}"))?;
+    let render: IAudioRenderClient =
+        unsafe { client.GetService() }.map_err(|e| format!("wasapi: render GetService: {e}"))?;
+    unsafe { client.Start() }.map_err(|e| format!("wasapi: render Start: {e}"))?;
+
+    Ok(OpenedRender {
+        client,
+        render,
+        format,
+        buffer_frames,
+        event_driven,
+    })
+}
+
+/// Cap queued downlink audio at 8 seconds @ 24 kHz mono to bound memory.
+const MAX_PLAYBACK_QUEUE_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 8;
+/// Release idle WASAPI render endpoint after 2 seconds of silence.
+const RENDER_IDLE_CLOSE: Duration = Duration::from_secs(2);
+
+struct PlaybackState {
+    queue: VecDeque<f32>,
+    flush_epoch: u64,
+    stopped: bool,
+}
+
+/// In-process native Windows WASAPI streaming playback thread for downlink
+/// 24 kHz mono PCM16LE agent voice (`MediaKind::VoiceOut`, kind 3).
+///
+/// Mirrors macOS `LiveSupport.swift::VoicePlayer`:
+/// - Streams directly into the default `eRender`/`eConsole` hardware endpoint
+///   without 500 ms chunking or WebView2 `AudioContext`.
+/// - Supports immediate low-latency `flush()` on user barge-in, `interrupted`,
+///   `stop`, or mute.
+/// - Automatically recovers from default output hot-swap and releases the audio
+///   endpoint when idle.
+pub struct NativeVoicePlayer {
+    state: Arc<(Mutex<PlaybackState>, Condvar)>,
+    wake_event: Arc<EventHandle>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for NativeVoicePlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeVoicePlayer {
+    pub fn new() -> Self {
+        let state = Arc::new((
+            Mutex::new(PlaybackState {
+                queue: VecDeque::with_capacity(TARGET_SAMPLE_RATE as usize),
+                flush_epoch: 0,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let wake_event = Arc::new(EventHandle::create(false).expect("wasapi: create playback wake event"));
+        let render_dirty = Arc::new(AtomicBool::new(false));
+        let st_worker = Arc::clone(&state);
+        let wake_worker = Arc::clone(&wake_event);
+        let dirty_worker = Arc::clone(&render_dirty);
+        let handle = thread::Builder::new()
+            .name("stardive-wasapi-render".into())
+            .spawn(move || run_render_worker(st_worker, wake_worker, dirty_worker))
+            .ok();
+        Self {
+            state,
+            wake_event,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    /// Enqueue a 24 kHz mono PCM16LE chunk for immediate streaming playback.
+    pub fn push_pcm16(&self, pcm: &[u8]) {
+        if pcm.len() < 2 {
+            return;
+        }
+        let mut mono = Vec::with_capacity(pcm.len() / 2);
+        pcm16_mono_to_f32(pcm, &mut mono);
+        if mono.is_empty() {
+            return;
+        }
+        let (lock, cv) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.stopped {
+                return;
+            }
+            for s in mono {
+                if guard.queue.len() >= MAX_PLAYBACK_QUEUE_SAMPLES {
+                    guard.queue.pop_front();
+                }
+                guard.queue.push_back(s);
+            }
+            cv.notify_all();
+        }
+        self.wake_event.signal();
+    }
+
+    /// Immediately clear queued samples and reset the WASAPI hardware buffer
+    /// (called on barge-in, `interrupted`, stop, or mute).
+    pub fn flush(&self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            for s in guard.queue.iter_mut() {
+                *s = 0.0;
+            }
+            guard.queue.clear();
+            guard.flush_epoch = guard.flush_epoch.wrapping_add(1);
+            cv.notify_all();
+        }
+        self.wake_event.signal();
+    }
+
+    /// Number of 24 kHz mono samples currently buffered for playback.
+    pub fn queued_samples(&self) -> usize {
+        self.state.0.lock().map_or(0, |g| g.queue.len())
+    }
+
+    /// Stop the playback thread cleanly and release any open WASAPI endpoint.
+    pub fn shutdown(&self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stopped = true;
+            for s in guard.queue.iter_mut() {
+                *s = 0.0;
+            }
+            guard.queue.clear();
+            cv.notify_all();
+        }
+        self.wake_event.signal();
+        if let Ok(mut w) = self.worker.lock()
+            && let Some(handle) = w.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for NativeVoicePlayer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(feature = "client-core")]
+/// Shared handle adapting `Arc<NativeVoicePlayer>` to `freefall_client_core::session::VoiceOutput`.
+pub struct SharedVoiceOutput {
+    player: Arc<NativeVoicePlayer>,
+    enabled: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "client-core")]
+impl SharedVoiceOutput {
+    pub fn new(player: Arc<NativeVoicePlayer>, enabled: Arc<AtomicBool>) -> Self {
+        Self { player, enabled }
+    }
+}
+
+#[cfg(feature = "client-core")]
+impl freefall_client_core::session::VoiceOutput for SharedVoiceOutput {
+    fn push_pcm16(&mut self, _ts: f64, _seq: u32, pcm: &[u8]) {
+        if self.enabled.load(Ordering::Acquire) {
+            self.player.push_pcm16(pcm);
+        }
+    }
+
+    fn flush(&mut self) {
+        self.player.flush();
+    }
+}
+
+fn run_render_worker(
+    state: Arc<(Mutex<PlaybackState>, Condvar)>,
+    wake_event: Arc<EventHandle>,
+    render_dirty: Arc<AtomicBool>,
+) {
+    let _com = ComGuard::init();
+    let enumerator: Option<IMMDeviceEnumerator> =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+    let ready_event = match EventHandle::create(false) {
+        Ok(ev) => Arc::new(ev),
+        Err(_) => return,
+    };
+
+    let capture_dummy = Arc::new(AtomicBool::new(false));
+    let notifier: Option<IMMNotificationClient> = enumerator.as_ref().and_then(|en| {
+        let n: IMMNotificationClient = RouteChangeNotifier {
+            capture_dirty: capture_dummy.clone(),
+            render_dirty: render_dirty.clone(),
+            wake_capture: wake_event.clone(),
+        }
+        .into();
+        unsafe { en.RegisterEndpointNotificationCallback(&n).ok() }.map(|()| n)
+    });
+
+    let mut current: Option<OpenedRender> = None;
+    let mut resampler = LinearResampler::new(TARGET_SAMPLE_RATE, TARGET_SAMPLE_RATE);
+    let mut pending_out: VecDeque<f32> = VecDeque::with_capacity(48_000);
+    let mut in_scratch: Vec<f32> = Vec::with_capacity(2048);
+    let mut resampled: Vec<f32> = Vec::with_capacity(4096);
+    let mut write_mono: Vec<f32> = Vec::with_capacity(4096);
+    let mut seen_flush = 0u64;
+    let mut idle_since: Option<std::time::Instant> = None;
+
+    let close_stream = |cur: &mut Option<OpenedRender>| {
+        if let Some(old) = cur.take() {
+            unsafe {
+                let _ = old.client.Stop();
+                let _ = old.client.Reset();
+            }
+        }
+    };
+
+    loop {
+        let pending_out_cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
+            max_render_pending_samples(s.format.sample_rate)
+        });
+
+        // 1. Check stop / flush / drain incoming 24 kHz samples.
+        let (stopped, flushed, has_more) = {
+            let (lock, cv) = &*state;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            // Sleep cheaply when no render stream is open and nothing is queued.
+            if current.is_none() && guard.queue.is_empty() && guard.flush_epoch == seen_flush && !guard.stopped {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.stopped {
+                (true, false, false)
+            } else {
+                // `pop_playback_batch` leaves post-flush samples intact in `guard.queue`
+                // and pauses draining when `pending_out` reaches its 8 s hardware cap.
+                let st = &mut *guard;
+                let flushed = pop_playback_batch(
+                    &mut st.queue,
+                    st.flush_epoch,
+                    &mut seen_flush,
+                    pending_out.len(),
+                    pending_out_cap,
+                    4096,
+                    &mut in_scratch,
+                );
+                (false, flushed, !st.queue.is_empty())
+            }
+        };
+
+        if stopped {
+            break;
+        }
+
+        if flushed {
+            // Only clear stale resampled output and the hardware buffer; never discard
+            // post-flush samples already sitting in `guard.queue`.
+            pending_out.clear();
+            in_scratch.clear();
+            if let Some(ref stream) = current {
+                resampler.reset(TARGET_SAMPLE_RATE);
+                unsafe {
+                    let _ = stream.client.Stop();
+                    let _ = stream.client.Reset();
+                    let _ = stream.client.Start();
+                }
+            }
+            idle_since = (!has_more).then(std::time::Instant::now);
+            continue;
+        }
+
+        if render_dirty.swap(false, Ordering::AcqRel) {
+            close_stream(&mut current);
+            pending_out.clear();
+        }
+
+        // Open render endpoint lazily once audio arrives.
+        if current.is_none() && (!in_scratch.is_empty() || !pending_out.is_empty()) {
+            if let Some(ref en) = enumerator {
+                match unsafe { open_render_stream(en, ready_event.raw()) } {
+                    Ok(opened) => {
+                        resampler = LinearResampler::new(TARGET_SAMPLE_RATE, opened.format.sample_rate);
+                        current = Some(opened);
+                        idle_since = None;
+                    }
+                    Err(_) => {
+                        in_scratch.clear();
+                        pending_out.clear();
+                        thread::sleep(Duration::from_millis(80));
+                        continue;
+                    }
+                }
+            } else {
+                in_scratch.clear();
+                pending_out.clear();
+                continue;
+            }
+        }
+
+        if !in_scratch.is_empty() {
+            idle_since = None;
+            resampled.clear();
+            resampler.process(&in_scratch, &mut resampled);
+            let cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
+                max_render_pending_samples(s.format.sample_rate)
+            });
+            push_render_pending(&mut pending_out, &resampled, cap);
+        }
+
+        let Some(ref stream) = current else {
+            continue;
+        };
+
+        // Write available samples into the WASAPI shared render buffer.
+        let padding = match unsafe { stream.client.GetCurrentPadding() } {
+            Ok(p) => p,
+            Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                render_dirty.store(true, Ordering::Release);
+                continue;
+            }
+            Err(_) => {
+                render_dirty.store(true, Ordering::Release);
+                continue;
+            }
+        };
+
+        let avail = stream.buffer_frames.saturating_sub(padding) as usize;
+        if avail > 0 && !pending_out.is_empty() {
+            idle_since = None;
+            let frames = avail.min(pending_out.len());
+            write_mono.clear();
+            for _ in 0..frames {
+                if let Some(s) = pending_out.pop_front() {
+                    write_mono.push(s);
+                }
+            }
+            let bps = match stream.format.format {
+                SampleFormat::Float32 | SampleFormat::Int32 => 4usize,
+                SampleFormat::Int16 => 2usize,
+                SampleFormat::Int24 => 3usize,
+            };
+            let stride = stream.format.channels.max(1) as usize * bps;
+            match unsafe { stream.render.GetBuffer(frames as u32) } {
+                Ok(ptr) if !ptr.is_null() => {
+                    let byte_len = frames * stride;
+                    // SAFETY: WASAPI guarantees `ptr` is writable for `frames * stride` bytes until ReleaseBuffer.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, byte_len) };
+                    write_mono_f32_to_output(&write_mono, stream.format, slice);
+                    if let Err(e) = unsafe { stream.render.ReleaseBuffer(frames as u32, 0) } {
+                        if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                            render_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                    render_dirty.store(true, Ordering::Release);
+                    continue;
+                }
+                Err(_) => {
+                    render_dirty.store(true, Ordering::Release);
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        if pending_out.is_empty() && !has_more {
+            let started_idle = idle_since.get_or_insert_with(std::time::Instant::now);
+            if padding == 0 && started_idle.elapsed() >= RENDER_IDLE_CLOSE {
+                close_stream(&mut current);
+                idle_since = None;
+                continue;
+            }
+        }
+
+        if stream.event_driven {
+            let handles = [wake_event.raw(), ready_event.raw()];
+            let _ = unsafe { WaitForMultipleObjects(&handles, false, 15) };
+        } else {
+            let handles = [wake_event.raw()];
+            let _ = unsafe { WaitForMultipleObjects(&handles, false, 10) };
+        }
+    }
+
+    close_stream(&mut current);
+    pending_out.clear();
+    if let (Some(en), Some(n)) = (enumerator, notifier) {
+        unsafe {
+            let _ = en.UnregisterEndpointNotificationCallback(&n);
         }
     }
 }

@@ -327,9 +327,11 @@ ci-swift: ci-swift-lint
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-# Secrets anywhere in the git history (.gitleaksignore lists the reviewed false positives).
+# Secrets anywhere in HEAD's git history (.gitleaksignore lists the reviewed
+# false positives). Scoped to HEAD so unrelated remote branches fetched by
+# `fetch-depth: 0` cannot fail CI on main or other branches.
 ci-secrets: tools-gitleaks
-	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1
+	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1 --log-opts="--full-history HEAD"
 
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
 # and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec

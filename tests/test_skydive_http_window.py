@@ -227,7 +227,7 @@ def test_qwen_omni_14_step_http_watermarks_prefix_cache_voice_goal_and_cold_reca
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         store = ColdMemoryStore(tmp_path / "qwen_http.sqlite")
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3400),
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3650),
             store=store,
         )
         ctx.set_task("t-budget", "verify quarterly budget")
@@ -322,7 +322,7 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
         adapter = DeepSeekVLMAdapter("offline", asr=_FakeASR(["open invoice sheet", "switch to archive folder"]))
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3600)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3850)
         )
         ctx.set_task("t-ds", "collect archive receipt")
         ctx.add_note("folder=Q4")
@@ -505,11 +505,12 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
         adapter = adapter_cls("offline", **kwargs)
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=2600)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3200)
         )
         pcm = b"\x05\x00" * 16000
 
         try:
+            compactions = []
             for step in range(1, 6):
                 fr = _frame(step)
                 rec = ctx.start_turn(user_text="", frame=fr, receipt=f"ok_{step - 1}" if step > 1 else "")
@@ -521,8 +522,12 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
                 ]
                 assert chunks
                 ctx.finish_turn(rec, "".join(chunks), receipt=f"ok_{step}")
+                compactions.append(ctx.compactions)
 
             key = "input" if adapter_cls is ArkSeedAdapter else "messages"
+            # With the real system prompt, a second frame must still reuse
+            # the prefix. The third must exercise the token-budget rollover.
+            assert compactions[:3] == [0, 0, 1]
             assert payloads[1][key][: len(payloads[0][key])] == payloads[0][key]
             a1 = _count_media(payloads[0][key])[2]
             assert len(a1) == 1 and _count_media(payloads[1][key])[2] == a1

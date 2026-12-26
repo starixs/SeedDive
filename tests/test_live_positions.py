@@ -13,12 +13,131 @@ def row(index, role="AXLink", name="Download", **data):
     return dict(role=role, title=name, x=10, y=index * 20, w=80, h=12, **data)
 
 
+def ordinal(number):
+    suffix = "th" if 11 <= number % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return f"{number}{suffix}"
+
+
 @pytest.mark.parametrize("number, word", [(7, "seventh"), (8, "eighth"), (9, "ninth"), (10, "tenth")])
 def test_numbered_positions_match_spoken_positions(number, word):
     rows = [row(i, name=f"Result {i}") for i in range(1, 11)]
     assert match_ax(f"{number}th result", rows[::-1])[0] is rows[number - 1]
     assert match_ax(f"{word} result", rows) == match_ax(f"{number}th result", rows)
     assert match_ax(f"{number}th result", rows[: number - 1]) is None
+
+
+@pytest.mark.parametrize("number", [11, 12, 13, 20, 21, 22, 23, 101])
+def test_numbered_positions_past_ten_match_english_ordinals(number):
+    rows = [row(i, name=f"Result {i}") for i in range(1, number + 1)]
+    assert match_ax(f"{ordinal(number)} result", rows[::-1])[0] is rows[number - 1]
+    assert match_ax(f"the {ordinal(number)} result", rows)[0] is rows[number - 1]
+    assert match_ax(f"{ordinal(number)} result", rows[: number - 1]) is None
+
+
+@pytest.mark.parametrize(
+    "number, word",
+    [
+        (11, "eleventh"),
+        (12, "twelfth"),
+        (13, "thirteenth"),
+        (19, "nineteenth"),
+        (20, "twentieth"),
+        (30, "thirtieth"),
+        (100, "hundredth"),
+    ],
+)
+def test_spoken_ordinals_past_ten_match_numeric_positions(number, word):
+    rows = [row(i, name=f"Result {i}") for i in range(1, number + 1)]
+    assert match_ax(f"{word} result", rows)[0] is rows[number - 1]
+    assert match_ax(f"{word} result", rows) == match_ax(f"{ordinal(number)} result", rows)
+
+
+def test_a_malformed_numeric_ordinal_suffix_is_not_a_position():
+    rows = [row(i, name="Result") for i in range(15)]
+    assert match_ax("12st result", rows) is None
+
+
+@pytest.mark.parametrize(
+    "number, phrase",
+    [(21, "twenty-first"), (22, "twenty second"), (42, "forty-second"), (99, "ninety-ninth")],
+)
+def test_spoken_compound_ordinals_match_numeric_positions(number, phrase):
+    rows = [row(i, name=f"Result {i}") for i in range(1, number + 1)]
+    assert match_ax(f"{phrase} result", rows)[0] is rows[number - 1]
+    assert match_ax(f"{phrase} result", rows) == match_ax(f"{ordinal(number)} result", rows)
+    assert match_ax(f"{phrase} result", rows[: number - 1]) is None
+
+
+@pytest.mark.parametrize("target", ["Twenty-first Avenue", "the twenty-first Avenue link"])
+def test_missing_spoken_numbered_name_does_not_become_a_position(target):
+    rows = [row(i, name=f"{ordinal(number)} Avenue") for i, number in enumerate(range(10, 23))]
+    assert match_ax(target, rows) is None
+    rows[2]["title"] = "Twenty-First   Avenue"
+    assert match_ax(target, rows[::-1])[0] is rows[2]
+
+
+@pytest.mark.parametrize("target", ["25th Avenue", "the 25th Avenue link", "25th Avenue link, please!"])
+def test_missing_numbered_name_past_ten_does_not_become_a_position(target):
+    rows = [row(i, name=f"{ordinal(number)} Avenue") for i, number in enumerate(range(10, 23))]
+    assert match_ax(target, rows) is None
+    rows[2]["title"] = "25TH   Avenue"
+    assert match_ax(target, rows[::-1])[0] is rows[2]
+    assert match_ax("11th link", rows)[0] is rows[10]
+
+
+def test_a_spoken_ordinal_inside_a_visible_name_stays_literal():
+    wanted = row(0, "AXButton", "Twelfth Night")
+    other = row(1, "AXButton", "Night")
+    assert match_ax("Twelfth Night", [other, wanted])[0] is wanted
+    assert match_ax("Twelfth Night", [other]) is None
+
+
+@pytest.mark.parametrize("query", ["11th result", "eleventh result"])
+def test_an_ordinal_does_not_cross_into_a_different_action_label(query):
+    rows = [row(i, "AXButton", "View result") for i in range(10)]
+    rows.append(row(10, "AXButton", "Remove result"))
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+        assert match_ax("10th result", controls)[0] is rows[9]
+        assert match_ax("tenth result", controls)[0] is rows[9]
+
+
+@pytest.mark.parametrize("query", ["11th result", "eleventh result"])
+def test_action_series_compares_titles_before_descriptions(query):
+    rows = [row(i, "AXButton", "View result", label=f"Search result {i + 1}") for i in range(10)]
+    rows.append(row(10, "AXButton", "Remove result", label="Search result 11"))
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+        assert match_ax("10th result", controls)[0] is rows[9]
+    same = [row(i, "AXButton", "View result", label=f"Search result {i + 1}") for i in range(11)]
+    assert match_ax(query, same[::-1])[0] is same[10]
+
+
+def test_action_series_falls_back_to_other_names_without_titles():
+    rows = [dict(role="AXButton", label="View result", x=10, y=i * 20, w=80, h=12) for i in range(10)]
+    rows.append(dict(role="AXButton", label="Remove result", x=10, y=200, w=80, h=12))
+    for controls in (rows, rows[::-1]):
+        assert match_ax("11th result", controls) is None
+        assert match_ax("10th result", controls)[0] is rows[9]
+
+
+@pytest.mark.parametrize("query", ["21st result", "twenty-first result", "twenty first result"])
+def test_spoken_compound_ordinals_use_the_numbered_result_check(query):
+    rows = [row(i, "AXLink", f"Result {i}") for i in range(1, 21)]
+    rows.append(row(21, "AXLink", "Remove result"))
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+    numbered = [row(i, "AXLink", f"Result {i}") for i in range(1, 22)]
+    assert match_ax(query, numbered)[0] is numbered[20]
+
+
+@pytest.mark.parametrize("query", ["not the 11th, the 12th result", "11th or 12th result"])
+def test_conflicting_ordinals_decline_to_pick_a_row(query):
+    rows = [row(i, "AXLink", f"Result {i}") for i in range(1, 41)]
+    for controls in (rows, rows[::-1]):
+        assert match_ax(query, controls) is None
+    assert match_ax("the 11th result", rows)[0] is rows[10]
+    assert match_ax("the 12th result", rows)[0] is rows[11]
 
 
 @pytest.mark.parametrize("request_text", ["7th link", "7th Download link", "seventh Download link"])
@@ -138,6 +257,96 @@ def test_overlapping_aliases_cannot_change_the_position_by_input_order():
 def test_a_link_before_the_buttons_does_not_count_as_a_button(target):
     rows = [row(i, "AXButton", "下载") for i in range(1, 9)]
     assert match_ax(target, [row(0, "AXLink", "下载"), *rows])[0] is rows[6]
+
+
+@pytest.mark.parametrize(
+    "target, expected",
+    [
+        ("第二个按钮", 3),
+        ("点击第二个下载按钮", 3),
+        ("第2个下载按钮", 3),
+        ("倒数第二个下载按钮", 1),
+        ("倒数第2个按钮", 1),
+        ("第二个下载链接", 2),
+    ],
+)
+def test_chinese_position_counts_only_the_requested_role_even_when_it_is_outnumbered(target, expected):
+    roles = ["AXLink", "AXButton", "AXLink", "AXButton", "AXLink"]
+    rows = [row(i, role, "下载") for i, role in enumerate(roles)]
+    for controls in (rows, rows[::-1]):
+        assert match_ax(target, controls)[0] is rows[expected]
+
+
+def test_chinese_position_keeps_role_aliases_and_disabled_rows_during_recheck():
+    controls = [row(i, role, "下载") for i, role in enumerate(["button", "AXLink", "AXButton", "AXButton"])]
+    target = "第二个下载按钮"
+    resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=AsyncMock())
+
+    async def run():
+        saved = await resolver.find(target, wait_s=0)
+        assert saved is not None and saved.y == controls[2]["y"] + controls[2]["h"] // 2
+        assert await resolver.recheck(target, saved, candidates=controls[::-1]) is saved
+        controls[2]["enabled"] = False
+        assert await resolver.find(target, wait_s=0) is None
+        assert await resolver.recheck(target, saved, candidates=controls) is None
+        resolver.chooser.decide.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_ordinal_in_an_english_button_name_keeps_the_requested_role():
+    link = row(0, "AXLink", "7th Avenue")
+    button = row(1, "AXButton", "7th Avenue")
+    assert match_ax("button named 7th Avenue", [link]) is None
+    assert match_ax("button named 7th Avenue", [link, button])[0] is button
+
+
+@pytest.mark.parametrize("target", ["第二个下载按钮", "第2个下载按钮", "倒数第二个下载按键"])
+def test_count_visible_action_names_before_selecting_a_chinese_position(target):
+    rows = [row(i, "AXButton", name) for i, name in enumerate(["取消下载", "下载", "下载", "下载", "删除下载"])]
+    assert match_ax(target, rows[::-1])[0] is rows[2]
+
+
+@pytest.mark.parametrize("other", ["取消下载", "下载记录", "删除下载"])
+def test_a_missing_numbered_button_does_not_fall_back_to_a_link_or_different_action(other):
+    rows = [row(0, "AXLink", "下载"), row(1, "AXLink", "下载", enabled=False)]
+    chooser, grounder = AsyncMock(), AsyncMock()
+    grounder.locate.return_value = (50, 6)
+    for controls in (rows, rows + [row(2, "AXButton", other), row(3, "AXButton", other)]):
+        resolver = Resolver(AsyncMock(return_value=controls), grounder, lambda: object(), chooser=chooser)
+        assert asyncio.run(resolver.find("第二个下载按钮", wait_s=0)) is None
+    chooser.decide.assert_not_awaited()
+    grounder.locate.assert_not_awaited()
+
+
+def test_a_chinese_button_position_can_wait_for_the_next_ax_reply():
+    links = [row(i, "AXLink", "下载") for i in range(3)]
+    buttons = [row(i, "AXButton", "下载") for i in (3, 4)]
+    query = AsyncMock(side_effect=[links + buttons[:1], links + buttons])
+    resolver = Resolver(query, None, lambda: None, chooser=AsyncMock())
+    resolver._wait_for_retry = AsyncMock()
+    found = asyncio.run(resolver.find("第二个下载按钮"))
+    assert found is not None and found.role == "AXButton" and found.y == 86
+    assert query.await_count == 2
+    resolver.chooser.decide.assert_not_awaited()
+
+
+def test_recheck_does_not_reuse_a_visual_point_against_a_different_control_type():
+    target = "第二个下载按钮"
+    grounder = AsyncMock()
+    grounder.name = "fixture"
+    grounder.locate.return_value = (50, 6)
+    resolver = Resolver(AsyncMock(return_value=[]), grounder, lambda: object())
+
+    async def run():
+        saved = await resolver.find(target, wait_s=0)
+        assert saved is not None and saved.via == "grounder:fixture"
+        assert await resolver.recheck(target, saved, candidates=[]) is saved
+        links = [row(i, "AXLink", "下载") for i in range(2)]
+        assert await resolver.recheck(target, saved, candidates=links) is None
+        grounder.locate.assert_awaited_once()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("label", ["7th 上海按钮", "7th 上海"])

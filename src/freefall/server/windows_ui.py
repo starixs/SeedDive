@@ -14,7 +14,6 @@ import json
 import os
 import sys
 import threading
-import time
 import uuid
 
 from ..windows_pipe import lines
@@ -25,7 +24,6 @@ _loop = None
 _session = None
 _pending = {}
 _previous = None
-_prepared_mic = None
 _prepared_asr = None
 _paused_live_spec = None
 _paused_live_speak = False
@@ -85,40 +83,15 @@ def take_asr(spec, language):
     return recognizer(spec, language)
 
 
-def take_microphone():
-    """Each live agent gets a fresh detector, never a previous call's buffers."""
-    global _prepared_mic
-    if _prepared_mic is not None:
-        mic, _prepared_mic = _prepared_mic, None
-        return mic
-    from ..audio.windows_frontend import Microphone
-
-    return Microphone()
-
-
 def start():
-    global _enabled, _previous, _prepared_mic
+    global _enabled, _previous
     _enabled = True
     prepare_asr()
-    if os.environ.get("STARDIVE_FILTER_MIC") == "1":
-        # No dependency on the UI sending PCM: the island waits for live_on.
-        send("mic_loading")
-        try:
-            _prepared_mic = take_microphone()
-        except Exception:
-            send("mic_failed")
-            raise RuntimeError("Windows microphone initialization failed") from None
-        send("mic_ready")
     incoming = lines(sys.stdin.buffer)
     # One launcher-owned pipe per job. Consume the optional private preamble
     # before starting the regular reader; history cannot be an approval/PCM message.
     if os.environ.pop("STARDIVE_CONTEXT_PIPE", "") == "1":
         _previous = json.loads(next(incoming))
-    if os.environ.get("STARDIVE_SPEAKER", "off") != "off":
-        # Import native speech libraries before the input reader blocks in stdin.
-        from importlib import import_module
-
-        import_module("freefall.audio.windows_speaker")
 
     def reader():
         try:
@@ -195,91 +168,6 @@ def save_context(session):
     send("private_context", value=dict(tasks=tasks))
 
 
-# A 2048-byte PCM16 packet spans 42.7 ms at 24 kHz. The UI pipe can
-# deliver several together after a scheduling pause. Bound both count
-# and age, and never drop a prefix to make room for a later command.
-_MIC_BURST = 8
-_MIC_LIMIT = 24
-
-
-def _stop_backlog(session, agent, reason, arrived, **clocks):
-    if agent.mic_overflow or session.live is not agent or session._closed:
-        return
-    clocks["queue_age"] = (time.monotonic() - arrived) * 1000
-    timeline_mark("mic_overflow", reason=reason, clocks=clocks)
-    agent.mic_overflow = True
-    agent.mic_packets.clear()
-    send("problem", code="audio", text="本机处理积压，已停止通话。")
-
-    async def stop_current():
-        if session.live is agent:
-            await session.live_stop()
-
-    asyncio.create_task(stop_current())
-
-
-async def _filter_packets(session, agent):
-    # Keep stop requests and screen acknowledgements independent of CPU inference.
-    try:
-        while (
-            agent.mic_packets
-            and session.live is agent
-            and not session._closed
-            and not getattr(agent, "audio_paused", False)
-        ):
-            arrived, packet, generation = agent.mic_packets.popleft()
-            if generation != getattr(agent, "_generation", None):
-                continue
-            if time.monotonic() - arrived > 1.0:
-                _stop_backlog(session, agent, "queue_expired", arrived)
-                return
-            filtering = time.monotonic()
-            pcm = await asyncio.to_thread(agent.windows_input.push, packet)
-            if getattr(agent, "audio_paused", False):
-                return
-            filtered = time.monotonic()
-            blocked = getattr(agent, "audio_backpressured", None)
-            waiting = False
-            while (
-                session.live is agent
-                and not session._closed
-                and not agent.mic_overflow
-                and not getattr(agent, "audio_paused", False)
-            ):
-                if generation != getattr(agent, "_generation", None):
-                    break
-                if time.monotonic() - arrived > 1.0:
-                    _stop_backlog(
-                        session,
-                        agent,
-                        "sender_timeout" if waiting else "filter_timeout",
-                        arrived,
-                        filter=(filtered - filtering) * 1000,
-                        send_wait=(time.monotonic() - filtered) * 1000,
-                    )
-                    return
-                if blocked and blocked(len(pcm)):
-                    if not waiting:
-                        timeline_mark("seed_send_wait")
-                        waiting = True
-                    await asyncio.sleep(0.01)
-                    continue
-                if waiting:
-                    timeline_mark("seed_send_resume")
-                if getattr(agent, "_mic_delayed", False) and not agent.mic_packets:
-                    agent._mic_delayed = False
-                    timeline_mark("mic_recovered")
-                if not getattr(agent, "_first_filtered", False) and any(pcm):
-                    agent._first_filtered = True
-                    timeline_mark("mic_first_voice")
-                agent.feed_audio(pcm)
-                break
-    except Exception:
-        if session.live is agent:
-            send("problem", code="audio", text="本地语音过滤异常，已停止通话。")
-            await session.live_stop()
-
-
 def _has_active_windows_task(session) -> bool:
     live = getattr(session, "live", None)
     running_live = callable(getattr(live, "is_running_task", None)) and bool(live.is_running_task())
@@ -323,8 +211,6 @@ async def _set_live_audio(session, active: bool) -> None:
             if not session.turn_busy():
                 notify_muted_idle(session)
             return
-        if hasattr(agent, "mic_packets"):
-            agent.mic_packets.clear()
         spec = getattr(agent, "spec", None) or getattr(getattr(agent, "backend", None), "name", None)
         speak = bool(getattr(agent, "speak", False))
         pause_fn = getattr(agent, "pause_audio", None)
@@ -447,21 +333,6 @@ def _receive(msg):
                 if not getattr(session.live, "_first_packet", False):
                     session.live._first_packet = True
                     timeline_mark("mic_first_packet")
-                stream = getattr(session.live, "windows_input", None)
-                if stream is not None:
-                    agent = session.live
-                    if agent.mic_overflow:
-                        return
-                    if len(agent.mic_packets) >= _MIC_LIMIT:
-                        _stop_backlog(session, agent, "queue_full", agent.mic_packets[0][0])
-                        return
-                    if len(agent.mic_packets) >= _MIC_BURST and not getattr(agent, "_mic_delayed", False):
-                        agent._mic_delayed = True
-                        timeline_mark("mic_delayed")
-                    agent.mic_packets.append((time.monotonic(), pcm, getattr(agent, "_generation", None)))
-                    if agent.mic_task is None or agent.mic_task.done():
-                        agent.mic_task = asyncio.create_task(_filter_packets(session, agent))
-                    return
                 session.live.feed_audio(pcm)
         return
     key = msg.get("id")

@@ -55,6 +55,9 @@ import Testing
         "LiveActivity": { _ = try JSONDecoder().decode(LiveActivity.self, from: $0) },
         "AXQuery": { _ = try JSONDecoder().decode(AXQuery.self, from: $0) },
         "FrameRequest": { _ = try JSONDecoder().decode(FrameRequest.self, from: $0) },
+        "UIAction": { _ = try JSONDecoder().decode(UIAction.self, from: $0) },
+        "UISurface": { _ = try JSONDecoder().decode(UISurface.self, from: $0) },
+        "UISurfaceClose": { _ = try JSONDecoder().decode(UISurfaceClose.self, from: $0) },
     ]
 
     @Test func everySpecExampleDecodesIntoItsSwiftType() throws {
@@ -91,7 +94,8 @@ import Testing
         #expect(try keys(state.ax_focus!) == Set(focusProps?.keys ?? [:].keys))
         #expect(try keys(state).isSubset(of: known("ClientState")))
         let meta = FrameMeta(seq: 1, width: 2, height: 3, display: 1, scale: 2, changedRect: [], region: [0, 0, 1, 1], windows: 1,
-                             captured: 0.5, tileGrid: "AAAA", tileDiffRatio: 0.03125, tileRGBDiffRatio: 0.046875)
+                             captured: 0.5, tileGrid: "AAAA", tileDiffRatio: 0.03125, tileRGBDiffRatio: 0.046875,
+                             diffTiles: [[34, 142, 210, 14, 36]], diffTileOverflow: false)
         #expect(try keys(meta).isSubset(of: known("FrameMeta")))
         let el = AXElementInfo(role: "AXButton", title: "Go", x: 1, y: 2, w: 3, h: 4, n: 1, enabled: false,
                                help: "Go there", ancestor: "Toolbar", dialog: "Delete it?")
@@ -102,5 +106,6 @@ import Testing
         #expect(try keys(InputTextAppend(text: "click", liveProvider: LiveProviders.qwenDirect)).isSubset(of: known("InputTextAppend")))
         #expect(try keys(LiveStop()).isSubset(of: known("LiveStop")))
         #expect(try keys(LiveStop(keepTask: true)).isSubset(of: known("LiveStop")))
+        #expect(try keys(UIAction(surfaceID: "countdown_1", action: "timer_done", epoch: 3, context: ["ok": .bool(true)])).isSubset(of: known("UIAction")))
     }
 }

@@ -80,6 +80,87 @@ def test_busy_managed_db_survives_open_and_purge_failures(tmp_path, monkeypatch)
         reopened.close()
 
 
+@pytest.mark.parametrize("changed", [None, "", "-wal", "-shm"])
+def test_pending_owner_clear_never_follows_a_replacement_store(tmp_path, monkeypatch, changed):
+    from pathlib import Path
+
+    from freefall.skydive.memory_policy import resolve_managed_memory_policy
+
+    path = tmp_path / MANAGED_DB_FILENAME
+    ColdMemoryStore(path, encrypt=False).close()
+    session = Session(Config(data_dir=str(tmp_path), stt="none"), _FakeWS())
+    session.owner = True
+    session._client_memory_enabled = True
+
+    def busy(*args, **kwargs):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", busy)
+        session._purge_managed_fastbrain_db()
+    if changed is not None:
+        replacement = tmp_path / "replacement"
+        ColdMemoryStore(replacement, encrypt=False).close()
+        replacement.replace(Path(f"{path}{changed}"))
+    policy = resolve_managed_memory_policy(session)
+    assert session._pending_fastbrain_purge
+    assert policy.managed_disk is (changed is None)
+    assert policy.db_path == (path if changed is None else ":memory:")
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_enable_after_failed_owner_clear_keeps_a_new_database(tmp_path, monkeypatch, upgrade):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-replacement-fixture")
+    path = tmp_path / MANAGED_DB_FILENAME
+    with closing(ColdMemoryStore(path, encrypt=True)) as store:
+        store.write_file("saved", "original")
+
+    async def run():
+        session = Session(Config(stt="none", data_dir=str(tmp_path)), _FakeWS())
+        session.owner = True
+        session.set_memory("enabled", enabled=True)
+        with monkeypatch.context() as m:
+            m.setattr(sqlite3, "connect", Mock(side_effect=sqlite3.OperationalError("busy")))
+            session.set_memory("", enabled=False)
+        assert session._pending_fastbrain_purge
+        fresh = tmp_path / "new.sqlite"
+        with closing(ColdMemoryStore(fresh, encrypt=True)) as replacement:
+            replacement.write_file("saved", "new")
+        fresh.replace(path)
+
+        def connect():
+            return QwenDirectLiveAgent(session, adapter=qwen_realtime.QwenRealtimeAdapter("offline"))
+
+        agent = connect() if upgrade else None
+        session.set_memory("enabled", enabled=True)
+        if agent is None:
+            agent = connect()
+        else:
+            agent.refresh_user_context()
+        try:
+            assert agent.context.store.path == ":memory:"
+            assert session._pending_fastbrain_purge
+            assert agent.context.store.read_file("saved") is None
+        finally:
+            await agent.close()
+
+        with closing(ColdMemoryStore(path, encrypt=True)) as check:
+            assert check.read_file("saved") == "new"
+        # An explicit new clear targets the current file. Logical deletion is
+        # committed before vacuum gets a chance to run.
+        session.set_memory("", enabled=False, clear=True)
+        assert not session._pending_fastbrain_purge
+        with closing(ColdMemoryStore(path, encrypt=True)) as check:
+            assert check.read_file("saved") is None
+        await session.close()
+
+    asyncio.run(run())
+
+
 def test_failed_corrupt_purge_is_not_reported_as_complete(tmp_path, monkeypatch):
     path = tmp_path / MANAGED_DB_FILENAME
     path.write_bytes(b"not a database" * 64)
@@ -139,6 +220,42 @@ def test_open_keeps_committed_wal_for_the_matching_checkpoint(tmp_path, case):
     with closing(open_managed_cold_store(path, encrypt=False)) as recovered:
         assert recovered.db.execute("SELECT content FROM files").fetchall() == [("retained",)]
         assert recovered.db.execute("SELECT task_id FROM tasks").fetchall() == [("t",)]
+
+
+@pytest.mark.parametrize("winerror", [5, 32])
+@pytest.mark.parametrize("change", [None, "", "-wal", "-shm"])
+def test_shared_cleanup_rechecks_the_remaining_store_before_every_retry(tmp_path, monkeypatch, winerror, change):
+    from freefall.skydive.memory_policy import _remove_store_files, _store_identity
+
+    paths = {suffix: tmp_path / (MANAGED_DB_FILENAME + suffix) for suffix in ("", "-wal", "-shm")}
+    for candidate in paths.values():
+        candidate.write_bytes(b"original")
+    expected = _store_identity(paths[""])
+    attempts = []
+    unlink = type(tmp_path).unlink
+
+    def held(candidate, *args, **kwargs):
+        attempts.append(candidate)
+        if len(attempts) == 1:
+            if change is not None:
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(b"replaced")
+                replacement.replace(paths[change])
+            error = PermissionError("file in use")
+            error.winerror = winerror
+            raise error
+        return unlink(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "unlink", held)
+    if change is None:
+        _remove_store_files(paths[""], expected)
+        assert attempts == [paths[""], paths[""], paths["-wal"], paths["-shm"]]
+        assert not any(path.exists() for path in paths.values())
+    else:
+        with pytest.raises(OSError, match="changed"):
+            _remove_store_files(paths[""], expected)
+        assert attempts == [paths[""]]
+        assert all(path.read_bytes() == (b"replaced" if key == change else b"original") for key, path in paths.items())
 
 
 @pytest.mark.parametrize("suffix", ["-wal", "-shm"])

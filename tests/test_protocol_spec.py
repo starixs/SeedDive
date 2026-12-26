@@ -209,6 +209,8 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         tile_grid="AAAA",
         tile_diff_ratio=0.03125,
         tile_rgb_diff_ratio=0.046875,
+        diff_tiles=[[34, 142, 210, 14, 36]],
+        diff_tile_overflow=False,
     )
     assert not errors(envelope("media.frame.meta", meta))
     for bad in (
@@ -218,6 +220,11 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         {"tile_diff_ratio": 1.01},
         {"tile_rgb_diff_ratio": -0.5},
         {"tile_rgb_diff_ratio": 1.5},
+        {"diff_tiles": [[1, 2, 3, 4]]},
+        {"diff_tiles": [[1, 2, 3, 4, 5, 6]]},
+        {"diff_tiles": [[-1, 10, 20, 4, 4]]},
+        {"diff_tiles": [[1, 10, 20, 4, 4]] * 33},
+        {"diff_tile_overflow": "yes"},
     ):
         assert errors(envelope("media.frame.meta", meta | bad)), bad
 
