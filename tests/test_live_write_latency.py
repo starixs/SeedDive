@@ -359,3 +359,35 @@ def test_close_drains_new_write_registered_during_previous_write():
         assert not session._live_writes
 
     asyncio.run(run())
+
+
+def test_short_goal_uses_all_patterns_and_refreshes_literal_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+    monkeypatch.setattr(redaction, "_extra_envs", set())
+    agent = _agent(tmp_path)
+    ctx = agent.context
+
+    def goal(text):
+        ctx.start_turn(user_text=text, frame=None)
+        assert ctx._goal is not None
+        return ctx._goal[1]
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(redaction, "_environment_values", lambda *_: pytest.fail("unnecessary literal snapshot"))
+            assert goal("步骤 1") == "步骤 1"
+            assert goal("x://a@b") == "x://[redacted]@b"
+            assert goal("?key=z") == "?key=[redacted]"
+            assert goal("密码:123") == "密码:[redacted]"
+
+        name = "LIVE_GOAL_FIXTURE"
+        value = "例文" * 4
+        monkeypatch.setenv(name, value)
+        assert goal(value) == value
+        redaction.remember_env(name)
+        assert goal(value) == redaction.MARK
+        monkeypatch.setenv(name, "replaced")
+        assert goal(value + " replaced") == value + " " + redaction.MARK
+    finally:
+        ctx.store.close()

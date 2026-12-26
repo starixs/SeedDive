@@ -235,13 +235,27 @@ def batch_redactor(
         for value in values:
             if value in text:
                 text = text.replace(value, MARK)
-        if "://" in text:
-            text = _TOKEN.sub(_scrub_url_credentials, text)
-        for pattern, repl in _PATTERNS:
-            text = pattern.sub(repl, text)
-        return text
+        return _scrub_patterns(text)
 
     return scrub
+
+
+def redact_field(text: str, make_scrubber: Callable[[], Callable[[str], str]]) -> str:
+    """Scrub a single field without retaining values between operations."""
+    # All literal values, including proxy passwords and extra keys, are at
+    # least _MIN_SECRET_LEN characters. Even a short URL may need masking.
+    if len(text) < _MIN_SECRET_LEN:
+        return _scrub_patterns(text)
+    return make_scrubber()(text)
+
+
+def _scrub_patterns(text: str) -> str:
+    if "://" in text:
+        text = _TOKEN.sub(_scrub_url_credentials, text)
+    for pattern, repl in _PATTERNS:
+        if pattern.search(text):
+            text = pattern.sub(repl, text)
+    return text
 
 
 # A run of key characters, or one with a "****" mask in it (a server echoing

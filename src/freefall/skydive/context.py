@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ..redact import MARK as REDACT_MARK, batch_redactor, redact as _redact_secrets
+from ..redact import MARK as REDACT_MARK, batch_redactor, redact as _redact_secrets, redact_field
 from .vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
@@ -2074,6 +2074,9 @@ class ContextManager:
     def _memory_scrubber(self) -> Callable[[str], str]:
         return _redact_secrets
 
+    def _scrub_memory_field(self, text: str) -> str:
+        return redact_field(text, self._memory_scrubber)
+
     def _record_goal(
         self,
         step_id: int,
@@ -2082,7 +2085,7 @@ class ContextManager:
         audio_wav: bytes | None = None,
         append_text: bool = False,
     ) -> None:
-        cleaned = sanitize_memory_text(user_text.strip(), scrub=self._memory_scrubber()) if user_text else ""
+        cleaned = sanitize_memory_text(user_text.strip(), scrub=self._scrub_memory_field) if user_text else ""
         if not cleaned and not audio_wav:
             return
         if self._goal is not None and self._goal[0] == step_id:
