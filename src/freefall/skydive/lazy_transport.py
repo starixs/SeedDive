@@ -77,6 +77,7 @@ class LazyTransport:
         self._max_pending_bytes = max_pending_bytes
         self._turn: _Turn | None = None
         self._warmup: _Warmup | None = None
+        self._failed_warmup: _Warmup | None = None
         self._last = (-1, -1)
         self._last_prewarm_key: tuple[int, int] = (-1, -1)
         self._cancelled = -1
@@ -147,6 +148,7 @@ class LazyTransport:
         if not self.can_prewarm or epoch <= self._cancelled or not self._allowed(epoch, utterance_id):
             return
         self._cancel_idle()
+        self._failed_warmup = None
         self._last_prewarm_key = max(self._last_prewarm_key, (epoch, utterance_id))
         deadline = asyncio.get_running_loop().time() + self._handshake_timeout_s
 
@@ -155,7 +157,16 @@ class LazyTransport:
                 self._check(self._turn)
             elif self._closed or epoch <= self._cancelled or not self._allowed(epoch, utterance_id):
                 return
-            await self._open(deadline)
+            try:
+                await self._open(deadline)
+            except Exception:
+                # Once the pump adopts the warmup it observes the failure directly.
+                # Otherwise the same utterance must consume it after the slot reopens.
+                warmup = self._warmup
+                if warmup and warmup.task is asyncio.current_task() and not self._closed and epoch > self._cancelled:
+                    self._failed_warmup = warmup
+                    self._arm_idle(self._last)
+                raise
 
         task = asyncio.create_task(warm())
         self._warmup = _Warmup(epoch, utterance_id, task)
@@ -316,7 +327,8 @@ class LazyTransport:
         try:
             self._check(t)
             was_connected = getattr(self._adapter, "_ws", None) is not None
-            warmup, self._warmup = self._warmup, None
+            warmup = self._warmup or self._failed_warmup
+            self._warmup = self._failed_warmup = None
             if warmup is not None:
                 # QwenDuplex calls prewarm(wire_epoch, uid) before bumping wire_epoch += 1
                 # on the same utterance's first send()/stream(). Treat an uncancelled
@@ -466,7 +478,7 @@ class LazyTransport:
         try:
             await asyncio.sleep(self._tail)
             if not self._closed and self._last == key and self._turn is None:
-                self._warmup = None
+                self._warmup = self._failed_warmup = None
                 _log.info("lazy_transport_idle_disconnect key=%s tail_s=%.1f", key, self._tail)
                 await self._adapter.disconnect_idle()
         finally:
@@ -476,6 +488,8 @@ class LazyTransport:
     def mark_cancelled(self, epoch: int, *, clear_audio: bool = False) -> None:
         """Publish cancellation on the owner loop before its authority or epoch changes."""
         self._cancelled = max(epoch, self._cancelled)
+        if self._failed_warmup and (self._closed or self._failed_warmup.epoch <= epoch):
+            self._failed_warmup = None
         t = self._turn
         if t and t.key[0] <= epoch:
             t.preserve_socket = clear_audio and not t.committing

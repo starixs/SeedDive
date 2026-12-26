@@ -23,6 +23,7 @@ from websockets.exceptions import ConnectionClosed
 
 from ..config import Config
 from ..providers.base import ProviderError
+from ..skydive.adapters.qwen_realtime import INSPECTION_NOTICE, is_inspection_refusal
 from ..skydive.vision import REALTIME_MAX_IMAGE_BYTES
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, MissingLiveKey, resample_pcm16
@@ -79,7 +80,7 @@ def _error(event: dict) -> str:
         return "Qwen rejected the API key or its permissions"
     if any(k in code for k in ("arrearage", "insufficient", "balance", "limit", "quota", "throttl")):
         return "Qwen rate limit or quota exceeded"
-    if any(k in code for k in ("data_inspection", "datainspection", "content_filter", "safety", "inappropriate")):
+    if is_inspection_refusal(err):
         return "Qwen safety filter blocked the request"
     if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found")):
         return "Qwen model is unavailable"
@@ -120,6 +121,7 @@ class QwenOmniBackend:
         self._response_id = None
         self._retired: set[str] = set()
         self.failure = ""
+        self.terminal_error: str | None = None
 
     def url(self) -> str:
         return f"wss://{self.host}/api-ws/v1/realtime?" + urlencode({"model": self.model})
@@ -162,6 +164,7 @@ class QwenOmniBackend:
         self._speaking = False
         self._retired.clear()
         self.failure = ""
+        self.terminal_error = None
         self._seen.clear()
         try:
             async with asyncio.timeout(18):
@@ -181,6 +184,8 @@ class QwenOmniBackend:
             raise
         except Exception as exc:
             await self.close()
+            if isinstance(exc, ConnectionClosed) and exc.rcvd is not None and exc.rcvd.code == 4422:
+                raise ProviderError(INSPECTION_NOTICE) from None
             raise ProviderError(f"Qwen Live connection failed ({type(exc).__name__})") from None
 
     async def _read(self) -> dict:
@@ -377,16 +382,22 @@ class QwenOmniBackend:
                     # us. This rejection applies only to a late function reply.
                     err = ev.get("error") or {}
                     message = str(err.get("message", "")).lower() if isinstance(err, dict) else ""
-                    if message.startswith("unknown function call id"):
+                    if is_inspection_refusal(err):
+                        self.terminal_error = INSPECTION_NOTICE
+                    elif message.startswith("unknown function call id"):
                         log.warning("Qwen Live: ignored expired function reply after interruption")
                         continue
                     self.failure = _error(ev)
-                    yield LiveEvent("error", text=_error(ev))
+                    yield LiveEvent("error", text=self.failure)
                     break
         except ConnectionClosed as exc:
-            self.failure = "Qwen Live disconnected"
+            if exc.rcvd is not None and exc.rcvd.code == 4422:
+                self.terminal_error = INSPECTION_NOTICE
+                self.failure = "Qwen safety filter blocked the request"
+            else:
+                self.failure = "Qwen Live disconnected"
             log.warning("Qwen Live: transport closed code=%s", exc.rcvd.code if exc.rcvd else "no_status")
-            yield LiveEvent("error", text="Qwen Live disconnected")
+            yield LiveEvent("error", text=self.failure)
         except Exception as exc:
             self.failure = "Qwen Live protocol error"
             log.warning("Qwen Live: protocol error (%s)", type(exc).__name__)
