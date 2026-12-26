@@ -145,6 +145,18 @@ impl RaixisProfile {
         }
     }
 
+    fn same_access(&self, other: &Self) -> bool {
+        self.signed == other.signed
+            && self.expired == other.expired
+            && self.realtime == other.realtime
+            && self.qwen_realtime == other.qwen_realtime
+            && self.can_spend() == other.can_spend()
+    }
+
+    fn can_spend(&self) -> bool {
+        self.credits > 0 && self.debt <= 0
+    }
+
     pub fn validate_for_run(&self) -> Result<(), String> {
         if !self.signed {
             return Err(if self.expired {
@@ -153,21 +165,37 @@ impl RaixisProfile {
                 "请先登录锐识账号".into()
             });
         }
-        if self.debt > 0 || self.credits <= 0 {
+        if !self.can_spend() {
             return Err("锐识积分不足或存在欠费，请检查账号。".into());
         }
         Ok(())
     }
 }
 
-/// Only explicit account changes retire pending lookups. No network work runs under this lock.
+#[derive(Clone, Copy)]
+pub(crate) struct AccountLookup {
+    revision: u64,
+    order: u64,
+}
+
+/// Login and logout invalidate old reads. Within a login, remember the newest successful request.
 #[derive(Default)]
 struct AccountState {
     revision: u64,
+    issued: u64,
+    accepted: u64,
     profile: Option<RaixisProfile>,
 }
 
 impl AccountState {
+    fn begin(&mut self) -> AccountLookup {
+        self.issued += 1;
+        AccountLookup {
+            revision: self.revision,
+            order: self.issued,
+        }
+    }
+
     fn check(&self, expected: u64) -> Result<(), String> {
         if self.revision != expected {
             return Err("账号已更改，请重新开始。".into());
@@ -175,14 +203,26 @@ impl AccountState {
         Ok(())
     }
 
-    fn update(&mut self, lookup: Option<u64>, profile: Option<RaixisProfile>) -> Result<(), String> {
-        if let Some(expected) = lookup {
-            self.check(expected)?;
-        } else {
-            self.revision = self.revision.wrapping_add(1);
+    fn finish(&mut self, lookup: AccountLookup, profile: Option<RaixisProfile>) -> Result<(), String> {
+        self.check(lookup.revision)?;
+        let Some(incoming) = profile else {
+            return Ok(());
+        };
+        if lookup.order <= self.accepted {
+            // A concurrent page refresh must not reject a usable task just because its balance changed.
+            if self.profile.as_ref().is_some_and(|p| p.same_access(&incoming)) {
+                return Ok(());
+            }
+            return Err("账号状态已更新，请重新检查。".into());
         }
-        self.profile = profile;
+        self.accepted = lookup.order;
+        self.profile = Some(incoming);
         Ok(())
+    }
+
+    fn replace(&mut self, profile: Option<RaixisProfile>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.profile = profile;
     }
 }
 
@@ -349,11 +389,24 @@ impl SessionHost {
             .unwrap_or(false)
     }
 
-    pub fn update_raixis_profile(&self, lookup: Option<u64>, profile: Option<RaixisProfile>) -> Result<(), String> {
+    pub fn replace_account(&self, profile: Option<RaixisProfile>) -> Result<(), String> {
         self.raixis_profile
             .lock()
             .map_err(|_| "账号状态暂时无法确认")?
-            .update(lookup, profile)
+            .replace(profile);
+        Ok(())
+    }
+
+    pub fn begin_lookup(&self) -> Result<AccountLookup, String> {
+        Ok(self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?.begin())
+    }
+
+    pub fn finish_lookup(&self, lookup: AccountLookup, result: &Result<Value, String>) -> Result<(), String> {
+        let profile = result.as_ref().ok().map(RaixisProfile::from_bridge_value);
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .finish(lookup, profile)
     }
 
     pub fn account_status(&self) -> Result<(u64, bool), String> {
@@ -2806,27 +2859,69 @@ mod tests {
     fn an_old_account_reply_cannot_replace_a_login_or_restore_a_logout() {
         for signed_in in [false, true] {
             let mut account = AccountState::default();
-            let old = account.revision;
+            let first = account.begin();
+            let old = account.begin();
             let previous = RaixisProfile {
                 signed: true,
                 credits: 0,
                 ..Default::default()
             };
-            account.update(Some(old), Some(previous.clone())).unwrap();
+            account.finish(first, Some(previous.clone())).unwrap();
             let next = signed_in.then(|| RaixisProfile {
                 signed: true,
                 credits: 1,
                 ..Default::default()
             });
-            account.update(None, next).unwrap();
-            assert!(account.update(Some(old), Some(previous)).is_err());
-            assert!(account.check(old).is_err());
+            account.replace(next);
+            assert!(account.finish(old, Some(previous)).is_err());
+            assert!(account.check(old.revision).is_err());
             assert_eq!(account.profile.as_ref().map(|p| p.credits), signed_in.then_some(1));
 
-            let current = account.revision;
-            account.update(Some(current), Some(RaixisProfile::default())).unwrap();
+            let current = account.begin();
+            account.finish(current, Some(RaixisProfile::default())).unwrap();
             assert!(!account.profile.unwrap().signed);
         }
+    }
+
+    #[test]
+    fn newer_failed_queries_do_not_cancel_a_pending_account_check() {
+        let mut account = AccountState::default();
+        let first = account.begin();
+        let second = account.begin();
+        account.finish(second, None).unwrap();
+        assert!(account.profile.is_none());
+        let ready = RaixisProfile {
+            signed: true,
+            credits: 8,
+            ..Default::default()
+        };
+        account.finish(first, Some(ready)).unwrap();
+        let third = account.begin();
+        account.finish(third, None).unwrap();
+        assert_eq!(account.profile.unwrap().credits, 8);
+    }
+
+    #[test]
+    fn a_late_lookup_can_agree_with_but_never_replace_a_newer_balance() {
+        let mut account = AccountState::default();
+        let old_denial = account.begin();
+        let old_balance = account.begin();
+        let newest = account.begin();
+        let profile = |credits| RaixisProfile {
+            signed: true,
+            credits,
+            ..Default::default()
+        };
+        account.finish(newest, Some(profile(7))).unwrap();
+        account.finish(old_balance, Some(profile(8))).unwrap();
+        assert!(account.finish(old_denial, Some(profile(0))).is_err());
+        assert_eq!(account.profile.as_ref().unwrap().credits, 7);
+
+        let old_success = account.begin();
+        let signed_out = account.begin();
+        account.finish(signed_out, Some(RaixisProfile::default())).unwrap();
+        assert!(account.finish(old_success, Some(profile(8))).is_err());
+        assert!(!account.profile.unwrap().signed);
     }
 
     #[test]

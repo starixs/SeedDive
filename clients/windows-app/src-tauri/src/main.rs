@@ -939,10 +939,11 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             let (revision, signed) = host.account_status()?;
             account = Some(revision);
             if !signed {
-                // The lookup itself publishes only current results. Never write them a second time.
-                let lookup = execute(app.clone(), json!({"op": "whoami"}));
+                let lookup = host.begin_lookup()?;
+                let result = read_account(app.clone());
+                host.finish_lookup(lookup, &result)?;
                 if op == "live"
-                    && let Err(error) = lookup
+                    && let Err(error) = result
                 {
                     host.check_account(revision)?;
                     return Err(error);
@@ -955,11 +956,25 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             host.run_live(app.clone(), req, account)
         };
     }
-    let lookup = if op == "whoami" {
-        Some(app.state::<session_host::SessionHost>().account_status()?.0)
-    } else {
-        None
-    };
+    if op == "whoami" {
+        let host = app.state::<session_host::SessionHost>();
+        let lookup = host.begin_lookup()?;
+        let result = read_account(app.clone());
+        host.finish_lookup(lookup, &result)?;
+        return result;
+    }
+    execute_bridge(app, req, op)
+}
+
+fn read_account(app: AppHandle) -> Result<Value, String> {
+    let value = execute_bridge(app, json!({"op": "whoami"}), "whoami")?;
+    if value["signed"].as_bool().is_none() {
+        return Err("账号状态暂时无法确认".into());
+    }
+    Ok(value)
+}
+
+fn execute_bridge(app: AppHandle, req: Value, op: &str) -> Result<Value, String> {
     let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
         Some(ASR_INSTALL.try_lock().map_err(|_| "已有模型正在下载")?)
@@ -1173,16 +1188,14 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         json!({"event":"bridge_exit","exit_code":status,"ok":result.is_ok()}),
     );
     // Publish a successful account change before allowing another job to start.
-    if matches!(op, "whoami" | "login" | "logout")
+    if matches!(op, "login" | "logout")
         && let Ok(ref val) = result
     {
-        let profile = (op != "logout").then(|| session_host::RaixisProfile::from_bridge_value(val));
+        let profile = (op == "login").then(|| session_host::RaixisProfile::from_bridge_value(val));
         let host = app.state::<session_host::SessionHost>();
-        let updated = host.update_raixis_profile(lookup, profile);
-        if matches!(op, "login" | "logout") {
-            host.disconnect();
-            app.state::<brain_manager::BrainManager>().stop_resident();
-        }
+        let updated = host.replace_account(profile);
+        host.disconnect();
+        app.state::<brain_manager::BrainManager>().stop_resident();
         updated?;
     }
     drop(_running_guard);
