@@ -533,6 +533,95 @@ def test_verified_short_approval_resumes_without_uploading_reply(monkeypatch, re
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("timing", ["before", "onset", "partial", "replaced", "after", "after_partial"])
+def test_equal_clock_ticks_bind_approval_to_its_original_prompt(monkeypatch, timing):
+    async def run():
+        peer = _Peer([_Turn("done 已完成")])
+        async with live(monkeypatch, [peer], make_lock(lambda _: OWNER)) as (agent, client, mic, _):
+            mic.text = "确认"
+            if timing in ("after", "after_partial", "replaced"):
+                agent._pending_confirm = pending_click()
+            if timing in ("partial", "after_partial"):
+                agent.feed_audio(VOICE[:480])
+                if timing == "partial":
+                    agent._pending_confirm = pending_click()
+                mic.now += 0.02
+                agent.feed_audio_packet(VOICE[480:], 1, mic.now)
+                await mic.feed(29)
+            elif timing == "onset":
+                # Speech starts before the prompt but the 100 ms detector
+                # does not open until after the prompt is installed.
+                await mic.feed(2)
+                agent._pending_confirm = pending_click()
+                await mic.feed(28)
+            else:
+                await mic.feed(30)
+            if timing in ("before", "replaced"):
+                # Replacement deliberately reuses the same token and payload.
+                agent._pending_confirm = pending_click()
+            current = agent._pending_confirm
+            speech = agent.duplex.current
+            assert speech is not None and current is not None
+            # Coarse clocks can give both events exactly the same timestamp.
+            speech.created_mono = current.created_at
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            await until(lambda: agent.turn and agent.turn.done())
+            if timing not in ("after", "after_partial"):
+                assert not client.commands and agent.stats["commands_dispatched"] == 0
+                assert agent._pending_confirm is current and not client.answers
+                assert not uploaded(peer)
+                previous = agent.turn
+                await mic.say("确认", n=30)
+                await until(lambda: agent.turn and agent.turn is not previous and agent.turn.done())
+            assert client.commands == ["click 320 200"]
+            assert client.answers == ["已完成"] and agent._pending_confirm is None
+            assert uploaded(peer) == bytes(1280)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("queued_during_prompt", [False, True])
+def test_queued_text_approval_cannot_confirm_a_replacement(monkeypatch, queued_during_prompt):
+    async def run():
+        peer = _Peer([_Turn("done 已完成")])
+        async with live(monkeypatch, [peer]) as (agent, client, _mic, _):
+            emitted = AsyncMock(wraps=client.session.emit)
+            monkeypatch.setattr(client.session, "emit", emitted)
+            if queued_during_prompt:
+                agent._pending_confirm = pending_click()
+            assert agent.submit_text("确认")
+            current = agent._pending_confirm = pending_click()
+            await until(lambda: agent.turn and agent.turn.done())
+            assert agent._pending_confirm is current and not client.commands
+            assert not uploaded(peer) and not client.answers
+            assert not [c for c in emitted.await_args_list if c.args[0] == "say"]
+            previous = agent.turn
+            # A mixed microphone packet cannot authorize speech, but it must
+            # never prevent an explicit text reply to the visible prompt.
+            agent.feed_audio(VOICE[:240])
+            agent._pending_confirm = pending_click()
+            agent.feed_audio(VOICE[240:480])
+            assert agent.submit_text("确认")
+            await until(lambda: agent.turn and agent.turn is not previous and agent.turn.done())
+            assert agent._pending_confirm is None and client.commands == ["click 320 200"]
+            assert [c.kwargs["text"] for c in emitted.await_args_list if c.args[0] == "say"] == ["已完成"]
+
+    asyncio.run(run())
+
+
+def test_screen_wake_cannot_consume_a_confirmation(monkeypatch):
+    async def run():
+        async with live(monkeypatch, []) as (agent, client, _mic, dial):
+            current = agent._pending_confirm = pending_click()
+            await agent._run_utterance(None, "[SCREEN EVENT: change]")
+            assert agent._pending_confirm is current
+            assert not client.commands and not client.answers
+            dial.assert_not_called()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("reply", ["取消", "拒绝", "提前确认"])
 def test_discarded_confirmation_does_not_block_next_command(monkeypatch, reply):
     async def run():

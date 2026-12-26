@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .. import raixis_auth
 from ..act.keys import parse_combo
@@ -132,7 +132,6 @@ DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 # Request up to 2048px on the long edge when escalating from cruise (768t) to inspect (2048t).
 INSPECT_CAPTURE_MAX_EDGE = 2048
 INSPECT_FRAME_WAIT_S = 0.8
-_TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
     {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
 )
@@ -218,6 +217,13 @@ class _PendingClickInspect:
         )
 
 
+class _TurnAuthority(NamedTuple):
+    scope: tuple[Any, ...]
+    generation: int
+    held_at_start: bool
+    confirmation: object | None
+
+
 @dataclass
 class _PendingConfirm:
     token: str
@@ -228,6 +234,13 @@ class _PendingConfirm:
     sensitive_intent: bool
     goal_text: str
     created_at: float = field(default_factory=time.monotonic)
+    # Never copy a token or a command into the audio queue. Even identical
+    # replacements get distinct identities, independent of clock precision.
+    marker: object = field(default_factory=object, init=False, repr=False, compare=False)
+    audio_packets: int | None = field(default=None, init=False, repr=False, compare=False)
+
+    def record_packet(self) -> None:
+        self.audio_packets = (self.audio_packets or 0) + 1
 
 
 def _replay_norm_key(cmd: ActionCommand) -> str | None:
@@ -1693,6 +1706,11 @@ class QwenDirectLiveAgent:
     def feed_audio_packet(self, payload: bytes, seq: int | None, client_ts: float | None) -> None:
         if self._closed or self._audio_paused or not payload:
             return
+        pending = self._pending_confirm
+        if pending is not None and pending.audio_packets is None:
+            # The first packet completed after the prompt may contain bytes
+            # already received before it. Do not grant that packet as new.
+            pending.audio_packets = -1 if self._pcm16_buf else 0
         if self.duplex:
             self._pcm16_buf.extend(payload)
             if self.flywheel is not None:
@@ -1731,10 +1749,12 @@ class QwenDirectLiveAgent:
             queued = not self._queue.empty()
             protected = self._busy or queued or self.holding_input()
             was_speaking = self.vad.is_speaking
+            if self._pending_confirm is not None:
+                self._pending_confirm.record_packet()
             onset, utt = self.vad.feed_with_gate(chunk, self.onset_gate, protected=protected)
             if not was_speaking and self.vad.is_speaking:
                 self._cancel_idle_timer()
-                self._speech_authority = self._capture_authority()
+                self._speech_authority = self._capture_authority(onset_packets=self.vad.onset_chunks)
             if onset and protected and not self._barge_recording:
                 if queued or self._speech_checks or not self._cancel_event.is_set():
                     self._begin_interruption()
@@ -2716,15 +2736,23 @@ class QwenDirectLiveAgent:
     def _sharing_disabled(self) -> bool:
         return self.s.capture_mode == "app" and not (isinstance(self.s.target_app, str) and self.s.target_app.strip())
 
-    def _capture_authority(self) -> _TurnAuthority:
-        return (
+    def _capture_authority(self, *, onset_packets: int | None = None) -> _TurnAuthority:
+        pending = self._pending_confirm
+        # Text is bound at submission. For voice, all packets which opened
+        # the gate must have arrived under the same prompt, including the
+        # first voiced packet before the detector made its decision.
+        marker = None
+        if pending is not None and (onset_packets is None or 0 < onset_packets <= (pending.audio_packets or 0)):
+            marker = pending.marker
+        return _TurnAuthority(
             self._sharing_scope(),
             self.s._frame_generation,
             self.s.guard_tripped() or self.s.frames_held is not None,
+            marker,
         )
 
     def _authority_block_reason(self, authority: _TurnAuthority) -> str | None:
-        scope, start_gen, held_at_start = authority
+        scope, start_gen, held_at_start, _ = authority
         if self._closed or self.s.stopping:
             return "cancelled"
         if self._sharing_scope() != scope:
@@ -3007,12 +3035,13 @@ class QwenDirectLiveAgent:
         )
         self._clicked_field = None
         pending_confirm_for_turn = self._pending_confirm
-        if (
-            pending_confirm_for_turn is not None
-            and utterance_started_at is not None
-            and utterance_started_at < pending_confirm_for_turn.created_at
+        if pending_confirm_for_turn is not None and (
+            turn_authority.confirmation is not pending_confirm_for_turn.marker
+            or not (audio_pcm or text_input)
+            or (utterance_started_at is not None and utterance_started_at < pending_confirm_for_turn.created_at)
         ):
-            # Speech/text that began before the confirmation prompt was shown can never approve or cancel it.
+            # A reply must belong to the exact prompt present at input onset.
+            # Equal timestamps neither establish nor invalidate that binding.
             if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                 await self.duplex.clear_active_audio()
             elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):

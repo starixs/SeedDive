@@ -250,6 +250,8 @@ class QwenDuplex:
             self.calibrate = False
         a = self.agent
         target = self.current.eou.closure.target_silence_ms if self.current else 600
+        if a._pending_confirm is not None:
+            a._pending_confirm.record_packet()
         try:
             events = self.gate.feed_packet(
                 packet,
@@ -305,7 +307,7 @@ class QwenDuplex:
                     or self.finishing is not None
                 )
                 speech = Speech(
-                    a._capture_authority(),
+                    a._capture_authority(onset_packets=event.onset_packets),
                     (self.epoch, str(event.utterance_id)),
                     event.speech_ts,
                     busy,

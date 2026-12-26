@@ -30,6 +30,8 @@ class GateEvent:
     speech_ts: float | None
     silent_ms: int
     reason: str = ""
+    # Consecutive voiced packets which established onset, excluding silent pre-roll.
+    onset_packets: int = 0
 
 
 class AudioGate:
@@ -128,6 +130,7 @@ class AudioGate:
             self._speech_ts,
             self._silent,
             reason,
+            self._hits if kind == "open" else 0,
         )
 
     def drain_window_metrics(self):
