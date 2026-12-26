@@ -25,6 +25,11 @@ KEY = (1, "one")
 EXPECTED = dict(expected_model_sha256=MODEL_SHA256)
 
 
+@pytest.fixture(autouse=True)
+def _clear_speaker_threshold_env(monkeypatch):
+    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+
+
 def test_manifest_and_install(tmp_path, monkeypatch):
     assert MODEL_SHA256 == "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5"
     assert emb.MODELS[emb.VAD][0] == "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
@@ -86,6 +91,24 @@ def test_trim_normalize_and_enroll():
             encoder.enroll_16k(pcm)
     with pytest.raises(ValueError, match="Insufficient"):
         SpeakerEncoder(extractor=extract, voiced_samples=lambda x: 31999).enroll_16k(SECOND * 4)
+
+
+def test_quiet_short_speech_survives_trimming():
+    encoder = SpeakerEncoder(extractor=lambda _: OWNER)
+    soft = np.full(320 * 17, 0.005, dtype=np.float32)
+    np.testing.assert_array_equal(encoder.extract_16k(soft, minimum_s=0.28), OWNER)
+    # Quiet consonants leave only 260 ms above the trim threshold: kept only for VAD-gated short segments.
+    soft[:640] = soft[-640:] = 0.002
+    assert encoder.extract_16k(soft, minimum_s=0.28) is None
+    np.testing.assert_array_equal(encoder.extract_16k(soft, minimum_s=0.28, allow_untrimmed_short=True), OWNER)
+    # AC zero crossings inside a 250 ms short clip must still pass when allow_untrimmed_short=True.
+    ac = np.sin(np.linspace(0, 40 * np.pi, 4000, dtype=np.float32)) * 0.005
+    ac[0] = ac[-1] = 0.002
+    ac[100::50] = 0.0
+    np.testing.assert_array_equal(encoder.extract_16k(ac, minimum_s=0.25, allow_untrimmed_short=True), OWNER)
+    assert encoder.extract_16k(soft[:3200], minimum_s=0.28, allow_untrimmed_short=True) is None
+    assert encoder.extract_16k(np.zeros_like(soft), minimum_s=0.28, allow_untrimmed_short=True) is None
+    assert encoder.extract_16k(np.pad(soft[:3200], 1600), minimum_s=0.28, allow_untrimmed_short=True) is None
 
 
 @pytest.mark.parametrize("bad", [np.zeros(192), np.ones(191), np.full(192, np.nan), np.full(192, np.inf)])
@@ -166,14 +189,15 @@ def test_upload_and_execution(policy):
     assert lock.can_upload(*KEY) == (not strict)
 
     async def run():
-        await lock.feed_16k(*KEY, FRAME, voiced=False)
+        silence = bytes(len(FRAME))
+        await lock.feed_16k(*KEY, silence, voiced=False)
         for _ in range(49):
             assert await lock.feed_16k(*KEY, FRAME, voiced=True) == "pending"
         assert not calls and not lock.can_dispatch_action(*KEY)
         assert lock.take_buffered_audio(*KEY) == b""
         assert await lock.feed_16k(*KEY, FRAME, voiced=True) == "verified"
         assert lock.can_dispatch_action(*KEY) and lock.can_upload(*KEY)
-        assert lock.take_buffered_audio(*KEY) == (FRAME * 51 if strict else b"")
+        assert lock.take_buffered_audio(*KEY) == (silence + SECOND if strict else b"")
         assert lock.take_buffered_audio(*KEY) == b""
         await lock.feed_16k(*KEY, SECOND, voiced=True)
         assert calls == [16000]
@@ -184,61 +208,98 @@ def test_upload_and_execution(policy):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("score,decision", [(0.25, "cancel_to_closed"), (0.49, "cancel_to_closed"), (0.51, "verified")])
-def test_threshold(score, decision):
-    lock = make_lock(lambda x: OWNER * score + OTHER * np.sqrt(1 - score**2), verify_window_s=0.85)
+def embedding_at(score):
+    return OWNER * score + OTHER * np.sqrt(1 - score**2)
+
+
+@pytest.mark.parametrize(
+    "frames,score,reason",
+    [
+        (10, 1.0, "too_short"),
+        (14, 1.0, "too_short"),
+        (15, 0.42, ""),
+        (17, 0.42, ""),
+        (22, 0.42, ""),
+        (26, 0.33, "mismatch"),
+        (26, 0.39, "mismatch"),
+        (49, 0.42, ""),
+        (50, 0.42, "mismatch"),
+        (50, 0.46, ""),
+        (60, 0.44, "mismatch"),
+    ],
+)
+def test_final_threshold_uses_only_voiced_duration(frames, score, reason):
+    lock = make_lock(lambda _: embedding_at(score))
     lock.begin_utterance(*KEY)
-    assert not lock.can_upload(*KEY)
-    first = asyncio.run(lock.feed_16k(*KEY, FRAME * 43, voiced=True))
-    if score < 0.30:
-        # Clearly non-owner score rejects immediately mid-sentence.
-        assert first == "cancel_to_closed"
-    elif score < 0.50:
-        # Borderline mid-sentence score defers (zero upload) and rejects cleanly at final=True.
-        assert first == "pending" and not lock.can_upload(*KEY)
-        assert asyncio.run(lock.feed_16k(*KEY, b"", voiced=False, final=True)) == "cancel_to_closed"
-    else:
-        assert first == "verified"
+    prefix = FRAME * 8
+
+    async def run():
+        assert await lock.feed_16k(*KEY, prefix, voiced=False) == "pending"
+        assert await lock.feed_16k(*KEY, FRAME * (frames - 1), voiced=True) == "pending"
+        assert not lock.can_upload(*KEY) and lock.take_buffered_audio(*KEY) == b""
+        result = await lock.feed_16k(*KEY, FRAME, voiced=True, final=True)
+        assert result == ("cancel_to_closed" if reason else "verified")
+        assert lock.state.reason == reason
+        assert lock.can_dispatch_action(*KEY) == lock.can_upload(*KEY) == (not reason)
+        assert lock.take_buffered_audio(*KEY) == (b"" if reason else prefix + FRAME * frames)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "score,first,final",
+    [
+        (0.25, "cancel_to_closed", "cancel_to_closed"),
+        (0.29, "pending", "cancel_to_closed"),
+        (0.42, "pending", "verified"),
+        (0.46, "verified", "verified"),
+    ],
+)
+def test_short_discount_applies_only_at_final(score, first, final):
+    lock = make_lock(lambda _: embedding_at(score), verify_window_s=0.85)
+    lock.begin_utterance(*KEY)
+    assert asyncio.run(lock.feed_16k(*KEY, FRAME * 43, voiced=True)) == first
+    if first == "pending":
+        assert lock.state.reason == "borderline_deferred"
+        assert not lock.can_upload(*KEY) and not lock.take_buffered_audio(*KEY)
+    assert asyncio.run(lock.feed_16k(*KEY, b"", voiced=False, final=True)) == final
     assert lock.state.similarity == pytest.approx(score)
-    if decision == "cancel_to_closed":
+    if final == "cancel_to_closed":
         assert lock.state.reason == "mismatch" and not lock.can_dispatch_action(*KEY)
         assert not lock.can_upload(*KEY) and not lock.take_buffered_audio(*KEY)
 
 
-def test_short_command_verifies_on_final_and_borderline_recovers_on_full_utterance():
-    """Short >=0.45s commands verify on final=True; borderline 1s clips re-verify on full utterance."""
+@pytest.mark.parametrize(
+    "frames,score,settings,decision",
+    [
+        (17, 0.54, {}, "cancel_to_closed"),
+        (17, 0.56, {}, "verified"),
+        (50, 0.56, {}, "cancel_to_closed"),
+        (50, 0.61, {}, "verified"),
+        (17, 0.37, {"threshold": 0.40}, "cancel_to_closed"),
+        (17, 0.52, {"threshold": 0.55}, "verified"),
+        (17, 0.52, {"threshold": 0.55, "defer_floor": 0.53}, "cancel_to_closed"),
+        (13, 0.61, {"min_final_voiced_s": 0.25}, "verified"),
+    ],
+)
+def test_threshold_overrides(monkeypatch, frames, score, settings, decision):
+    monkeypatch.setenv("SKYDIVE_SPEAKER_THRESHOLD", "0.60")
+    lock = make_lock(lambda _: embedding_at(score), **settings)
+    lock.begin_utterance(*KEY)
+    assert asyncio.run(lock.feed_16k(*KEY, FRAME * frames, voiced=True, final=True)) == decision
 
+
+def test_borderline_recovers_on_full_utterance():
     async def run():
-        # 1. Short 0.60s command (30 voiced frames < 1.0s) verifies cleanly on final=True.
-        lock = make_lock(lambda x: OWNER)
+        scores = iter([0.29, 0.60])
+        lock = make_lock(lambda _: embedding_at(next(scores)))
         lock.begin_utterance(*KEY)
-        for _ in range(30):
-            assert await lock.feed_16k(*KEY, FRAME, voiced=True) == "pending"
+        assert await lock.feed_16k(*KEY, SECOND, voiced=True) == "pending"
+        assert lock.state.reason == "borderline_deferred"
+        assert not lock.can_upload(*KEY) and not lock.can_dispatch_action(*KEY)
+        assert await lock.feed_16k(*KEY, FRAME * 30, voiced=True) == "pending"
         assert await lock.feed_16k(*KEY, b"", voiced=False, final=True) == "verified"
-        assert lock.can_dispatch_action(*KEY)
-
-        # 2. Very short 0.20s noise (10 voiced frames < 0.45s) still rejects as too_short.
-        lock.begin_utterance(1, "short_noise")
-        for _ in range(10):
-            assert await lock.feed_16k(1, "short_noise", FRAME, voiced=True) == "pending"
-        assert await lock.feed_16k(1, "short_noise", b"", voiced=False, final=True) == "cancel_to_closed"
-        assert lock.state.reason == "too_short"
-
-        # 3. Borderline 1s score (0.40) defers without guillotining, then passes on full 1.6s utterance (0.60).
-        scores = [0.40, 0.60]
-
-        def progressive_extract(_samples):
-            s = scores.pop(0)
-            return OWNER * s + OTHER * np.sqrt(1 - s**2)
-
-        lock2 = make_lock(progressive_extract)
-        lock2.begin_utterance(*KEY)
-        assert await lock2.feed_16k(*KEY, SECOND, voiced=True) == "pending"
-        assert lock2.state.reason == "borderline_deferred"
-        assert not lock2.can_upload(*KEY) and not lock2.can_dispatch_action(*KEY)
-        assert await lock2.feed_16k(*KEY, FRAME * 30, voiced=True) == "pending"
-        assert await lock2.feed_16k(*KEY, b"", voiced=False, final=True) == "verified"
-        assert lock2.can_dispatch_action(*KEY) and lock2.state.similarity == pytest.approx(0.60)
+        assert lock.can_dispatch_action(*KEY) and lock.state.similarity == pytest.approx(0.60)
 
     asyncio.run(run())
 
@@ -385,9 +446,10 @@ def test_env_threshold_below_default_defer_floor_never_crashes(monkeypatch):
         monkeypatch.setenv("SKYDIVE_SPEAKER_THRESHOLD", raw)
         disabled = SpeakerExecutionLock("s", None, encoder=SpeakerEncoder(extractor=lambda _: OWNER))
         assert disabled.state.status == "disabled"
-        enabled = make_lock(lambda _: OWNER)
-        assert enabled._threshold == pytest.approx(float(raw))
-        assert enabled._defer_floor == pytest.approx(float(raw))
+        enabled = make_lock(lambda _: embedding_at(0.285))
+        enabled.begin_utterance(*KEY)
+        result = asyncio.run(enabled.feed_16k(*KEY, SECOND, voiced=True))
+        assert result == ("pending" if raw == "0.29" else "verified")
     # Explicit invalid defer_floor > threshold still raises.
     with pytest.raises(ValueError, match="Invalid speaker verification settings"):
         make_lock(lambda _: OWNER, threshold=0.30, defer_floor=0.40)

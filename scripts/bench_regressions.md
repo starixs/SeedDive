@@ -11,8 +11,12 @@ python -m pytest tests/test_bench_regressions.py
 
 The default checks the set of published raw files against the sections in
 the report, the planned count within each recorded scenario, run IDs,
-timing values, success flags, endpoint outcomes and a fresh rendering of
-BENCHMARKS.md. It does not execute the printed reproduction commands.
+timing values, success flags and endpoint outcomes. It regenerates both
+`BENCHMARKS.md` and `src/freefall/model_picks.json` in memory and checks each
+against the checkout. A missing or stale picks file fails `published-model-picks`
+even when the page is current. Repeated JSON keys in a planner trial are
+rejected before scoring. The check leaves both files untouched and does
+not execute the printed reproduction commands.
 Those commands preserve custom client execution, rendering and accessibility
 delays (milliseconds) and the per-run timeout (seconds).
 
