@@ -171,6 +171,7 @@ def test_roi_post_click_1080p_focus_caret_detected():
 def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monkeypatch):
     """When a raw binary frame arrives microseconds before its `media.frame.meta`,
     pre-click ROI guard picks the newest `meta_received` grid frame and stays zero-decode."""
+    brain_host.as_brain_host(monkeypatch, "macos")
     w, h = 1280, 800
     base = Image.new("RGB", (w, h), (240, 242, 245))
     swapped = base.copy()
@@ -188,10 +189,12 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
         s.mode = "drive"
         s.modes.add("drive")
         s.platform = "macos"
+        s.owner = True
+        s.capabilities.add("seed.direct")
         s.ring.push(f1)
         s.ring.push(f2)
         s.ring.push(f3_no_meta)
-        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter(), heartbeat_s=0.04, db_path=":memory:")
 
         def _forbid_open(*args, **kwargs):
             raise AssertionError("must not fall back to PIL.Image.open when a newer meta_received grid frame exists")
@@ -202,9 +205,17 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
             receipt, control = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
             assert receipt.startswith("skipped_roi_mutated(")
             assert control == "observe"
-            _, ctrl2 = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
-            _, ctrl3 = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
-            assert ctrl2 == "observe" and ctrl3 == "failed"
+            assert not any(m["type"] == "computer.commands" for m in ws.messages)
+            # Continuing animation goes to the client's final review after one reobservation.
+            source = f2
+            for seq, image in ((4, base), (5, swapped)):
+                newer = _frame_with_grid(image, seq=seq, t=s.clock.now())
+                s.ring.push(newer)
+                receipt, control = await agent._dispatch_dsl(cmd, source, frame_ts=time.monotonic())
+                assert control == "observe" and receipt.startswith("dispatched_")
+                source = newer
+            commands = [c["line"] for m in ws.messages if m["type"] == "computer.commands" for c in m["data"]["cmds"]]
+            assert commands == ["click 640 400"] * 2
         finally:
             await agent.close()
 

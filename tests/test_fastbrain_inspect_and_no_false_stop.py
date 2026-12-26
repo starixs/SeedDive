@@ -7,8 +7,8 @@ import pytest
 
 import brain_host
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.context import DEFAULT_SYSTEM_PROMPT
 from freefall.skydive.dsl import parse_dsl_line
+from freefall.skydive.progress import TaskProgress
 from test_qwen_direct_session import _StubAdapter
 from test_qwen_live_control import Client
 from test_realtime_inspect_roi import _RecordingRealtimeAdapter
@@ -21,11 +21,9 @@ def mac_host(monkeypatch):
 
 
 def test_early_inspect_rule_reaches_the_model():
-    rule = next(line for line in DEFAULT_SYSTEM_PROMPT.splitlines() if "step 1 or 2" in line.lower())
-    assert all(term in rule for term in ("cruise", "inspect", "full-screen", "inspect X Y"))
     agent = QwenDirectLiveAgent(Client("success").session, adapter=_StubAdapter([]), db_path=":memory:")
-    prompt = agent.context.system_prompt
-    assert "第 1 步或第 2 步" in prompt and "全屏高清" in prompt and "inspect X Y" in prompt
+    rule = next(line for line in agent.context.system_prompt.splitlines() if "第 1 步或第 2 步" in line)
+    assert all(term in rule for term in ("巡航帧", "主动输出 inspect", "全屏高清", "inspect X Y", "局部高清"))
 
 
 def test_automatic_inspect_keeps_full_screen_and_only_explicit_focus_crops(monkeypatch):
@@ -103,6 +101,57 @@ def test_repeated_button_does_not_stall_or_poison_first_click_of_later_turns():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("reason", ["click_cycle", "oscillation", "no_progress"])
+def test_old_failed_zone_does_not_mask_stalls_elsewhere(reason):
+    progress = TaskProgress()
+    frame = _jpeg(1000, 1000, (20, 20, 20))
+    for _ in range(2):
+        progress.observe_click(
+            parse_dsl_line("click 100 100"),
+            frame_jpeg=frame,
+            frame_w=1000,
+            frame_h=1000,
+            receipt="effect_unknown",
+            failed=True,
+        )
+    assert progress.consume_inspect_flag() == ("click_loop", None)
+    dark, light = bytes(1024), bytes([200]) * 1024
+    progress.seed_initial_state(frame, frame_luma=dark)
+    for i, point in enumerate([(800, 800), (900, 900)] * 3):
+        before, after = (dark, light) if i % 2 == 0 else (light, dark)
+        verdict = progress.evaluate_step(
+            verbs=["click"],
+            click_points=[point],
+            before_luma=before if reason == "oscillation" else None,
+            after_luma=after if reason == "oscillation" else None,
+            verified_pixel_change=reason == "click_cycle",
+        )
+        assert progress.consume_inspect_flag() != ("click_loop", None)
+        if verdict.should_halt:
+            break
+    assert verdict.should_halt and verdict.halt_reason == reason
+    assert "同一区域" not in progress.limit_message()
+
+
+def test_distinct_unresponsive_points_do_not_report_a_repeated_button():
+    progress = TaskProgress()
+    frame = _jpeg(2000, 1000, (20, 20, 20))
+    # 10 normalized units are 20 physical pixels, outside the 16px button radius.
+    for x in (100, 110, 120, 130, 140):
+        progress.observe_click(
+            parse_dsl_line(f"click {x} 500"),
+            frame_jpeg=frame,
+            frame_w=2000,
+            frame_h=1000,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+        )
+        verdict = progress.evaluate_step(verbs=["click"], click_points=[(x, 500)], click_frame_size=(2000, 1000))
+        assert progress.consume_inspect_flag() != ("click_loop", None)
+    assert verdict.should_halt and verdict.halt_reason == "no_progress"
+    assert "同一区域" not in progress.limit_message(f"stall:{verdict.halt_reason}")
+
+
 @pytest.mark.parametrize("case", ["animation", "stale_target", "stale_context"])
 def test_replans_on_fresh_frame_without_charging_click_failures(case):
     async def run():
@@ -164,6 +213,44 @@ def test_missing_ack_locks_same_turn_but_new_interrupted_request_starts_clean():
             await agent._run_utterance(bytes(640), interrupted=True)
             assert client.commands == ["click 320 200", "click 640 400"]
             assert "prev_receipt:" not in adapter.turn_texts[0]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_new_audio_request_supersedes_pending_confirmation_and_can_retry_previous_open():
+    async def run():
+        holder = []
+
+        def on_cmd(ws, session, cmd):
+            observed = {"via": "none", "posted": "0"}
+            if len(ws.commands) == 1:
+                session.resolve(cmd["cmd_id"], {"ok": False, "error": "open_not_found", "observed": observed})
+            elif cmd["line"].startswith("click "):
+                observed.update(confirm_token="once", confirm_summary="确认发送？")
+                session.resolve(cmd["cmd_id"], {"ok": False, "error": "local_ax_guard_confirm", "observed": observed})
+            else:
+                session.state.update(frontmost_app="FakeApp", frontmost_bundle="org.test.FakeApp")
+                opened = {"open": "app", "opened_app": "FakeApp", "opened_bundle": "org.test.FakeApp"}
+                session.resolve(cmd["cmd_id"], {"ok": True, "observed": opened})
+                asyncio.get_running_loop().call_soon(_push_frame, session, 2, 640, 400, _jpeg(640, 400, (90, 90, 90)))
+
+        ws = _FakeMacWS(holder, on_command=on_cmd)
+        s = _make_mac_session(ws)
+        holder.append(s)
+        adapter = _ScriptedAdapter(["open FakeApp", "click 500 500", "open FakeApp", "done ok"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.05, db_path=":memory:")
+        await agent.start()
+        try:
+            _push_frame(s, 1, 640, 400, _jpeg(640, 400, (40, 20, 20)))
+            await agent._run_utterance(None, "请帮我检查", text_input=True, skip_fast_lane=True)
+            assert ws.answers[-1]["options"] == ["允许本次", "取消"]
+            await agent._run_utterance(bytes(640))
+            assert "confirm_allow" in adapter.seen_texts[2]
+            assert [cmd["line"] for cmd in ws.commands] == ['open "FakeApp"', "click 320 200", 'open "FakeApp"']
+            assert "confirm_token" not in ws.commands[-1]
+            assert ws.answers[-1]["text"] == "ok"
         finally:
             await agent.close()
 

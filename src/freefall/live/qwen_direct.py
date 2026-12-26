@@ -1085,11 +1085,11 @@ class QwenDirectLiveAgent:
             )
         )
         prompt += (
-            "10. 巡航帧（cruise）是低分辨率快速预览图。第 1 步或第 2 步遇到小字列表、密集工具栏、表格、菜单、"
+            "9. 巡航帧（cruise）是低分辨率快速预览图。第 1 步或第 2 步遇到小字列表、密集工具栏、表格、菜单、"
             "小图标、小按钮、棋牌或游戏格子，或没有把握精确点击时，优先主动输出 inspect 查看全屏高清大图。"
             "已知大致区域时可输出 inspect X Y 局部高清放大。看清后再点击，不要在低清图上反复盲点。\n"
         )
-        next_rule = 11
+        next_rule = 10
         if self._can_open():
             prompt = prompt.replace(
                 "- click X Y",
@@ -3838,6 +3838,8 @@ class QwenDirectLiveAgent:
                         else:
                             if index == 0 and pending_confirm_for_turn is not None:
                                 pending_confirm_for_turn = None
+                                # Only the first model command disambiguates a new audio request from approval.
+                                self._reset_replay_state()
                             rcpt, control = await self._dispatch_dsl(
                                 cmd,
                                 raw_frame,
@@ -4463,6 +4465,7 @@ class QwenDirectLiveAgent:
                     verified_write=step_verified_write,
                     verified_pixel_change=step_pixel_changed,
                     click_points=step_click_points,
+                    click_frame_size=(raw_frame.width, raw_frame.height),
                     had_failure=False,
                     is_pure_observe=is_pure_observe,
                 )

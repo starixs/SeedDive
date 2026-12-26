@@ -500,6 +500,7 @@ class TaskProgress:
         verified_write: bool = False,
         verified_pixel_change: bool = False,
         click_points: Sequence[tuple[int, int]] = (),
+        click_frame_size: tuple[int, int] | None = None,
         had_failure: bool = False,
         is_pure_observe: bool = False,
     ) -> StepOutcomeVerdict:
@@ -591,6 +592,7 @@ class TaskProgress:
         self.had_external_since_note = True
         previous_click = self._last_click_point
         self._last_click_point = click_points[-1] if click_points else None
+        zone = self._find_zone(self._last_click_point, click_frame_size) if self._last_click_point else None
         resolved_after_luma = _resolve_luma(after_jpeg, after_luma)
         if verified_write:
             self.record_artifact_progress()
@@ -614,6 +616,7 @@ class TaskProgress:
                 after_rgb=after_rgb,
             )
             changed = verified_pixel_change or coarse_changed
+            no_visual_change = any(r.endswith("->dispatched_no_visual_change") for r in receipts)
             small_local_change = bool(verified_pixel_change and not coarse_changed)
             fine_hash = _fine_frame_hash(after_jpeg)
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
@@ -630,20 +633,18 @@ class TaskProgress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "scroll_no_progress"
-            elif click_points and (
-                any(zone.hits >= 2 for zone in self.click_zones)
-                or (previous_click is not None and _click_pts_near(previous_click, click_points[-1]))
-            ):
-                # A repeating button (including one over animation) is not a navigation cycle.
-                progressed = changed and not any(r.endswith("->dispatched_no_visual_change") for r in receipts)
-                if not progressed:
-                    self._pending_inspect = ("click_loop", None)
+            elif zone is not None and zone.hits >= 2:
+                # observe_click already requested a full-screen inspection for this button.
+                progressed = changed and not no_visual_change
                 self.stall_reason = "" if progressed else "same_zone_click"
                 self.stall_score = 0.0
+            elif changed and no_visual_change and click_points and previous_click == click_points[-1]:
+                # Animation before dispatch is neither a navigation cycle nor evidence of a successful click.
+                self.stall_reason = ""
             elif not changed and not page_changed and not novel_note_written:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
-                self.stall_reason = "same_zone_click" if any(v in _CLICK_VERBS for v in norm_verbs) else "no_progress"
+                self.stall_reason = "no_progress"
             else:
                 if small_local_change and self._record_small_click_and_check_cycle(click_points):
                     stall_delta = 2.0
@@ -748,10 +749,11 @@ class TaskProgress:
             is_observe_only=is_observe_only,
         )
 
-    def _find_zone(self, x_px: int, y_px: int, frame_w: int = 0, frame_h: int = 0) -> ClickZoneState | None:
+    def _find_zone(self, point: tuple[int, int], frame_size: tuple[int, int] | None) -> ClickZoneState | None:
         for zone in self.click_zones:
-            if zone.frame_w > 0 and frame_w > 0 and (zone.frame_w != frame_w or zone.frame_h != frame_h):
+            if frame_size is not None and frame_size != (zone.frame_w, zone.frame_h):
                 continue
+            x_px, y_px = _norm_to_px(*point, zone.frame_w, zone.frame_h)
             dx = zone.x_px - x_px
             dy = zone.y_px - y_px
             if dx * dx + dy * dy <= AVOID_RADIUS_SQ:
@@ -793,7 +795,6 @@ class TaskProgress:
 
         x_norm = int(action.args["x"])
         y_norm = int(action.args["y"])
-        x_px, y_px = _norm_to_px(x_norm, y_norm, frame_w, frame_h)
 
         # If a non-failed click genuinely moved the screen forward, drop stale dead zones.
         if not failed and (
@@ -806,7 +807,7 @@ class TaskProgress:
             self.click_zones.clear()
             return None
 
-        zone = self._find_zone(x_px, y_px, frame_w, frame_h)
+        zone = self._find_zone((x_norm, y_norm), (frame_w, frame_h))
         if zone is not None:
             if zone.anchor_jpeg is not None and not _frame_stalled(
                 zone.anchor_jpeg, frame_jpeg, before_luma=zone.anchor_luma, after_luma=frame_luma
@@ -841,6 +842,7 @@ class TaskProgress:
                 zone.prompted = False
             return zone
 
+        x_px, y_px = _norm_to_px(x_norm, y_norm, frame_w, frame_h)
         new_zone = ClickZoneState(
             x_px=x_px,
             y_px=y_px,
@@ -907,7 +909,7 @@ class TaskProgress:
             detail = "，最后在等待画面更新"
         elif self.scrolls:
             detail = f"，最后连续滚动了 {self.scrolls} 次"
-        elif any(z.hits >= 2 for z in self.click_zones):
+        elif self.stall_reason == "same_zone_click":
             detail = "，最后连续点击同一区域未见进展"
         return f"本轮已到步数上限{detail}{steps_note}，尚未确认任务完成。当前进度与笔记已保存，说「继续」或告诉我接下来要做哪一步。"
 
