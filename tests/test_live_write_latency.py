@@ -6,10 +6,12 @@ import threading
 import urllib.request
 from types import SimpleNamespace
 
+import pytest
+
 import freefall.redact as redaction
 from freefall.config import Config
 from freefall.server.session import Session
-from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS, _table_counts
+from test_lane_c_readonly_and_memory import _frame, _new_hosted_agent, _RecordingWS, _table_counts
 
 
 def _agent(tmp_path):
@@ -150,6 +152,82 @@ def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch)
                     release.set()
                     await task
                 assert agent.context._proxy_snapshot is None
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoke_on_ack", [False, True])
+def test_first_typed_local_action_does_not_query_proxies_before_dispatch_or_on_loop(
+    tmp_path, monkeypatch, revoke_on_ack
+):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        session = agent.s
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.state["frontmost_app"] = "Safari"
+        session.ring.push(_frame())
+        loop_thread = threading.get_ident()
+        events = []
+
+        async def dispatch(lines, *, step):
+            events.append("dispatch")
+            step.sent = True
+            step.acknowledged_at = 1.0
+            if revoke_on_ack:
+                agent.context.revoke_all(writer_active=True)
+            return ["ok"]
+
+        def lookup():
+            events.append("loop" if threading.get_ident() == loop_thread else "worker")
+            return {}
+
+        monkeypatch.setattr(session, "live_act", dispatch)
+        monkeypatch.setattr(urllib.request, "getproxies", lookup)
+        try:
+            await agent.run_text_once("往下滑")
+            assert agent.stats["local_fast_lane_hits"] == 1
+            if revoke_on_ack:
+                assert not agent.context._live_actions
+                assert agent.context._proxy_snapshot is None
+                assert events == ["dispatch"]
+            else:
+                assert len(agent.context._live_actions) == 1
+                assert events == ["dispatch", "worker"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_late_transcript_uses_live_scrubber(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    password = "synthetic-transcript-secret"
+    on_loop = []
+    owner = threading.get_ident()
+
+    def lookup():
+        if threading.get_ident() == owner:
+            on_loop.append(True)
+        return {"https": "http://demo:" + password + "@localhost"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", lookup)
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        try:
+            ctx = agent.context
+            turn = ctx.start_turn(user_text="original", frame=None)
+            on_loop.clear()
+            ctx.append_turn_user_text(f"transcript {password}")
+            assert password not in turn.user_text
+            assert "transcript [redacted]" in turn.user_text
+            assert not on_loop
         finally:
             await agent.close()
 

@@ -2172,6 +2172,7 @@ class QwenDirectLiveAgent:
                     self.stats["roi_blocks"] += 1
                     return False
 
+        memory_revision = self.context.revoke_generation
         # Retire pre-streamed audio via LazyTransport ONLY after fast-lane has confirmed takeover.
         if prestreamed_audio:
             await self._retire_prestreamed_audio("local_fast_lane")
@@ -2277,6 +2278,14 @@ class QwenDirectLiveAgent:
             self.stats["local_fast_lane_hits"] += 1
             self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
             self._unconfirmed = ""
+            # The first typed command may bypass start(). Prepare its
+            # memory only after dispatch, without reattaching a revoked turn.
+            if self._closed or self.context.revoke_generation != memory_revision:
+                return True
+            if self.context._proxy_snapshot is None:
+                await self._prepare_memory_redaction()
+                if self._closed or self.context.revoke_generation != memory_revision:
+                    return True
             # Record action in ContextManager so subsequent cloud turns remain coherent.
             for line in planned.lines:
                 self.context.remember_action(line, "ok")

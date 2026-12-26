@@ -2164,7 +2164,7 @@ class ContextManager:
     def append_turn_user_text(self, text: str) -> None:
         """Append late-arriving text (e.g. ASR transcript) onto the current open turn."""
         if self._window_turns and text:
-            safe = sanitize_memory_text(text)
+            safe = sanitize_memory_text(text, scrub=self._memory_scrubber())
             cur = self._window_turns[-1]
             cur.user_text = f"{cur.user_text}\n{safe}" if cur.user_text else safe
             self._record_goal(cur.step_id, user_text=safe, append_text=True)
