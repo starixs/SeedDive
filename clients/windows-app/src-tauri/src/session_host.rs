@@ -211,6 +211,9 @@ enum HostCmd {
         stream_id: String,
         text: String,
     },
+    DismissInk {
+        latest: bool,
+    },
     ConfirmDecision {
         confirm_id: String,
         approved: bool,
@@ -432,6 +435,10 @@ impl SessionHost {
         self.send_cmd(HostCmd::LiveText { stream_id, text })
     }
 
+    pub fn dismiss_ink(&self, latest: bool) {
+        let _ = self.send_cmd(HostCmd::DismissInk { latest });
+    }
+
     /// Submit a user confirmation decision from the island overlay over the WS control lane.
     pub fn reply_confirm(&self, confirm_id: String, approved: bool) -> Result<(), String> {
         self.send_cmd(HostCmd::ConfirmDecision { confirm_id, approved })
@@ -547,6 +554,15 @@ fn run_session_worker(
                 }
                 session.take();
                 unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
+            }
+            Ok(HostCmd::DismissInk { latest }) => {
+                if let Some(s) = &mut session {
+                    let _ = if latest {
+                        s.client.dismiss_latest()
+                    } else {
+                        s.client.dismiss_ink()
+                    };
+                }
             }
             Ok(HostCmd::Stop) => {
                 if let Some(ref mut s) = session {
@@ -957,6 +973,13 @@ fn execute_task(
                     stop_err = Some("已停止。".into());
                     break;
                 }
+                Ok(HostCmd::DismissInk { latest }) => {
+                    let _ = if latest {
+                        session.client.dismiss_latest()
+                    } else {
+                        session.client.dismiss_ink()
+                    };
+                }
                 Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
                     if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
                         decision.get_or_insert((confirm_id, approved));
@@ -1159,7 +1182,7 @@ fn execute_task(
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm);
         let _ = s.client.release_input();
     } else if let Some(card) = pending_confirm.take() {
-        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": card.id}));
+        dismiss_card(app, &card, false);
     }
     if drop_session {
         *slot = None;
@@ -1319,6 +1342,8 @@ fn execute_live(
     let live_max = freefall_client_core::runner::live_max_duration();
     let mut hit_limit = false;
     let mut pending_confirm: Option<Card> = None;
+    let mut card_audio_floor = u32::MAX;
+    let mut spoken_answer = None;
 
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
@@ -1353,7 +1378,7 @@ fn execute_live(
             break;
         }
 
-        let mut decision = None;
+        let mut decision = spoken_answer.take();
         // Process urgent host commands (`Stop`, `LiveAudio`, `LiveText`, `ConfirmDecision`, `MemorySync`).
         let mut stop_now = false;
         loop {
@@ -1426,6 +1451,13 @@ fn execute_live(
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
                     }
+                }
+                Ok(HostCmd::DismissInk { latest }) => {
+                    let _ = if latest {
+                        session.client.dismiss_latest()
+                    } else {
+                        session.client.dismiss_ink()
+                    };
                 }
                 Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
                     if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
@@ -1503,7 +1535,7 @@ fn execute_live(
             Ok(ev) => ev,
             Err(err) => {
                 if let Some(card) = pending_confirm.take() {
-                    let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": card.id}));
+                    dismiss_card(app, &card, false);
                 }
                 let _ = session.client.release_input();
                 *slot = None;
@@ -1570,6 +1602,18 @@ fn execute_live(
                             }
                             break;
                         }
+                    }
+                }
+                BrainEvent::LiveTranscript(tr) if tr.confirm_id.is_some() => {
+                    if let Some(card) = &pending_confirm
+                        && Instant::now() < card.deadline
+                        && session.client.review_active(&card.wire_id)
+                        && bridge.active.load(Ordering::Acquire)
+                        && let Some(approved) =
+                            spoken_decision(tr, &card.wire_id, card_audio_floor, bridge.seq.load(Ordering::Acquire))
+                    {
+                        // Drain Stop, disconnect and physical takeover before a spoken answer, too.
+                        spoken_answer = Some((card.id.clone(), approved));
                     }
                 }
                 BrainEvent::LiveTranscript(tr) => {
@@ -1658,6 +1702,9 @@ fn execute_live(
                     }
                 }
                 BrainEvent::ConfirmRequest(r) => {
+                    // No speech already in flight can authorize this card. Discard 300 ms of settling audio.
+                    voice_player.flush();
+                    card_audio_floor = bridge.seq.load(Ordering::Acquire).saturating_add(15);
                     begin_island_confirm(
                         app,
                         &mut session.client,
@@ -2429,6 +2476,26 @@ fn wait_for_island(rx: &mpsc::Receiver<bool>, deadline: Instant, cancelled: &Ato
     false
 }
 
+fn spoken_decision(
+    tr: &freefall_client_core::protocol::brain::LiveTranscript,
+    id: &str,
+    floor: u32,
+    latest: u32,
+) -> Option<bool> {
+    if tr.role != Speaker::User
+        || tr.is_final != Some(true)
+        || tr.confirm_id.as_deref() != Some(id)
+        || !tr.audio_seq.is_some_and(|seq| seq > floor && seq <= latest)
+    {
+        return None;
+    }
+    match tr.text.as_str() {
+        "确认" | "允许本次" | "allow once" => Some(true),
+        "取消" | "拒绝" => Some(false),
+        _ => None,
+    }
+}
+
 fn begin_island_confirm(
     app: &AppHandle,
     client: &mut Client<PrioritizedWsTransport>,
@@ -2442,6 +2509,11 @@ fn begin_island_confirm(
         return; // A duplicate cannot extend the original deadline.
     }
     fail_closed_confirm(app, client, pending);
+    let local = request.confirm_id.starts_with("local-");
+    if local && !client.review_active(&request.confirm_id) {
+        let _ = client.send_confirm_reply(&request.confirm_id, false);
+        return;
+    }
     let Some(card) = Card::new(&request.confirm_id, request.countdown_s, limit, now) else {
         let _ = client.send_confirm_reply(&request.confirm_id, false);
         return;
@@ -2459,8 +2531,14 @@ fn begin_island_confirm(
                     .confirmations_cancelled
                     .load(Ordering::Acquire)
                 && app_ui.get_webview_window("island").is_some_and(|win| {
-                    let _ = win.unminimize();
-                    win.show().is_ok() && win.is_visible().unwrap_or(false)
+                    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+                    crate::island::set_no_activate(&win, true);
+                    let Ok(hwnd) = win.hwnd() else { return false };
+                    // SAFETY: the owned island is shown without activating it.
+                    unsafe {
+                        let _ = ShowWindow(windows::Win32::Foundation::HWND(hwnd.0 as _), SW_SHOWNOACTIVATE);
+                    }
+                    win.is_visible().unwrap_or(false)
                 });
             let _ = tx.send(visible);
         })
@@ -2472,6 +2550,13 @@ fn begin_island_confirm(
         .unwrap_or_default()
         .as_millis()
         + remaining;
+    if local
+        && shown
+        && let Some(window) = app.get_webview_window("island")
+        && let Ok(hwnd) = window.hwnd()
+    {
+        freefall_windows::win::monitor::set_confirm_window(hwnd.0 as isize);
+    }
     if !shown
         || remaining == 0
         || request.summary.trim().is_empty()
@@ -2490,6 +2575,7 @@ fn begin_island_confirm(
             )
             .is_err()
     {
+        freefall_windows::win::monitor::set_confirm_window(0);
         let _ = client.send_confirm_reply(&card.wire_id, false);
         return;
     }
@@ -2506,13 +2592,14 @@ fn poll_confirmation(
     pending: &mut Option<Card>,
     decision: Option<(String, bool)>,
 ) -> Result<(), String> {
-    if pending.is_none() {
+    let Some(card) = pending.as_ref() else {
         return Ok(());
-    }
+    };
     let visible = app
         .get_webview_window("island")
         .is_some_and(|w| w.is_visible().unwrap_or(false));
     let cancelled = !visible
+        || (card.wire_id.starts_with("local-") && !client.review_active(&card.wire_id))
         || client.stopped()
         || client.interrupted()
         || app
@@ -2522,20 +2609,24 @@ fn poll_confirmation(
     let answer = decision.as_ref().map(|(id, ok)| (id.as_str(), *ok));
     let now = Instant::now();
     if let Some((card, approved)) = Card::decide(pending, answer, now, cancelled) {
-        let result = client.send_confirm_reply(&card.wire_id, approved);
-        let _ = app.emit_to(
-            "island",
-            "confirm_dismiss",
-            json!({"confirmId": card.id, "expired": now >= card.deadline}),
-        );
-        result?;
+        dismiss_card(app, &card, now >= card.deadline);
+        client.send_confirm_reply(&card.wire_id, approved)?;
     }
     Ok(())
 }
 
+fn dismiss_card(app: &AppHandle, card: &Card, expired: bool) {
+    freefall_windows::win::monitor::set_confirm_window(0);
+    let _ = app.emit_to(
+        "island",
+        "confirm_dismiss",
+        json!({"confirmId": card.id, "expired": expired}),
+    );
+}
+
 fn fail_closed_confirm(app: &AppHandle, client: &mut Client<PrioritizedWsTransport>, pending: &mut Option<Card>) {
     if let Some(card) = pending.take() {
-        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": card.id}));
+        dismiss_card(app, &card, false);
         let _ = client.send_confirm_reply(&card.wire_id, false);
     }
 }
@@ -2858,4 +2949,32 @@ mod tests {
         // Without an ack, drain returns false so caller drops the stale session.
         assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
     }
+}
+
+#[test]
+fn spoken_authority_is_final_exact_and_bound_to_fresh_microphone_audio() {
+    let mut tr: freefall_client_core::protocol::brain::LiveTranscript = serde_json::from_value(
+        json!({"role":"user","text":"确认","final":true,"confirm_id":"local-c1","audio_seq":50}),
+    )
+    .unwrap();
+    let decide = |t: &freefall_client_core::protocol::brain::LiveTranscript| spoken_decision(t, "local-c1", 30, 70);
+    assert_eq!(decide(&tr), Some(true));
+    tr.text = "取消".into();
+    assert_eq!(decide(&tr), Some(false));
+    tr.text = "不确认".into();
+    assert_eq!(decide(&tr), None);
+    tr.text = "确认".into();
+    for seq in [None, Some(30), Some(71)] {
+        tr.audio_seq = seq;
+        assert_eq!(decide(&tr), None);
+    }
+    tr.audio_seq = Some(50);
+    tr.role = Speaker::Agent;
+    assert_eq!(decide(&tr), None);
+    tr.role = Speaker::User;
+    tr.is_final = Some(false);
+    assert_eq!(decide(&tr), None);
+    tr.is_final = Some(true);
+    tr.confirm_id = Some("old".into());
+    assert_eq!(decide(&tr), None);
 }

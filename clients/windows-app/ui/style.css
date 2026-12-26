@@ -108,6 +108,8 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
   transition:opacity .17s .12s,translate .22s .12s,visibility 0s .12s;
 }
 .island-tools button{border-radius:12px}
+#island .pill #clearInk{padding:4px 5px;font-size:18px}
+#island .pill:not(.has-confirm,.has-choices) .island-tools button:not(#stop){padding-inline:6px}
 .island-tools button:hover:enabled{scale:1.05}
 .island-tools button:active:enabled{scale:.95}
 .pill:has(.orbit:not([data-phase="idle"])) #mic:disabled{visibility:hidden}
@@ -256,6 +258,8 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 }
 .choices button:hover{background:#264b70;border-color:#9beaff}
 .choices button:active{scale:.97}
+#island .pill.has-confirm .island-tools{gap:2px}
+#island .pill.has-confirm .island-tools button:not(#stop){padding-inline:4px}
 .confirm-hint{font-size:12px;font-weight:400;color:#c4d1eb}
 .confirm-bar{
   grid-column:1 / -1;
