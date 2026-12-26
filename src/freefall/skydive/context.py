@@ -64,6 +64,7 @@ def _db_maint_lock(path: str) -> threading.RLock:
             _DB_MAINT_LOCKS[key] = lock
         return lock
 
+
 # Context-aware sensitive patterns beyond API keys/tokens already handled by redact().
 _SENSITIVE_KV_RE = re.compile(
     r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
@@ -220,6 +221,82 @@ def classify_utterance(text: str, *, has_active_goal: bool) -> Literal["new_goal
     if _CORRECTION_EN.match(cleaned) and not _STEERING_EN_DEICTIC.fullmatch(cleaned):
         return "correction"
     return "new_goal"
+
+
+_CHECKPOINT_RESUME_RE = re.compile(
+    r"^(?:请|好的?[,，\s]*)?(?:继续(?:刚才的任务|执行|做|吧|一下)?|接着(?:做|干|执行|吧)?|恢复(?:刚才(?:的任务)?)?|"
+    r"resume|continue|go ahead|keep going)(?:[。！!.,\s]*)$",
+    re.I,
+)
+
+
+def is_checkpoint_resume_phrase(text: str) -> bool:
+    """Return True when a short utterance/text explicitly resumes a paused checkpoint or takeover."""
+    cleaned = (text or "").strip()
+    if cleaned.lower().startswith("user said:"):
+        cleaned = cleaned[10:].strip()
+    return bool(cleaned and len(cleaned) <= 32 and _CHECKPOINT_RESUME_RE.fullmatch(cleaned))
+
+
+def compact_lines_budget(
+    raw: str,
+    *,
+    max_chars: int = 1200,
+    head_lines: int = 2,
+    head_chars: int = 280,
+    leading_newline: bool = False,
+) -> str:
+    """Trim existing note/compaction text on clean line boundaries without dynamic counters.
+
+    When total length fits within `max_chars`, returns the input verbatim (with optional
+    leading newline). When overflowing, retains earliest anchor line(s) + static `...`
+    separator + newest tail lines so prefix bytes stay cache-stable and lines never chop mid-word.
+    """
+    text = (raw or "").strip("\n")
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return ("\n" + text) if leading_newline else text
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        trimmed = text[-max_chars:]
+        return ("\n" + trimmed) if leading_newline else trimmed
+
+    head: list[str] = []
+    head_used = 0
+    for ln in lines[:head_lines]:
+        if head and head_used + len(ln) + 1 > head_chars:
+            break
+        piece = ln[:head_chars] if not head else ln
+        head.append(piece)
+        head_used += len(piece) + 1
+
+    rest = lines[len(head) :]
+    if not rest:
+        out = "\n".join(head)[:max_chars]
+        return ("\n" + out) if leading_newline else out
+
+    tail_budget = max(200, max_chars - head_used - 5)
+    tail: list[str] = []
+    tail_used = 0
+    for ln in reversed(rest):
+        cost = len(ln) + (1 if tail else 0)
+        if tail and tail_used + cost > tail_budget:
+            break
+        piece = ln[-tail_budget:] if not tail and len(ln) > tail_budget else ln
+        tail.append(piece)
+        tail_used += len(piece) + (1 if len(tail) > 1 else 0)
+    tail.reverse()
+
+    omitted = len(rest) > len(tail)
+    parts = list(head)
+    if omitted:
+        parts.append("...")
+    parts.extend(tail)
+    out = "\n".join(parts)
+    if len(out) > max_chars:
+        out = out[-max_chars:]
+    return ("\n" + out) if leading_newline else out
 
 
 def _estimate_text_tokens(text: str) -> int:
@@ -1680,10 +1757,10 @@ class ContextManager:
             restored_any = True
 
         if notes := files.get("vfs/notes.md"):
-            self._live_notes = ("\n" + notes)[-1200:]
+            self._live_notes = compact_lines_budget(notes, max_chars=1200, leading_newline=True)
             restored_any = True
         if compacted := files.get("vfs/compacted.md"):
-            self._compacted_summary = compacted.strip()[-1200:]
+            self._compacted_summary = compact_lines_budget(compacted.strip(), max_chars=1200)
             restored_any = True
 
         for row in history_rows:
@@ -1802,7 +1879,7 @@ class ContextManager:
             return
         note = f"[step {self._step_counter}] {safe}"
         self.store.append_note(self._prefix + "vfs/notes.md", note)
-        self._live_notes = f"{self._live_notes}\n{note}"[-1200:]
+        self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
         self._durable_rev += 1
 
     def set_task(self, task_id: str, title: str, status: str = "active", *, snapshot: bool = True) -> None:
@@ -2197,13 +2274,15 @@ class ContextManager:
             header_parts.append("Tasks: " + "; ".join(tasks)[-1200:])
         for path, content in files:
             if content:
-                header_parts.append(f"VFS {path}:\n{content[-1200:]}")
+                header_parts.append(f"VFS {path}:\n{compact_lines_budget(content, max_chars=1200)}")
         return "\n".join(header_parts)
 
     def _compact_header(self, summary: str) -> str:
         if summary:
             safe_summary = sanitize_memory_text(summary)
-            self._compacted_summary = f"{self._compacted_summary}\n{safe_summary}".strip()[-1200:]
+            self._compacted_summary = compact_lines_budget(
+                f"{self._compacted_summary}\n{safe_summary}".strip(), max_chars=1200
+            )
             self.store.append_note(self._prefix + "vfs/compacted.md", safe_summary)
         tasks = [f"{x['task_id']}:{x['status']}:{x['title']}" for x in self.store.list_tasks(prefix=self._prefix)]
         files = list(self.store.list_files(prefix=self._prefix, include_internal=False).items())

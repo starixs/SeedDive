@@ -323,6 +323,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._stale_pinned_ids: list[str] = []
         self._goal_pinned_text: str = ""
         self._active_voice_goal: str = ""
+        self._pinned_voice_pcm: bytes = b""
         self._active_voice_source_in_window: bool = False
         self._goal_context: weakref.ref[ContextManager] | None = None
         self._goal_step: int = 0
@@ -333,10 +334,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
     def _clear_voice_goal(self) -> None:
         self._active_voice_goal = ""
+        self._pinned_voice_pcm = b""
         self._active_voice_source_in_window = False
         self._goal_pinned_text = ""
         self._goal_context = None
         self._goal_step = 0
+
+    @property
+    def has_pinned_voice_goal(self) -> bool:
+        return bool(
+            self._pinned_voice_pcm or self._pinned_audio_item_id or any(t.is_voice_source for t in self._ws_turn_items)
+        )
 
     def retire_active_goal(self) -> None:
         self._clear_voice_goal()
@@ -659,7 +667,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         reopened = (
             not self._ws_turn_items
             and self._recovery_allowed
-            and ((ctx_step > 1 and (bool(self._active_voice_goal) or same_context)) or hydrated_recover)
+            and (
+                (ctx_step > 1 and (bool(self._active_voice_goal) or bool(self._pinned_voice_pcm) or same_context))
+                or (ctx_step >= 1 and bool(self._pinned_voice_pcm))
+                or hydrated_recover
+            )
         )
         if window_enabled and self._stale_pinned_ids:
             for stale_id in self._stale_pinned_ids:
@@ -787,6 +799,41 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if recall_anchor not in user_text:
                 user_text = f"{recall_anchor}\n{user_text}" if user_text else recall_anchor
 
+        # Snapshot turn audio bytes before `_prestreamed.clear()` so a completed
+        # primary pure-audio turn can pin bounded PCM in RAM for zero-ASR reconnect recovery.
+        turn_audio_pcm = bytes(audio_pcm) if audio_pcm else (bytes(self._prestreamed) if has_prestreamed else b"")
+        replay_pinned_pcm = (
+            self._pinned_voice_pcm
+            if (reopened and not self._active_voice_goal and bool(self._pinned_voice_pcm))
+            else b""
+        )
+        replayed_as_goal_item = False
+        if replay_pinned_pcm and has_audio and getattr(context, "steering", False):
+            # If the new steering/resume audio was already pre-streamed into the fresh WS
+            # buffer, clear it first so the original voice goal commits cleanly as item 1
+            # and the steering/resume audio follows as item 2.
+            if has_prestreamed:
+                await self.clear_live_audio()
+                has_prestreamed = False
+                audio_pcm = turn_audio_pcm
+            # Re-pin original voice goal audio as a prior committed item before steering audio.
+            step = CHUNK_BYTES * 10
+            for off in range(0, len(replay_pinned_pcm), step):
+                if cancel_event is not None and cancel_event.is_set():
+                    tel.cancelled = True
+                    return
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "input_audio_buffer.append",
+                            "audio": base64.b64encode(replay_pinned_pcm[off : off + step]).decode("ascii"),
+                        }
+                    )
+                )
+            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            self._sent_any_audio = True
+            replayed_as_goal_item = True
+
         # DashScope requires at least one input_audio_buffer.append before input_image_buffer.append.
         if has_prestreamed:
             if audio_pcm:
@@ -857,17 +904,52 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
             await ws.send(json.dumps({"type": "response.create"}))
         else:
-            # Pure visual + text turn: seed a 40ms silent PCM packet once so image append is accepted.
-            silence = b"\x00" * (CHUNK_BYTES * 2)
-            await ws.send(
-                json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(silence).decode("ascii")})
-            )
-            self._sent_any_audio = True
-            if recalled_frame is not None:
-                await ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
-            if frame is not None:
-                await ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
-            turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
+            # Pure visual + text turn: on reconnect after a pure-audio task, natively replay
+            # the pinned voice goal PCM (zero ASR) instead of dummy 40ms silence.
+            if replay_pinned_pcm:
+                first_slice = replay_pinned_pcm[:CHUNK_BYTES]
+                await ws.send(
+                    json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": base64.b64encode(first_slice).decode("ascii")}
+                    )
+                )
+                self._sent_any_audio = True
+                if recalled_frame is not None:
+                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
+                if frame is not None:
+                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                step = CHUNK_BYTES * 10
+                for off in range(CHUNK_BYTES, len(replay_pinned_pcm), step):
+                    if cancel_event is not None and cancel_event.is_set():
+                        tel.cancelled = True
+                        return
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "input_audio_buffer.append",
+                                "audio": base64.b64encode(replay_pinned_pcm[off : off + step]).decode("ascii"),
+                            }
+                        )
+                    )
+                replayed_as_goal_item = True
+                anchor = (
+                    "[WS重连恢复：以上音频为当前任务的原始语音目标，请结合最新画面与下方进度继续，切勿重放已完成操作]"
+                )
+                base_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
+                turn_text = f"{anchor}\n{base_text}"
+            else:
+                silence = b"\x00" * (CHUNK_BYTES * 2)
+                await ws.send(
+                    json.dumps(
+                        {"type": "input_audio_buffer.append", "audio": base64.b64encode(silence).decode("ascii")}
+                    )
+                )
+                self._sent_any_audio = True
+                if recalled_frame is not None:
+                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
+                if frame is not None:
+                    await ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
             await ws.send(
                 json.dumps(
                     {
@@ -926,8 +1008,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if et == "input_audio_buffer.committed":
                 committed_id = str(ev.get("item_id") or "")
                 if committed_id:
-                    audio_item = committed_id
-                    _record_item(audio_item)
+                    # When replaying the original voice goal before a steering/resume clip,
+                    # preserve the first committed item_id as the pinned voice-goal source.
+                    if not audio_item or not (replayed_as_goal_item and has_audio):
+                        audio_item = committed_id
+                    _record_item(committed_id)
             elif et == "conversation.item.created":
                 item = ev.get("item") or {}
                 iid = str(item.get("id") or "")
@@ -964,6 +1049,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     if first_tok_at is None:
                         first_tok_at = time.monotonic()
                         tel.ttft_ms = (first_tok_at - t0) * 1000.0
+                        if (
+                            has_audio
+                            and not getattr(context, "steering", False)
+                            and not self._active_voice_goal
+                            and not replayed_as_goal_item
+                            and turn_audio_pcm
+                        ):
+                            # Pin accepted primary voice goal as soon as execution starts so
+                            # a mid-stream input takeover before response.done still preserves it.
+                            self._pinned_voice_pcm = turn_audio_pcm[: 16000 * 2 * 20]
+                            self._goal_context = weakref.ref(context)
+                            self._goal_step = context.step_count
                     acc.append(delta)
                     yield delta
             elif et == "response.done":
@@ -1000,11 +1097,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._recovery_allowed = True
             if hydrated_recover:
                 self._hydrated_recovered = True
-            is_primary_voice = has_audio and not getattr(context, "steering", False) and not self._active_voice_goal
+            is_primary_voice = (
+                has_audio and not getattr(context, "steering", False) and not self._active_voice_goal
+            ) or replayed_as_goal_item
             if is_primary_voice:
                 self._goal_context = weakref.ref(context)
                 self._goal_step = context.step_count
                 self._active_voice_source_in_window = bool(window_enabled and cur_item_ids)
+                if not replayed_as_goal_item and turn_audio_pcm:
+                    # Cap pinned native audio in RAM to 20s @ 16kHz PCM16 (640 KiB); wiped on retire/revoke.
+                    self._pinned_voice_pcm = turn_audio_pcm[: 16000 * 2 * 20]
             if window_enabled and cur_item_ids:
                 self._ws_turn_items.append(
                     _WsTurn(

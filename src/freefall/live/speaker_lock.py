@@ -9,6 +9,7 @@ from typing import Literal
 from freefall.audio.speaker_embedding import MODEL_SHA256, RATE, THRESHOLD, SpeakerEncoder, cosine_similarity
 from freefall.audio.speaker_profile import SpeakerProfileRecord
 from freefall.audio.utterance import is_stop
+from freefall.skydive.eou import is_abort_phrase
 
 UploadPolicy = Literal["strict_zero_upload", "speculative_lock"]
 Status = Literal["idle", "collecting", "verifying", "verified", "rejected", "fast_stop", "disabled"]
@@ -118,7 +119,11 @@ class SpeakerExecutionLock:
             return "disabled"
         if not self._matches(epoch, utterance_id):
             return "cancel_to_closed"
-        if self.state.status in ("collecting", "verifying") and 0 < duration_s < 0.8 and is_stop(transcript):
+        if (
+            self.state.status in ("collecting", "verifying")
+            and 0 < duration_s < 0.8
+            and (is_stop(transcript) or is_abort_phrase(transcript))
+        ):
             self._clear()
             self._state = replace(self.state, status="fast_stop", reason="local_stop")
             return "fast_stop"

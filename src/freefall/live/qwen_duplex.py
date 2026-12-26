@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import re
 import time
 from copy import copy
 from dataclasses import dataclass, field
@@ -14,6 +13,7 @@ from ..audio import local_speech
 from ..skydive.adapters.qwen_realtime import HostedError, QwenRealtimeAdapter, direct_error, hosted_error
 from ..skydive.arbiter import BargeInArbiter
 from ..skydive.audio_gate import AudioGate
+from ..skydive.context import is_checkpoint_resume_phrase
 from ..skydive.eou import EOUController, EOUState, evaluate_semantic_closure
 from ..skydive.lazy_transport import LazyTransport
 from ..skydive.mailbox import IntentMailbox, QueuedIntent
@@ -88,6 +88,25 @@ class ObserverLane:
 
     async def progress(self, dispatched):
         await self.emit("live.transcript", role="agent", final=True, text=f"正在处理，已发出 {dispatched} 条操作指令。")
+
+
+IDLE_PROBE_WAIT_S = 0.12
+ARBITER_PROBE_WAIT_S = 0.6
+
+
+async def _await_probe_bounded(task, timeout_s: float):
+    """Wait at most `timeout_s` for local SenseVoice probe so it never stalls Realtime API."""
+    if task.done():
+        try:
+            return task.result()
+        except Exception:
+            return None
+    try:
+        async with asyncio.timeout(timeout_s):
+            return await asyncio.shield(task)
+    except Exception:
+        task.cancel()
+        return None
 
 
 class QwenDuplex:
@@ -510,10 +529,25 @@ class QwenDuplex:
             c.released = c.eou.commit().released_actions
         pcm = bytes(c.eou.pcm_buf)
         self.record_voice(c, pcm)
+        paused_resume_eligible = bool(a._checkpoint_paused or a._takeover_paused)
         if c.probe:
-            c.transcript = await c.probe
-        elif c.busy or self.rebind or self.speaker.state.status == "collecting":
-            c.transcript = await self.transcribe(pcm)
+            wait_s = (
+                ARBITER_PROBE_WAIT_S
+                if (c.busy or self.rebind or paused_resume_eligible or self.speaker.state.status == "collecting")
+                else IDLE_PROBE_WAIT_S
+            )
+            c.transcript = await _await_probe_bounded(c.probe, wait_s)
+        elif (
+            c.busy
+            or self.rebind
+            or self.speaker.state.status == "collecting"
+            or (paused_resume_eligible and (self.recognizer is not None or self.has_bundled_speech()))
+        ):
+            try:
+                async with asyncio.timeout(ARBITER_PROBE_WAIT_S):
+                    c.transcript = await self.transcribe(pcm)
+            except Exception:
+                c.transcript = None
         if self.current is not c:  # A cancelled recognizer may still return text.
             return
         text = c.transcript or ""
@@ -539,7 +573,7 @@ class QwenDuplex:
         decision = self.arbiter.decide(
             text,
             is_busy=c.busy,
-            has_active_goal=bool(a.context.active_primary_goal_text),
+            has_active_goal=a._has_resumable_goal(),
             pending_ask_options=a._pending_ask_options,
             epoch=self.epoch,
             speech_ts=c.onset,
@@ -552,7 +586,7 @@ class QwenDuplex:
             self.mailbox.clear_stale(self.epoch)
             a._interrupt_for_voice(stop=True)
             await a.s.label("Listening")
-            await self.retire("abort")
+            await self.retire("abort", preserve_goal=False)
         elif c.transcript is not None and decision.branch == "absorb":
             a._skip_speech(c.replay_id, "filler")
             self.current = None
@@ -562,9 +596,9 @@ class QwenDuplex:
                 self.release(c)
                 await self.observer.progress(a.stats["commands_dispatched"])
         else:
-            resume = self.rebind and re.fullmatch(
-                r"(?:请)?继续(?:刚才的任务)?|resume|continue", text.strip(" ，。！.!").casefold()
-            )
+            resume_phrase = is_checkpoint_resume_phrase(text)
+            resume = self.rebind and resume_phrase
+            resume_paused = paused_resume_eligible and resume_phrase
             if self.rebind:
                 if resume:
                     self.mailbox.rebind_after_nack(self.frame_ts(), self.epoch)
@@ -573,7 +607,7 @@ class QwenDuplex:
                 self.rebind = False
             # Unknown speech needs upstream ASR. Cancel before releasing the
             # dispatch hold, but only after the speaker and scope checks above.
-            c.steering = decision.force_steering
+            c.steering = decision.force_steering or resume or resume_paused
             if not c.interrupted_on_open and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
                 self.keep_live_connection = c.steering and decision.keep_live_connection
                 a._interrupt_for_voice()
@@ -619,8 +653,12 @@ class QwenDuplex:
                 note = f"[接管后重新定位 frame_ts={c.rebound_ts}] 核对最新画面，不重放已派发操作。"
             if c.steering:
                 a.context.steering = True
-                a.context.record_user_intent(c.transcript, source="voice", force_steering=True, persist=False)
-                note = f"[语音纠正 frame_ts={self.frame_ts()}] {c.transcript}。核对最新画面，不重放已派发操作。"
+                is_paused_resume = (a._checkpoint_paused or a._takeover_paused) and is_checkpoint_resume_phrase(
+                    c.transcript or ""
+                )
+                if not is_paused_resume:
+                    a.context.record_user_intent(c.transcript, source="voice", force_steering=True, persist=False)
+                    note = f"[语音纠正 frame_ts={self.frame_ts()}] {c.transcript}。核对最新画面，不重放已派发操作。"
             pcm = bytes(c.eou.pcm_buf)
             await a._run_utterance(
                 pcm,

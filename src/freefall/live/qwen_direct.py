@@ -63,7 +63,9 @@ from ..skydive.context import (
     TurnRecord,
     _contains_sensitive_intent,
     classify_utterance,
+    compact_lines_budget,
     contains_sensitive_secret,
+    is_checkpoint_resume_phrase,
     redact_memory_text,
     sanitize_memory_text,
     workspace_scope_key,
@@ -291,7 +293,7 @@ class _LiveContext(ContextManager):
         if not safe:
             return
         note = f"[step {self.step_count}] {safe}"
-        self._live_notes = f"{self._live_notes}\n{note}"[-1200:]
+        self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
         self._durable_rev += 1
         self._enqueue_write(
             None,
@@ -439,7 +441,9 @@ class _LiveContext(ContextManager):
         # ContextManager._format_snapshot so Active goal is preserved across rollovers.
         if summary:
             safe_summary = sanitize_memory_text(summary)
-            self._compacted_summary = f"{self._compacted_summary}\n{safe_summary}".strip()[-1200:]
+            self._compacted_summary = compact_lines_budget(
+                f"{self._compacted_summary}\n{safe_summary}".strip(), max_chars=1200
+            )
             self._enqueue_write(None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary))
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
@@ -759,6 +763,8 @@ class QwenDirectLiveAgent:
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
         self._checkpoint_paused: bool = False
+        self._takeover_paused: bool = False
+        self._last_takeover_scope: str = ""
         self._last_barge_was_stop = False
         self._inspect_next_turn = False
         self._inspect_next_reason = "none"
@@ -812,6 +818,7 @@ class QwenDirectLiveAgent:
             "stall_halts": 0,
             "checkpoint_pauses": 0,
             "milestones_saved": 0,
+            "transient_retries": 0,
             "observe_steps": 0,
             "strategy_handoffs": 0,
             "history_recalls": 0,
@@ -947,6 +954,11 @@ class QwenDirectLiveAgent:
         if timer is not None and not timer.done():
             timer.cancel()
 
+    def _is_speaking(self) -> bool:
+        if self.duplex is not None:
+            return self.duplex.gate.state == "open" or self.duplex.current is not None
+        return bool(self.vad.is_speaking)
+
     def _arm_idle_disconnect(self) -> None:
         self._cancel_idle_timer()
         if (
@@ -964,7 +976,7 @@ class QwenDirectLiveAgent:
                 if (
                     not self._closed
                     and not self._busy
-                    and not self.vad.is_speaking
+                    and not self._is_speaking()
                     and not self._speech_checks
                     and self._queue.empty()
                     and isinstance(self.adapter, QwenRealtimeAdapter)
@@ -1025,6 +1037,9 @@ class QwenDirectLiveAgent:
     def discard_audio(self) -> None:
         """Drop buffered microphone audio and release barge-in hold without cancelling a running task."""
         self._discard_pending_audio(cancel_in_flight=not (self.is_running_task() or self._busy))
+        if self.duplex:
+            self.duplex.gate.reset()
+            self.duplex.reset_candidate("cancelled")
         self._pcm16_buf.clear()
         self._speech_authority = None
         self.vad.reset()
@@ -1441,6 +1456,12 @@ class QwenDirectLiveAgent:
         self._interrupt_seq += 1
         self._interrupt_reason = "voice_barge_in"
         self._last_barge_was_stop = stop
+        if stop:
+            self._checkpoint_paused = False
+            self._takeover_paused = False
+            self._pending_ask_options.clear()
+            if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
+                self.adapter.retire_active_goal()
         self._discard_queued_turns("superseded")
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
@@ -1565,6 +1586,8 @@ class QwenDirectLiveAgent:
         self._last_reported_goal = None
         self._pending_ask_options.clear()
         self._checkpoint_paused = False
+        self._takeover_paused = False
+        self._last_takeover_scope = ""
         self._opened = None
         self._opened_windows_fg = None
         self._clicked_field = None
@@ -1610,6 +1633,11 @@ class QwenDirectLiveAgent:
                     task.add_done_callback(self._revoke_tasks.discard)
 
     def record_takeover(self, scope: str) -> None:
+        self._last_takeover_scope = scope
+        if scope != "input":
+            self._checkpoint_paused = False
+            self._takeover_paused = False
+            self._pending_ask_options.clear()
         if self.duplex:
             self.duplex.takeover = scope == "input"
         self.stats["takeovers"] += 1
@@ -1704,6 +1732,8 @@ class QwenDirectLiveAgent:
         # active turn (doing so would close the WS mid-step-0).
         has_active = self._active_turn is not None and not self._active_turn.done()
         if has_active:
+            if self.duplex:
+                self.duplex.mailbox.clear_all()
             self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
         else:
             # A complete utterance or text turn is already queued for `_loop`:
@@ -1745,10 +1775,18 @@ class QwenDirectLiveAgent:
     def cancel_tools(self) -> list[asyncio.Task]:
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
-        self._interrupt_reason = "cancel_tools"
+        takeover_input = self._last_takeover_scope == "input"
+        self._last_takeover_scope = ""
+        self._interrupt_reason = "user_takeover" if takeover_input else "cancel_tools"
         if self.duplex:
-            self.duplex.reset(takeover=self.duplex.takeover)
+            self.duplex.reset(takeover=self.duplex.takeover, preserve_goal=takeover_input)
             self.duplex.takeover = False
+        if not takeover_input:
+            self._checkpoint_paused = False
+            self._takeover_paused = False
+            self._pending_ask_options.clear()
+            if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
+                self.adapter.retire_active_goal()
         self._wake_when_settled = False
         self._cancel_event.set()
         tasks = self._clear_audio_input(speech_reason="cancelled", cancel_tx=True, keep_text_turns=False)
@@ -2033,8 +2071,38 @@ class QwenDirectLiveAgent:
         self.stats["strategy_handoffs"] += 1
         self._pending_ask_options.clear()
         self._checkpoint_paused = False
+        self._takeover_paused = False
         self._trace("turn_end", status=status if status in ("done", "asked") else "cancelled")
         return True
+
+    def _has_resumable_voice_goal(self) -> bool:
+        return isinstance(self.adapter, QwenRealtimeAdapter) and self.adapter.has_pinned_voice_goal
+
+    def _has_resumable_goal(self) -> bool:
+        return bool(self.context.active_primary_goal_text or self._has_resumable_voice_goal())
+
+    @staticmethod
+    def _is_transient_ws_exception(exc: Exception) -> bool:
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return True
+        if type(exc).__name__.startswith("ConnectionClosed"):
+            rcvd = getattr(exc, "rcvd", None)
+            code = getattr(rcvd, "code", None)
+            # Never retry 44xx permanent client/auth/quota/permission rejections.
+            if isinstance(code, int) and 4400 <= code < 4500:
+                return False
+            return True
+        return False
+
+    async def _sleep_cancelable(self, delay_s: float) -> bool:
+        """Sleep up to `delay_s`, returning False immediately if cancelled or closed."""
+        if delay_s <= 0:
+            return not (self._cancel_event.is_set() or self._closed or self._memory_revoked)
+        try:
+            await asyncio.wait_for(self._cancel_event.wait(), timeout=delay_s)
+            return False
+        except TimeoutError:
+            return not (self._cancel_event.is_set() or self._closed or self._memory_revoked)
 
     async def run_text_once(
         self,
@@ -2136,6 +2204,8 @@ class QwenDirectLiveAgent:
                 if kind == "mailbox":
                     intent = self.duplex.mailbox.pop_next(self.duplex.epoch)
                     if not intent:
+                        if self._should_retire_paused():
+                            break
                         continue
                     payload = intent.speech
                     if intent.nack_rebound:
@@ -2155,10 +2225,12 @@ class QwenDirectLiveAgent:
                     self._busy = False
                 self._skip_speech(self._starting_speech, reason)
                 self._starting_speech = None
+                if self._should_retire_paused():
+                    break
                 continue
             if kind == "screen_wake":
                 reason, ratio = payload
-                if self._busy or self._closed or self.vad.is_speaking or not self._queue.empty():
+                if self._busy or self._closed or self._is_speaking() or not self._queue.empty():
                     continue
                 self._busy = True
                 self._cancel_event.clear()
@@ -2576,6 +2648,8 @@ class QwenDirectLiveAgent:
             display_readonly = self._display_readonly(local_transcript) if local_transcript else False
             readonly_intent = display_readonly or (is_readonly_intent(local_transcript) if local_transcript else False)
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
+        if not sensitive_intent and getattr(self.context, "_live_notes", ""):
+            sensitive_intent = is_sensitive_intent(self.context._live_notes)
 
         fast_lane_text = user_note if text_input else local_transcript
         if fast_lane_text and not skip_fast_lane:
@@ -2659,6 +2733,8 @@ class QwenDirectLiveAgent:
         outcome = "incomplete"
         pause_reason = ""
         was_checkpoint_paused = self._checkpoint_paused
+        was_takeover_paused = self._takeover_paused
+        prev_steering = getattr(self.context, "steering", False)
         voice_goal = user_note.strip() if text_input else ""
         pending_options = list(self._pending_ask_options)
         if audio_pcm or text_input:
@@ -2666,36 +2742,66 @@ class QwenDirectLiveAgent:
         if voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
+            has_voice_goal = self._has_resumable_voice_goal()
             matched_option = _matches_pending_option(voice_goal, pending_options)
+            resume_phrase = is_checkpoint_resume_phrase(voice_goal)
             resuming_checkpoint = bool(
-                was_checkpoint_paused
-                and prev_goal_text
-                and (matched_option or classify_utterance(voice_goal, has_active_goal=True) == "steering")
+                (was_checkpoint_paused or was_takeover_paused)
+                and (prev_goal_text or has_voice_goal)
+                and (
+                    matched_option
+                    or resume_phrase
+                    or (prev_goal_text and classify_utterance(voice_goal, has_active_goal=True) == "steering")
+                )
             )
             if resuming_checkpoint:
                 self._checkpoint_paused = False
-                self.context.record_user_intent(voice_goal, source="text", force_steering=True, persist=False)
-                pending_text = (
-                    f"[从上次检查点续跑：原目标「{prev_goal_text}」尚未完成，"
-                    "已保留先前的阶段笔记与进度，请从断点直接推进下一步，不要重复已完成操作。]"
-                )
-                voice_goal = prev_goal_text
+                self._takeover_paused = False
+                if prev_goal_text:
+                    self.context.record_user_intent(voice_goal, source="text", force_steering=True, persist=False)
+                    if was_takeover_paused and not was_checkpoint_paused:
+                        pending_text = (
+                            f"[接管后从检查点续跑：原目标「{prev_goal_text}」尚未完成，"
+                            "请先核对用户接管后的最新画面，结合阶段笔记与进度从断点推进，不要重复已完成操作。]"
+                        )
+                    else:
+                        pending_text = (
+                            f"[从上次检查点续跑：原目标「{prev_goal_text}」尚未完成，"
+                            "已保留先前的阶段笔记与进度，请从断点直接推进下一步，不要重复已完成操作。]"
+                        )
+                    voice_goal = prev_goal_text
+                else:
+                    # Pure-audio goal resumed via clicking/typing "继续": keep pinned audio goal intact.
+                    if was_takeover_paused and not was_checkpoint_paused:
+                        pending_text = (
+                            "[接管后从检查点续跑：原语音目标尚未完成，"
+                            "请先核对用户接管后的最新画面，结合原语音目标和阶段笔记从断点推进，不要重复已完成操作。]"
+                        )
+                    else:
+                        pending_text = (
+                            "[从上次检查点续跑：原语音目标尚未完成，"
+                            "已保留先前的阶段笔记与进度，请结合原语音目标和最新画面从断点推进下一步，不要重复已完成操作。]"
+                        )
+                    voice_goal = ""
             elif matched_option and prev_goal_text:
                 # Clicking or typing a disambiguation choice answers the pending question
                 # without overwriting the active primary goal.
                 self._checkpoint_paused = False
+                self._takeover_paused = False
                 chosen_option = voice_goal
                 self.context.record_user_intent(chosen_option, source="text", force_steering=True, persist=False)
                 pending_text = f"[用户已选择目标: {chosen_option}] 请直接继续完成原目标：{prev_goal_text}"
                 voice_goal = prev_goal_text
             elif matched_option:
                 self._checkpoint_paused = False
+                self._takeover_paused = False
                 chosen_option = voice_goal
                 self.context.record_user_intent(chosen_option, source="text", force_steering=True, persist=False)
                 pending_text = f"[用户已选择目标: {chosen_option}] 请直接继续完成刚才的请求。"
                 voice_goal = ""
             else:
                 self._checkpoint_paused = False
+                self._takeover_paused = False
                 self.context.queue_goal(voice_goal, "active", source="text", generation=_turn_write_gen())
             if (had_failures and not self.context.failures) or (
                 prev_goal_text and self.context.active_primary_goal_text != prev_goal_text
@@ -2707,10 +2813,54 @@ class QwenDirectLiveAgent:
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
         elif audio_pcm:
             self._checkpoint_paused = False
+            self._takeover_paused = False
+            prev_goal_text = self.context.active_primary_goal_text
+            has_paused_goal = self._has_resumable_goal()
             matched_voice_option = bool(
                 pending_options and local_transcript and matches_option(local_transcript, pending_options)
             )
-            if not getattr(self.context, "steering", False) and not matched_voice_option:
+            is_voice_resume = bool(
+                (was_checkpoint_paused or was_takeover_paused)
+                and has_paused_goal
+                and local_transcript
+                and (is_checkpoint_resume_phrase(local_transcript) or matched_voice_option)
+            )
+            # When paused at an explicit checkpoint without local ASR, keep the pinned
+            # voice goal alive for this turn so the native omni model hears BOTH the
+            # original goal and the user's spoken "继续" (or new task override).
+            checkpoint_pure_audio_probe = bool(
+                was_checkpoint_paused
+                and not local_transcript
+                and has_paused_goal
+                and not getattr(self.context, "steering", False)
+            )
+            if is_voice_resume:
+                self.context.steering = True
+                if prev_goal_text:
+                    resume_anchor = (
+                        f"[接管后从检查点续跑：原目标「{prev_goal_text}」尚未完成，"
+                        "请先核对用户接管后的最新画面，结合阶段笔记与进度从断点推进，不要重复已完成操作。]"
+                        if (was_takeover_paused and not was_checkpoint_paused)
+                        else f"[从上次检查点续跑：原目标「{prev_goal_text}」尚未完成，"
+                        "已保留先前的阶段笔记与进度，请从断点直接推进下一步，不要重复已完成操作。]"
+                    )
+                else:
+                    resume_anchor = (
+                        "[接管后从检查点续跑：原语音目标尚未完成，"
+                        "请先核对用户接管后的最新画面，结合原语音目标和阶段笔记从断点推进，不要重复已完成操作。]"
+                        if (was_takeover_paused and not was_checkpoint_paused)
+                        else "[从上次检查点续跑：原语音目标尚未完成，"
+                        "已保留先前的阶段笔记与进度，请结合原语音目标和最新画面从断点推进下一步，不要重复已完成操作。]"
+                    )
+                pending_text = f"{resume_anchor}\n{pending_text}".rstrip()
+            elif checkpoint_pure_audio_probe:
+                self.context.steering = True
+                probe_anchor = (
+                    "[检查点已暂停：若用户新语音是「继续/接着做」或补充指示，请延续先前的原目标与阶段进度从断点推进；"
+                    "若用户提出了全新的无关任务，则忽略旧目标并执行新任务。]"
+                )
+                pending_text = f"{probe_anchor}\n{pending_text}".rstrip()
+            elif not getattr(self.context, "steering", False) and not matched_voice_option:
                 self.context.clear_primary_goal(generation=_turn_write_gen())
                 self._click_anchors.clear()
                 self._click_anchor_lumas.clear()
@@ -2957,7 +3107,7 @@ class QwenDirectLiveAgent:
                         blocked_by, \
                         last_action
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
-                    nonlocal turn_model_inspect
+                    nonlocal turn_model_inspect, sensitive_intent
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
@@ -3005,6 +3155,10 @@ class QwenDirectLiveAgent:
                         if ev.command.verb == "inspect":
                             turn_model_inspect += 1
                             self.stats["model_inspect_cmds"] += 1
+                        if not sensitive_intent and ev.command.verb in ("note", "say", "ask", "done"):
+                            cmd_text = str(ev.command.args.get("text", "")).strip()
+                            if cmd_text and is_sensitive_intent(cmd_text):
+                                sensitive_intent = True
                         rcpt, control = await self._dispatch_dsl(
                             ev.command,
                             raw_frame,
@@ -3309,21 +3463,26 @@ class QwenDirectLiveAgent:
                             self.replay.parsed(event)
                     raise
                 except Exception as exc:
-                    # Seamless single recovery if hosted realtime WS drops before
-                    # any OS action was dispatched in this visual follow-up step.
+                    transient_exc = self._is_transient_ws_exception(exc)
+                    # Seamless recovery (up to 2 bounded retries) if hosted realtime WS drops
+                    # transiently before any OS action was dispatched in this visual follow-up step.
                     if (
                         self._hosted
                         and isinstance(self.adapter, QwenRealtimeAdapter)
-                        and type(exc).__name__.startswith("ConnectionClosed")
+                        and transient_exc
                         and not executed
                         and not step_pcm
-                        and ws_retry_count < 1
+                        and ws_retry_count < 2
                         and not self._cancel_event.is_set()
                         and not self._closed
                         and not self._memory_revoked
                     ):
                         ws_retry_count += 1
+                        self.stats["transient_retries"] += 1
                         await self.adapter.retire_socket(preserve_goal=True)
+                        backoff_s = 0.15 if ws_retry_count == 1 else 0.4
+                        if not await self._sleep_cancelable(backoff_s):
+                            break
                         next_tier = "cruise"
                         next_inspect_src = "none"
                         continue
@@ -3359,7 +3518,22 @@ class QwenDirectLiveAgent:
                             self.duplex.report_dial_failure(exc)
                     else:
                         message += direct_error(exc)
-                    await self._emit_reply(message, text_input=text_input)
+                    can_save_ckpt = bool(
+                        transient_exc
+                        and (index > 0 or action_steps > 0)
+                        and self._has_resumable_goal()
+                        and not self._cancel_event.is_set()
+                        and not self._closed
+                        and not self._memory_revoked
+                    )
+                    if can_save_ckpt:
+                        self._checkpoint_paused = True
+                        self._pending_ask_options = ["继续"]
+                        self.context._queue_checkpoint(generation=_turn_write_gen())
+                        message += " 当前进度与笔记已保存，恢复后说「继续」可从断点接着执行。"
+                        await self._emit_reply(message, text_input=text_input, kind="question", options=["继续"])
+                    else:
+                        await self._emit_reply(message, text_input=text_input)
                     if isinstance(self.adapter, QwenRealtimeAdapter):
                         if self._cancel_event.is_set() or self._closed or self._memory_revoked:
                             await self.adapter.close(abort=True)
@@ -3420,12 +3594,51 @@ class QwenDirectLiveAgent:
                     self.stats["ttfts_ms"].append(round(tel.ttft_ms, 1))
 
                 if tel.error:
+                    transient_tel = not tel.cancelled and tel.error in (
+                        "realtime_timeout",
+                        "response_incomplete",
+                        "response_failed",
+                    )
+                    if (
+                        self._hosted
+                        and isinstance(self.adapter, QwenRealtimeAdapter)
+                        and transient_tel
+                        and index > 0
+                        and not executed
+                        and not step_pcm
+                        and ws_retry_count < 2
+                        and not self._cancel_event.is_set()
+                        and not self._closed
+                        and not self._memory_revoked
+                    ):
+                        ws_retry_count += 1
+                        self.stats["transient_retries"] += 1
+                        await self.adapter.retire_socket(preserve_goal=True)
+                        backoff_s = 0.15 if ws_retry_count == 1 else 0.4
+                        if not await self._sleep_cancelable(backoff_s):
+                            break
+                        next_tier = "cruise"
+                        next_inspect_src = "none"
+                        continue
                     self.stats["last_error"] = tel.error
+                    can_save_ckpt = bool(
+                        transient_tel
+                        and (index > 0 or action_steps > 0)
+                        and self._has_resumable_goal()
+                        and not self._cancel_event.is_set()
+                        and not self._closed
+                        and not self._memory_revoked
+                    )
                     if control != "failed":
-                        await self._emit_reply(
-                            realtime_error_message(tel.error, hosted=(self.spec == RAIXIS_SKYDIVE)),
-                            text_input=text_input,
-                        )
+                        err_msg = realtime_error_message(tel.error, hosted=(self.spec == RAIXIS_SKYDIVE))
+                        if can_save_ckpt:
+                            self._checkpoint_paused = True
+                            self._pending_ask_options = ["继续"]
+                            self.context._queue_checkpoint(generation=_turn_write_gen())
+                            err_msg += " 当前进度与笔记已保存，说「继续」可从断点接着执行。"
+                            await self._emit_reply(err_msg, text_input=text_input, kind="question", options=["继续"])
+                        else:
+                            await self._emit_reply(err_msg, text_input=text_input)
                     if isinstance(self.adapter, QwenRealtimeAdapter):
                         if tel.cancelled or self._cancel_event.is_set() or self._closed or self._memory_revoked:
                             await self.adapter.close(abort=True)
@@ -3579,6 +3792,7 @@ class QwenDirectLiveAgent:
 
             if pause_reason and not self._cancel_event.is_set() and not self._closed:
                 self._checkpoint_paused = True
+                self._pending_ask_options = ["继续"]
                 if not pause_reason.startswith("stall:"):
                     self.stats["checkpoint_pauses"] += 1
                 self.context._queue_checkpoint(generation=_turn_write_gen())
@@ -3591,18 +3805,27 @@ class QwenDirectLiveAgent:
                 await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
         finally:
+            self.context.steering = prev_steering
             is_steering_barge = (
                 self._cancel_event.is_set()
                 and self._interrupt_reason == "voice_barge_in"
                 and not self._last_barge_was_stop
             )
+            is_input_takeover = (
+                self._cancel_event.is_set() and self._interrupt_reason == "user_takeover" and not self._closed
+            )
+            revoked_mid_turn = self._memory_revoked or self.context.revoke_generation != turn_revoke_gen
+            preserve_takeover_goal = bool(
+                is_input_takeover and not revoked_mid_turn and (bool(voice_goal) or self._has_resumable_goal())
+            )
             status = "cancelled" if self._cancel_event.is_set() else outcome
             goal_status = (
                 "paused"
-                if is_steering_barge
+                if (is_steering_barge or preserve_takeover_goal)
                 else ("done" if zero_action_plain_reply and status == "incomplete" else status)
             )
-            revoked_mid_turn = self._memory_revoked or self.context.revoke_generation != turn_revoke_gen
+            if preserve_takeover_goal:
+                self._takeover_paused = True
             if voice_goal and not revoked_mid_turn:
                 self.context.queue_goal(
                     voice_goal,
@@ -3610,8 +3833,11 @@ class QwenDirectLiveAgent:
                     source="text" if text_input else "voice",
                     generation=_turn_write_gen(),
                 )
-            elif is_steering_barge and self.context.primary_goal is not None and not revoked_mid_turn:
-                self.context.set_primary_goal_status("paused", persist=False)
+            elif (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn:
+                if self.context.primary_goal is not None:
+                    self.context.set_primary_goal_status("paused", persist=False)
+                if preserve_takeover_goal:
+                    self.context._queue_checkpoint(generation=_turn_write_gen())
             if goal_status in ("done", "cancelled") and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
             completed_goal = self.context.primary_goal
@@ -3675,7 +3901,7 @@ class QwenDirectLiveAgent:
                 if self._cancel_event.is_set() and isinstance(self.adapter, QwenRealtimeAdapter):
                     if is_steering_barge and self.duplex and self.duplex.keep_live_connection:
                         self.duplex.keep_live_connection = False
-                    elif is_steering_barge and not revoked_mid_turn and not self._closed:
+                    elif (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn and not self._closed:
                         await self.adapter.retire_socket(abort=True, preserve_goal=True)
                     elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:
                         await self.adapter.close(abort=True)
@@ -3773,7 +3999,9 @@ class QwenDirectLiveAgent:
                 lambda f: (
                     f.seq > prev_frame.seq
                     and f.meta.get("meta_received")
-                    and (prev_edge < 1280 or max(f.width, f.height) > prev_edge)
+                    and (
+                        prev_edge < 1280 or prev_edge >= INSPECT_CAPTURE_MAX_EDGE or max(f.width, f.height) > prev_edge
+                    )
                 ),
                 INSPECT_FRAME_WAIT_S,
             )
@@ -3933,6 +4161,18 @@ class QwenDirectLiveAgent:
             return "invalid_line", "failed"
 
         mode = self.s.mode
+        # Enforce display read-only from ground-truth display topology even in pure-audio turns
+        # where no user transcript text is available.
+        inbox = getattr(self.s, "display_inbox", None)
+        frame_disp = raw_frame.meta.get("display")
+        if (
+            inbox is not None
+            and frame_disp is not None
+            and inbox.foreground is not None
+            and frame_disp != inbox.foreground
+        ):
+            display_readonly = True
+            readonly = True
         ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly)
         if ro_decision.blocked:
             if ro_decision.receipt == "blocked_readonly":

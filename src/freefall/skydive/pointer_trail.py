@@ -120,6 +120,7 @@ class HumanPointerTrail:
             self._ai_prev_pt = self._last_human_pt
         end = end_pt if (end_pt is not None and math.isfinite(end_pt[0]) and math.isfinite(end_pt[1])) else (x_pt, y_pt)
         self._ai_in_flight = True
+        self._last_human_pt = None
         self._ai_start_pt = (float(x_pt), float(y_pt))
         self._ai_resting_pt = (float(end[0]), float(end[1]))
         self._ai_action_ts = now
@@ -158,6 +159,7 @@ class HumanPointerTrail:
             self._ai_prev_pt = (last.x_pt, last.y_pt)
         end = end_pt if (end_pt is not None and math.isfinite(end_pt[0]) and math.isfinite(end_pt[1])) else (x_pt, y_pt)
         self._ai_in_flight = False
+        self._last_human_pt = None
         self._ai_start_pt = (float(x_pt), float(y_pt))
         self._ai_resting_pt = (float(end[0]), float(end[1]))
         self._ai_action_ts = now
