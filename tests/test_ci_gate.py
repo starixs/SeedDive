@@ -573,9 +573,23 @@ def _run_embedded_python(script: str, env: dict[str, str], gh_handler, monkeypat
     return code, out.getvalue(), err.getvalue(), calls
 
 
+def test_main_ci_has_no_skipped_guard_above_the_test_matrices():
+    # GitHub checks success() on transitive dependencies too. Allowing
+    # 'skipped' on changes alone silently skips the Python and Rust jobs.
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    _, found, guard = workflow.partition("\n  dispatch-guard:\n")
+    assert found
+    header, steps, _ = guard.partition("\n    steps:\n")
+    assert steps and "\n    if:" not in header
+    assert "needs.dispatch-guard.result == 'skipped'" not in workflow
+
+
 @pytest.mark.parametrize(
     ("ref_type", "ref_name", "pulls", "expected_code", "expected_msg"),
     [
+        ("branch", "main", [], 0, "CI allowed on main"),
+        ("tag", "main", [], 1, "got tag='main'"),
+        ("branch", "main-copy", [], 1, "no open ready-for-review PR"),
         (
             "branch",
             "feat/ready-pr",
@@ -638,11 +652,22 @@ def test_ci_dispatch_guard_blocks_draft_and_untracked_branches(
     )
     assert code == expected_code
     assert expected_msg in out
-    if ref_type == "tag":
+    if ref_type == "tag" or ref_name == "main":
         assert calls == []
     else:
         assert len(calls) == 1
         assert "head=acme%3A" in calls[0][-1]
+
+
+def test_ci_guard_stops_if_pr_lookup_fails(monkeypatch):
+    script = _extract_embedded_python("ci.yml")
+    code, _, err, calls = _run_embedded_python(
+        script,
+        {"GH_TOKEN": "tok", "GH_REPO": "acme/repo", "REF_TYPE": "branch", "REF_NAME": "work"},
+        lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "offline"),
+        monkeypatch,
+    )
+    assert code == 1 and len(calls) == 1 and "gh api failed" in err
 
 
 @pytest.mark.parametrize(
