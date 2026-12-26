@@ -84,6 +84,7 @@ import Testing
         opts.maxFPS = maxFPS
         opts.heartbeat = heartbeat
         let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+        c.updateStreamConfiguration = { _, done in done(nil) }
         c.now = clockNow
         c.display = SecureFieldMaskTests.area
         c.fullDisplay = SecureFieldMaskTests.area
@@ -400,6 +401,7 @@ import Testing
         opts.maxFPS = 10
         opts.heartbeat = 1.0
         let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+        c.updateStreamConfiguration = { _, done in done(nil) }
         defer { c.stop() }
         c.now = { now }
         c.bound = ProcessIdentity.of(getpid())
@@ -467,6 +469,7 @@ import Testing
         opts.cropToTarget = false
         opts.maxFPS = 10
         let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+        c.updateStreamConfiguration = { _, done in done(nil) }
         defer { c.stop() }
         c.now = { now }
         c.bound = ProcessIdentity.of(getpid())
@@ -922,6 +925,7 @@ import Testing
         opts.maxFPS = 4
         opts.heartbeat = 1.0
         let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+        c.updateStreamConfiguration = { _, done in done(nil) }
         defer { c.stop() }
         c.now = { now }
         c.bound = ProcessIdentity.of(getpid())
@@ -1014,6 +1018,50 @@ import Testing
         #expect(box.frames.count == 1)
     }
 
+    @Test func failedRateIncreaseKeepsOrdinaryStreamFrames() throws {
+        var now = 0.0
+        let box = TraceBox()
+        let c = Self.makeCapturer(skydive: false, clockNow: { now }, box: box)
+        defer { c.stop() }
+        c.updateStreamConfiguration = { _, done in done(NSError(domain: "test", code: 1)) }
+        c.setSkydiveSampling(true)
+        c.queue.sync {}
+        try c.queue.sync {
+            for shade: UInt8 in [40, 220, 40, 220] {
+                let pb = try Self.buffer(fill: Self.grayBGRA(shade), skydive: false)
+                c.process(pb, status: .complete, displayTime: nil, captured: now)
+                now += 0.25
+            }
+            #expect(box.frames.map(\.width) == [160, 160, 160, 160])
+            let aligned = try Self.buffer(fill: Self.grayBGRA(40))
+            #expect(c.geometry(of: aligned, displayTime: nil) == nil)
+            // A one-shot snapshot has its own configuration, independent of the stream.
+            c.process(aligned, status: nil, displayTime: nil, captured: now, fromSnapshot: true)
+            #expect(box.frames.last?.width == 256)
+        }
+    }
+
+    @Test func streamAcceptsBothSizesOnlyUntilConfigurationAck() throws {
+        let c = Self.makeCapturer(skydive: false, clockNow: { 1 }, box: TraceBox())
+        defer { c.stop() }
+        let ordinary = try Self.buffer(fill: Self.grayBGRA(40), skydive: false)
+        let aligned = try Self.buffer(fill: Self.grayBGRA(220))
+        var ack: ((Error?) -> Void)?
+        c.updateStreamConfiguration = { _, done in ack = done }
+        c.setSkydiveSampling(true)
+        try c.queue.sync {
+            #expect(c.geometry(of: ordinary, displayTime: nil) != nil)
+            #expect(c.geometry(of: aligned, displayTime: nil) != nil)
+            #expect(c.geometry(of: aligned, displayTime: nil, maxEdge: 2048) == nil)
+            let done = try #require(ack)
+            done(nil)
+        }
+        c.queue.sync {
+            #expect(c.geometry(of: ordinary, displayTime: nil) == nil)
+            #expect(c.geometry(of: aligned, displayTime: nil) != nil)
+        }
+    }
+
     @Test func failedRateDecreaseCannotFloodOrdinaryCapture() throws {
         var now = 0.0
         let box = TraceBox()
@@ -1031,8 +1079,8 @@ import Testing
         c.setSkydiveSampling(false)
         c.queue.sync {}
         c.queue.sync {}
-        let bright = try Self.buffer(fill: Self.grayBGRA(220), skydive: false)
-        let dark = try Self.buffer(fill: Self.grayBGRA(40), skydive: false)
+        let bright = try Self.buffer(fill: Self.grayBGRA(220), skydive: true)
+        let dark = try Self.buffer(fill: Self.grayBGRA(40), skydive: true)
         c.queue.sync {
             for i in 0..<30 {
                 now = Double(i) / 30
@@ -1040,6 +1088,7 @@ import Testing
             }
             #expect(!c.hasPending)
             #expect((1...4).contains(c.framesEncoded))
+            #expect((1...4).contains(box.frames.count))
             #expect(rates == [30, 4, 4])
             var checks = 0
             c.secureFields = { _ in checks += 1; return .hold(.noBounds) }
@@ -1378,6 +1427,7 @@ import Testing
             opts.cropToTarget = false
             opts.maxFPS = 4
             let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+            c.updateStreamConfiguration = { _, done in done(nil) }
             defer { c.stop() }
             c.now = { now }
             c.bound = ProcessIdentity.of(getpid())

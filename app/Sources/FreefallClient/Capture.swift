@@ -277,12 +277,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if stopped { throw Self.stoppedError }
         // Linked displays share discovery but their starts are staggered.
         guard options.preflight() else { throw ScreenCaptureInterruption.permission }
+        // The first sample can arrive before startCapture returns.
+        queue.async { [self] in appliedSkydive = active }
         try await s.startCapture()
         stream = s
         lastRegionCheck = now()
         queue.async { [self] in
             snapshotFilter = filter
-            appliedSkydive = active
             if !stopped {
                 startWatchdog()
                 applyStreamRateIfNeeded()
@@ -321,7 +322,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     // The two modes can have the same FPS but different output dimensions.
     private var appliedSkydive: Bool? = false
-    private var rateUpdatePending = false
+    private var pendingSkydive: Bool?
+    private var rateUpdatePending: Bool { pendingSkydive != nil }
     private var rateUpdateGeneration: UInt64 = 0
 
     /// Recapture intent for Skydive trailing flush: never caches raw pixels
@@ -379,11 +381,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let cfg = configuration(for: display, skydive: active)
         let gen = rateUpdateGeneration
         let area = display
-        rateUpdatePending = true
+        pendingSkydive = active
         updateStreamConfiguration(cfg) { [weak self] error in
             guard let self else { return }
             self.queue.async {
-                self.rateUpdatePending = false
+                self.pendingSkydive = nil
                 guard !self.stopped else { return }
                 if error == nil {
                     if self.rateUpdateGeneration == gen, self.display == area {
@@ -739,12 +741,22 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The geometry `pb` was captured with, or nil when the frame may belong
     /// to a configuration other than the current one.
-    func geometry(of pb: CVPixelBuffer, displayTime: UInt64?, maxEdge: Int? = nil) -> DisplayGeometry? {
+    func geometry(of pb: CVPixelBuffer, displayTime: UInt64?, maxEdge: Int? = nil,
+                  fromSnapshot: Bool = false) -> DisplayGeometry? {
         if regionPending || movingTo != nil { return nil }
         if let t = displayTime, t < regionSince { return nil }
-        let (w, h) = frameSize(for: display, skydive: skydiveSampling, maxEdge: maxEdge)
-        guard CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h else { return nil }
-        return display
+        let size = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
+        // Snapshots have their own configuration. A display move can also
+        // leave the stream mode unknown until the next update completes.
+        let active = fromSnapshot ? skydiveSampling : (appliedSkydive ?? skydiveSampling)
+        if size == frameSize(for: display, skydive: active, maxEdge: maxEdge) { return display }
+        // SCStream can deliver the requested size before its completion handler.
+        // On failure the last acknowledged size remains valid in either direction.
+        if !fromSnapshot, maxEdge == nil, let pendingSkydive,
+           size == frameSize(for: display, skydive: pendingSkydive, maxEdge: nil) {
+            return display
+        }
+        return nil
     }
 
     /// The whole display, with StarDive's own windows left out except the
@@ -1088,7 +1100,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                  maxEdge: Int? = nil) {
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
-        guard let area = geometry(of: pb, displayTime: displayTime, maxEdge: maxEdge) else { return }
+        guard let area = geometry(of: pb, displayTime: displayTime, maxEdge: maxEdge, fromSnapshot: fromSnapshot) else { return }
         if skydiveSampling, maxEdge == nil, let captured, captured < deliveryFloor { return }
         // A rejected or in-flight rate decrease can leave a 30 Hz stream
         // feeding ordinary capture. Cap work locally until the change lands.
