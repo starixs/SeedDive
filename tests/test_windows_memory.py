@@ -128,3 +128,108 @@ def test_two_windows_jobs_keep_results_private_and_expire(store, monkeypatch):
             assert not events[-1][1]["value"]["tasks"]
 
     asyncio.run(run())
+
+
+def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(tmp_path, monkeypatch):
+    """Persistent Windows WS session retains multi-turn history + VoiceContext + Skydive 4-table
+    cold/hot store naturally inside the resident Brain and cascade-clears all layers on memory.set('')."""
+    import sqlite3
+
+    from freefall.config import ARK_SEED, Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+    from freefall.skydive.context import TurnRecord
+    from test_qwen_direct_session import _StubAdapter
+
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script='done "reply-108"\n'))
+
+    class _SinkWS:
+        def __init__(self):
+            self.events = []
+
+        async def send(self, raw):
+            self.events.append(json.loads(raw))
+
+    async def run():
+        ws = _SinkWS()
+        cfg = Config(provider=ARK_SEED, decider="local", stt="none")
+        cfg.data_dir = str(tmp_path)
+        s = Session(cfg, ws)
+        s.owner = True
+        s.owner_proof = "b" * 64
+        s.platform = "windows"
+        s.modes = {"drive", "background"}
+        s.mode = "drive"
+        s.capabilities.update({"ax.query", "live", "voice.out"})
+
+        # Enable memory via WS memory.set (no STARDIVE_CONTEXT_PIPE or windows_ui needed).
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "memory.set",
+                    "data": {"text": "Stated preferences: 默认使用中文", "enabled": True},
+                }
+            )
+        )
+        assert s.memory_on is True
+        assert "默认使用中文" in s.memory
+
+        # Turn 1 remembered directly inside resident Session._history + VoiceContext.
+        t1 = s.tasks.add("打开记事本写周报", activate=True)
+        s.user_tasks.add(t1.id)
+        s.remember(t1, "done reply-108")
+        s.voice_context.owner = "owner-turn"
+        s.voice_context.remember("task", "打开记事本写周报 — done")
+
+        # Start a fast-brain agent on managed disk SQLite and populate all 4 tables.
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=_StubAdapter(["done ok\n"]),
+        )
+        await agent.start()
+        try:
+            agent.context.queue_goal("完成周报", "active")
+            agent.context.queue_note("用户偏好简洁格式")
+            agent.context.queue_turn(
+                TurnRecord(step_id=1, ts=1.0, user_text="写周报", assistant_text="done ok", receipt="ok"),
+                "done ok",
+                "ok",
+            )
+            await agent.context.writes.join()
+
+            # Turn 2 planner sees BOTH memory_hint and multi-turn history_hint natively!
+            b = s.brain(planning=True, provider="fake:scripted")
+            assert any(MEMORY_START in hint and "默认使用中文" in hint for hint in b.private_hints)
+            assert any("reply-108" in hint for hint in b.private_hints)
+            assert s.voice_context.turns
+
+            db_path = tmp_path / "fastbrain-memory.sqlite"
+            assert db_path.exists()
+            with sqlite3.connect(db_path) as conn:
+                before_total = sum(
+                    conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                    for tbl in ("tasks", "files", "history_items", "history_blobs")
+                )
+            assert before_total > 0
+
+            # Sending memory.set("") cascade-clears short-term history, VoiceContext,
+            # and all 4 Skydive cold/hot tables in the resident Brain.
+            await s.receive(json.dumps({"type": "memory.set", "data": {"text": ""}}))
+            await agent.context.writes.join()
+
+            assert s.memory_on is False
+            assert s.memory == ""
+            assert not s.history
+            assert not s.voice_context.turns
+            assert agent.context._primary_goal is None
+            assert not agent.context._window_turns
+
+            with sqlite3.connect(db_path) as conn:
+                for tbl in ("tasks", "files", "history_items", "history_blobs"):
+                    assert conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0, tbl
+        finally:
+            await s.close()
+
+    asyncio.run(run())

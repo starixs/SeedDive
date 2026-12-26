@@ -1669,7 +1669,7 @@ _SHIFTED_PRESS_CHARS: dict[str, str] = {
     "/": "?",
     "`": "~",
 }
-_CURSOR_EDIT_KEYS = frozenset({"left", "right", "home", "end", "forwarddelete"})
+_CURSOR_EDIT_KEYS = frozenset({"left", "right", "home", "end", "forwarddelete", "tab"})
 _HISTORY_NAV_KEYS = frozenset({"up", "down"})
 _CTRL_LINE_EDIT_KEYS = frozenset({"a", "e", "b", "f", "u", "k", "w", "y", "r", "p", "n"})
 
@@ -2375,7 +2375,13 @@ class SafetyGate:
     def track_line(self, cmd: Command) -> None:
         """Update `typed_line` after a line that runs (command order)."""
         if cmd.verb in TEXT_VERBS and not self.chords():
-            line = self.typed_line + cmd.args["text"]
+            text = cmd.args["text"]
+            if leaves_field_at(text) >= 0:
+                # A typed Tab/backtab/Escape acts on the line, not as text.
+                if self.typed_line or any(unicodedata.category(ch) != "Cc" for ch in text):
+                    self.typed_overflow = True
+                return
+            line = self.typed_line + text
             rest = line_after(line)
             if rest is not None:
                 line, self.typed_overflow = rest, False

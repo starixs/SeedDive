@@ -1,1 +1,1 @@
-{"identifier":"local","windows":["main","island","ink"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging"]}
+{"identifier":"local","windows":["main","island"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging"]}

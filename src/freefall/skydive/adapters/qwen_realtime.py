@@ -44,16 +44,22 @@ _log = logging.getLogger(__name__)
 MAX_PRESTREAMED_BYTES = 32 * 1024 * 1024  # 32 MiB hard OOM safety cap (~16.6 min @ 16kHz PCM16)
 
 
+_AUTHORIZATION_TTL_S = 300
 hosted_connect = ws_connect
 WireObserver = Callable[[int, str, str | bytes], None]
+_MAX_GOAL_PCM = 16000 * 2 * 20  # 20 s of mono PCM16
 
 
 @dataclass
 class _WsTurn:
     item_ids: list[str]
     snapshot_key: str = ""
+    compactions: int = 0
+    urgent_keys: frozenset[str] = frozenset()
+    live_context_key: str | None = None
     is_voice_source: bool = False
     audio_item_id: str = ""
+    preserve_audio_order: bool = False
 
 
 def _snapshot_memory_key(snapshot: str) -> str:
@@ -271,6 +277,35 @@ def _authorize(base: str, model: str, token: str) -> None:
         raise HostedError("当前锐识账号未开通千问实时语音。")
 
 
+def _session_update(prompt: str) -> str:
+    return json.dumps(
+        {
+            "type": "session.update",
+            "session": {
+                "modalities": ["text"],
+                "instructions": prompt,
+                "input_audio_format": "pcm16",
+                "turn_detection": None,
+            },
+        }
+    )
+
+
+@dataclass(frozen=True)
+class _AuthorizationKey:
+    base: str
+    model: str
+    token_digest: bytes
+    authorize: Callable
+    fetch_account: Callable
+
+
+@dataclass(frozen=True)
+class _Authorization:
+    key: _AuthorizationKey
+    expires_at: float
+
+
 class _ObservedSocket:
     def __init__(self, ws: ClientConnection, ordinal: int, observer: WireObserver) -> None:
         self._ws = ws
@@ -313,16 +348,22 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         host: str = "dashscope.aliyuncs.com",
         timeout_s: float = 20.0,
         max_hot_ws_turns: int | None = None,
+        prune_high_water: int | None = None,
         max_prestreamed_bytes: int = MAX_PRESTREAMED_BYTES,
         send_timeout_s: float = WS_SEND_TIMEOUT_S,
         close_timeout_s: float = WS_CLOSE_TIMEOUT_S,
     ) -> None:
         self.hosted_session = hosted_session
+        self._authorization: _Authorization | None = None
         self.api_key = api_key.strip()
         self.model = model
         self.host = host
         self.timeout_s = timeout_s
+        if prune_high_water is not None and not (max_hot_ws_turns and 0 < max_hot_ws_turns < prune_high_water):
+            raise ValueError("prune_high_water requires a smaller positive max_hot_ws_turns")
         self.max_hot_ws_turns = max_hot_ws_turns
+        self.prune_high_water = prune_high_water
+        self.live_context: Callable[[], str] | None = None
         self.max_prestreamed_bytes = max(CHUNK_BYTES, int(max_prestreamed_bytes))
         self._send_timeout_s = float(send_timeout_s)
         self._close_timeout_s = float(close_timeout_s)
@@ -331,6 +372,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # Set before open. The callback must hand off raw data without blocking.
         self.wire_observer: WireObserver | None = None
         self._socket_ordinal = 0
+        self._session_lock = asyncio.Lock()
+        self._handshake_ws: ClientConnection | _ObservedSocket | None = None
         self._ws: ClientConnection | _ObservedSocket | None = None
         self._system_prompt = ""
         self._sent_any_audio = False
@@ -387,9 +430,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._clear_voice_goal()
 
     async def open(self, system_prompt: str) -> None:
-        if self._ws is not None:
-            return
-        self._system_prompt = system_prompt
+        async with self._session_lock:
+            if self._ws is None:
+                await self._open_session(system_prompt)
+
+    async def _open_session(self, system_prompt: str) -> None:
         self._reset_socket_state(preserve_goal=True)
         try:
             await self._connect(system_prompt)
@@ -401,6 +446,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             status = exc.response.status_code if isinstance(exc, InvalidStatus) else getattr(exc, "status_code", None)
             if isinstance(exc, ConnectionClosed) and exc.rcvd:
                 status = exc.rcvd.code - 4000
+            if status in (401, 403):
+                self._authorization = None
             if status not in (402, 429, 500, 502, 503, 504):
                 self._clear_voice_goal()
                 self._recovery_allowed = False
@@ -417,29 +464,38 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
     async def update_system_prompt(self, system_prompt: str) -> None:
         """Refresh instructions on an idle warm socket when session mode/capabilities change."""
-        if system_prompt == self._system_prompt:
+        if self._ws is None:
+            # During dial and handshake only _connect may read acknowledgements.
+            self._system_prompt = system_prompt
             return
-        self._system_prompt = system_prompt
-        if self._ws is None or self._prestreamed:
+        async with self._session_lock:
+            ws = self._ws
+            if ws is None or system_prompt == self._system_prompt:
+                return
+            self._system_prompt = system_prompt
+            if self._prestreamed:
+                return
+            try:
+                await self._ws_send(ws, _session_update(system_prompt))
+                await wait_for_qwen_session(ws, "session.updated", 5)
+            except (Exception, asyncio.CancelledError) as exc:
+                if self._ws is ws:
+                    await self.close(abort=True)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+
+    async def _ensure_authorized(self, base: str, model: str, token: str) -> None:
+        key = _AuthorizationKey(
+            base, model, hashlib.sha256(token.encode()).digest(), _authorize, raixis_auth.fetch_account
+        )
+        cached = self._authorization
+        if cached and cached.key == key and time.monotonic() < cached.expires_at:
             return
-        try:
-            await self._ws_send(
-                self._ws,
-                json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {
-                            "modalities": ["text"],
-                            "instructions": system_prompt,
-                            "input_audio_format": "pcm16",
-                            "turn_detection": None,
-                        },
-                    }
-                ),
-            )
-            await wait_for_qwen_session(self._ws, "session.updated", 5)
-        except Exception:
-            await self.close(abort=True)
+        # Drop the previous identity before I/O. A cancelled lookup cannot publish a late result.
+        self._authorization = None
+        # Only the standard None-on-success contract grants a reusable check.
+        if await asyncio.to_thread(key.authorize, base, model, token) is None:
+            self._authorization = _Authorization(key, time.monotonic() + _AUTHORIZATION_TTL_S)
 
     async def _dial(self):
         if self.hosted_session is None:
@@ -448,16 +504,21 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         base = raixis_auth.api_base()
         url = base.replace("http", "ws", 1) + f"/api/seeddive/v1/realtime?model={self.model}"
         env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip()
-        token = env_token or await asyncio.to_thread(
-            raixis_auth.get_access_token, api_base_url=base, use_env_token=False
-        )
+        try:
+            token = env_token or await asyncio.to_thread(
+                raixis_auth.get_access_token, api_base_url=base, use_env_token=False
+            )
+        except raixis_auth.RaixisAuthError:
+            self._authorization = None
+            raise
         if not token:
+            self._authorization = None
             raise HostedError("请先登录锐识账号。")
         can_refresh = not env_token
         while True:
             stage = "account"
             try:
-                await asyncio.to_thread(_authorize, base, self.model, token)
+                await self._ensure_authorized(base, self.model, token)
                 stage = "upgrade"
                 return await self._upgrade(
                     hosted_connect,
@@ -473,6 +534,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if refusal:
                     raise refusal from None
                 status = exc.response.status_code if isinstance(exc, InvalidStatus) else exc.status_code
+                if status in (401, 403):
+                    self._authorization = None
                 if status != 401 or not can_refresh:
                     raise
                 can_refresh = False
@@ -493,6 +556,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         )
 
     async def _connect(self, system_prompt: str) -> None:
+        self._system_prompt = system_prompt
         raw = await self._dial()
 
         def check(error):
@@ -504,37 +568,33 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             ws: ClientConnection | _ObservedSocket = _ObservedSocket(raw, self._socket_ordinal, self.wire_observer)
         else:
             ws = raw
-        self._ws = ws
+        self._handshake_ws = ws
         try:
             task = asyncio.current_task()
             if task and task.cancelling():
                 raise asyncio.CancelledError
             await wait_for_qwen_session(ws, "session.created", 10, on_error=check)
-            await self._ws_send(
-                ws,
-                json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {
-                            "modalities": ["text"],
-                            "instructions": system_prompt,
-                            "input_audio_format": "pcm16",
-                            "turn_detection": None,
-                        },
-                    }
-                ),
-            )
-            await wait_for_qwen_session(ws, "session.updated", on_error=check)
+            # Publish only after the latest instructions have been acknowledged.
+            while self._handshake_ws is ws:
+                prompt = self._system_prompt
+                await self._ws_send(ws, _session_update(prompt))
+                await wait_for_qwen_session(ws, "session.updated", on_error=check)
+                if self._handshake_ws is ws and prompt == self._system_prompt:
+                    self._ws, self._handshake_ws = ws, None
+                    return
+            raise asyncio.CancelledError
         except BaseException:
-            if self._ws is ws:
-                await self.retire_socket(abort=True)
+            if self._handshake_ws is ws:
+                self._handshake_ws = None
+                if self._ws is None:
+                    self._recovery_allowed = True
+                    self._reset_socket_state(preserve_goal=True)
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                with suppress(Exception):
+                    transport.abort()
             else:
-                transport = getattr(ws, "transport", None)
-                if transport is not None:
-                    with suppress(Exception):
-                        transport.abort()
-                else:
-                    await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
+                await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
             raise
 
     async def close(self, *, abort: bool = False) -> None:
@@ -554,7 +614,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     def detach_socket(self, *, abort: bool = False, preserve_goal: bool = False):
         """Detach and reset the current socket synchronously so a late close cannot hit a newer one."""
         self._recovery_allowed = preserve_goal
-        ws, self._ws = self._ws, None
+        ws = self._ws if self._ws is not None else self._handshake_ws
+        self._ws = self._handshake_ws = None
         self._reset_socket_state(preserve_goal=preserve_goal)
         if ws is not None and abort:
             transport = getattr(ws, "transport", None)
@@ -663,7 +724,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             # Never reuse a partial response. Reconnect only on the next request.
             if not completed and self._ws is ws:
                 self._recovery_allowed = recoverable_drop
-                await self._retire_socket(preserve_goal=recoverable_drop)
+                # LazyTransport owns prefix-checked turns. Once detached, its
+                # cancellation path can no longer abort a stalled close handshake.
+                await self._retire_socket(abort=required_prefix_bytes is not None, preserve_goal=recoverable_drop)
 
     async def _stream(
         self,
@@ -694,9 +757,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         )
         self.last_telemetry = tel
 
-        # In-place WS hot-window pruning: evict oldest turn items via
-        # `conversation.item.delete` so visual tokens stay constant over
-        # hundreds of turns without WS reconnect stalls.
         window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
         ctx_step = int(getattr(context, "step_count", 0))
         if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
@@ -714,10 +774,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 or hydrated_recover
             )
         )
+        deleting: set[str] = set()
         if window_enabled and self._stale_pinned_ids:
             for stale_id in self._stale_pinned_ids:
                 await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
                 self._ws_pruned_items += 1
+                deleting.add(stale_id)
             self._stale_pinned_ids.clear()
         if has_audio:
             if not getattr(context, "steering", False):
@@ -729,6 +791,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id})
                     )
                     self._ws_pruned_items += 1
+                    deleting.add(self._goal_item_id)
                     self._goal_item_id = None
                 if window_enabled and self._pinned_audio_item_id:
                     await self._ws_send(
@@ -736,7 +799,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id}),
                     )
                     self._ws_pruned_items += 1
+                    deleting.add(self._pinned_audio_item_id)
                     self._pinned_audio_item_id = None
+            elif self.prune_high_water:
+                # Keep the original item before a spoken correction. Moving it
+                # would reorder the utterances or clear the new audio prefix.
+                for turn in self._ws_turn_items:
+                    if turn.is_voice_source and turn.audio_item_id:
+                        turn.preserve_audio_order = True
         elif reopened and not self._active_voice_goal and (hydrated_recover or same_context):
             recovered_goal = getattr(context, "active_primary_goal_text", "")
             if recovered_goal:
@@ -753,30 +823,48 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
                 )
                 self._ws_pruned_items += 1
+                deleting.add(self._pinned_audio_item_id)
                 self._pinned_audio_item_id = None
 
         sent_snapshot_key = ""
+        sent_live_key = None
+        urgent_keys: frozenset[str] = frozenset()
+        refresh_audio = False
         pending_pin_create = False
         if window_enabled:
             assert self.max_hot_ws_turns is not None
-            pruning = len(self._ws_turn_items) > self.max_hot_ws_turns
-            while len(self._ws_turn_items) > self.max_hot_ws_turns:
-                old_turn = self._ws_turn_items.pop(0)
-                keep_audio = (
-                    old_turn.is_voice_source
-                    and bool(old_turn.audio_item_id)
-                    and not self._active_voice_goal
-                    and self._pinned_audio_item_id is None
+            # Deleting the prefix invalidates the provider's KV cache. Callers
+            # without a high water mark retain their strict history limit.
+            high = self.prune_high_water or self.max_hot_ws_turns + 1
+            pruning = len(self._ws_turn_items) >= high
+            evicted = []
+            if pruning:
+                evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
+                del self._ws_turn_items[: -self.max_hot_ws_turns]
+            for old_turn in evicted:
+                voice_source = (
+                    old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
                 )
-                if keep_audio:
+                # DashScope binds the image to the committed audio. Move a complete
+                # goal onto the current frame at eviction; never replace a longer
+                # recording with the bounded recovery prefix.
+                if (
+                    voice_source
+                    and self.prune_high_water
+                    and not old_turn.preserve_audio_order
+                    and 0 < len(self._pinned_voice_pcm) < _MAX_GOAL_PCM
+                ):
+                    refresh_audio = True
+                elif voice_source and old_turn.audio_item_id:
                     self._pinned_audio_item_id = old_turn.audio_item_id
-                elif old_turn.is_voice_source:
+                if old_turn.is_voice_source:
                     self._active_voice_source_in_window = False
                 for oid in old_turn.item_ids:
-                    if keep_audio and oid == old_turn.audio_item_id:
+                    if oid == self._pinned_audio_item_id:
                         continue
                     await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
+                    deleting.add(oid)
 
             goal_source = getattr(getattr(context, "primary_goal", None), "source", "voice")
             pin_prefix = "[Active text goal]:" if goal_source == "text" else "[Active voice goal]:"
@@ -793,6 +881,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id})
                     )
                     self._ws_pruned_items += 1
+                    deleting.add(self._goal_item_id)
                     self._goal_item_id = None
                 await self._ws_send(
                     ws,
@@ -810,10 +899,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._goal_pinned_text = pin_text
                 pending_pin_create = True
 
-            has_urgent_memory = bool(getattr(context, "failures", None)) or bool(
-                getattr(context, "steering_notes", None)
-            )
-            if pruning or reopened or context.compactions or has_urgent_memory:
+            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
+            compacted = context.compactions != (previous.compactions if previous else 0)
+            snapshot = ""
+            if pruning or reopened or compacted:
                 if reopened and hasattr(context, "build_recovery_packet"):
                     snapshot = context.build_recovery_packet()
                 else:
@@ -829,15 +918,46 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
                 if snapshot and (reopened or last_snap_key != cur_key):
                     sent_snapshot_key = cur_key
-                    current = context.latest_turn_text()
-                    # A visual follow-up may already include the receipt plus a transient instruction.
-                    if current and not user_text.startswith(current):
-                        user_text = f"{current}\n{user_text}" if (user_text and user_text not in current) else current
-                    user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
+                else:
+                    snapshot = ""
+
+            failures = context.snapshot_failures()
+            steering = [f"[step {n.step_id}] {n.text}" for n in context.steering_notes]
+            urgent_keys = frozenset(failures).union(steering)
+            pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
+            if pending and not snapshot:
+                new_failures = [f.format_line() for key, f in failures.items() if key in pending]
+                new_notes = [note for note in steering if note in pending]
+                updates = []
+                if new_notes:
+                    updates.append("Steering notes: " + " | ".join(new_notes))
+                if new_failures:
+                    updates.append(
+                        "Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(new_failures)
+                    )
+                snapshot = "\n".join(updates)
+            if snapshot:
+                current = context.latest_turn_text()
+                # A visual follow-up may already include the receipt plus a transient instruction.
+                if current and not user_text.startswith(current):
+                    user_text = f"{current}\n{user_text}" if (user_text and user_text not in current) else current
+                user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
         elif reopened and hasattr(context, "build_recovery_packet"):
             snapshot = context.build_recovery_packet()
             if snapshot:
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
+
+        if self.live_context:
+            extra = self.live_context()
+            key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
+            last_key = next(
+                (t.live_context_key for t in reversed(self._ws_turn_items) if t.live_context_key is not None), ""
+            )
+            if key != last_key:
+                sent_live_key = key
+                base = user_text or ("" if has_audio else context.latest_turn_text())
+                header = "[Current preferences and app notes replace earlier ones.]"
+                user_text = "\n".join(filter(None, (base, header, extra or "(none)")))
 
         if recalled_frame is not None:
             recall_anchor = (
@@ -852,9 +972,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # primary pure-audio turn can pin bounded PCM in RAM for zero-ASR reconnect recovery.
         turn_audio_pcm = bytes(audio_pcm) if audio_pcm else (bytes(self._prestreamed) if has_prestreamed else b"")
         replay_pinned_pcm = (
-            self._pinned_voice_pcm
-            if (reopened and not self._active_voice_goal and bool(self._pinned_voice_pcm))
-            else b""
+            self._pinned_voice_pcm if (reopened or refresh_audio) and not self._active_voice_goal else b""
         )
         replayed_as_goal_item = False
         if replay_pinned_pcm and has_audio and getattr(context, "steering", False):
@@ -962,8 +1080,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
             await self._ws_send(ws, json.dumps({"type": "response.create"}))
         else:
-            # Pure visual + text turn: on reconnect after a pure-audio task, natively replay
-            # the pinned voice goal PCM (zero ASR) instead of dummy 40ms silence.
             if replay_pinned_pcm:
                 first_slice = replay_pinned_pcm[:CHUNK_BYTES]
                 await self._ws_send(
@@ -992,8 +1108,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         ),
                     )
                 replayed_as_goal_item = True
+                reason = "WS重连恢复" if reopened else "历史窗口裁剪"
                 anchor = (
-                    "[WS重连恢复：以上音频为当前任务的原始语音目标，请结合最新画面与下方进度继续，切勿重放已完成操作]"
+                    f"[{reason}：以上音频为当前任务的原始语音目标，请结合最新画面与下方进度继续，切勿重放已完成操作]"
                 )
                 base_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
                 turn_text = f"{anchor}\n{base_text}"
@@ -1120,7 +1237,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         ):
                             # Pin accepted primary voice goal as soon as execution starts so
                             # a mid-stream input takeover before response.done still preserves it.
-                            self._pinned_voice_pcm = turn_audio_pcm[: 16000 * 2 * 20]
+                            self._pinned_voice_pcm = turn_audio_pcm[:_MAX_GOAL_PCM]
                             self._goal_context = weakref.ref(context)
                             self._goal_step = context.step_count
                     acc.append(delta)
@@ -1148,10 +1265,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 raw_err = ev.get("error")
                 if self.hosted_session is not None:
                     _check_error(raw_err, "turn")
-                err_probe = str(raw_err or "realtime_error")
-                # Ignore benign delete-not-found races during pruning.
-                if "delete" in err_probe.lower() or "item_id" in err_probe.lower():
-                    continue
+                # A failed eviction leaves the peer's history different from ours.
+                # Only an already absent item from this turn is safe to ignore.
+                if isinstance(raw_err, dict) and raw_err.get("code") == "item_not_found":
+                    missing = raw_err.get("item_id")
+                    if isinstance(missing, str) and missing in deleting:
+                        deleting.remove(missing)
+                        continue
                 tel.error = _extract_error_code(raw_err)
                 break
 
@@ -1167,13 +1287,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._goal_step = context.step_count
                 self._active_voice_source_in_window = bool(window_enabled and cur_item_ids)
                 if not replayed_as_goal_item and turn_audio_pcm:
-                    # Cap pinned native audio in RAM to 20s @ 16kHz PCM16 (640 KiB); wiped on retire/revoke.
-                    self._pinned_voice_pcm = turn_audio_pcm[: 16000 * 2 * 20]
+                    self._pinned_voice_pcm = turn_audio_pcm[:_MAX_GOAL_PCM]
             if window_enabled and cur_item_ids:
                 self._ws_turn_items.append(
                     _WsTurn(
                         item_ids=cur_item_ids,
                         snapshot_key=sent_snapshot_key,
+                        compactions=context.compactions,
+                        urgent_keys=urgent_keys,
+                        live_context_key=sent_live_key,
                         is_voice_source=is_primary_voice,
                         audio_item_id=audio_item if is_primary_voice else "",
                     )

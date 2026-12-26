@@ -221,9 +221,9 @@ def _copy_view_changed(frame, latest):
         return True
     if (frame.width, frame.height) == (latest.width, latest.height):
         return False
-    # Same shared surface across inspect (2048px) and cruise (1280px) heartbeats:
-    # permit cropping the source inspect frame when scene luma stayed static.
-    if not _same_scaled_surface(frame, latest):
+    # Same shared surface across inspect (2048px) and cruise (1280px or 32px-aligned)
+    # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
+    if not (_same_scaled_surface(frame, latest) or _same_tiled_surface(frame, latest)):
         return True
     from ..skydive.progress import _frame_stalled
     from ..skydive.vision import frame_tile_grid_luma
@@ -412,6 +412,57 @@ def _same_scaled_surface(frame, latest) -> bool:
     )
 
 
+def _same_tiled_surface(frame, latest) -> bool:
+    """Match both capture sizes after the shared geometry has been checked."""
+    if not (frame.meta.get("meta_received") and latest.meta.get("meta_received")):
+        return False
+    from ..config import Config
+    from ..live.qwen_direct import INSPECT_CAPTURE_MAX_EDGE
+    from ..skydive.vision import compute_tile_dimensions
+
+    first = (frame.width, frame.height)
+    second = (latest.width, latest.height)
+    region = frame.meta.get("region")
+    scale = frame.meta.get("scale")
+    if scale is not None and (type(scale) not in (int, float) or not 0 < scale < 1e8):
+        return False
+    if region is not None:
+        if (
+            scale is None
+            or not isinstance(region, list)
+            or len(region) != 4
+            or not all(type(v) in (int, float) and abs(v) < 1e8 for v in region)
+        ):
+            return False
+        w, h = region[2] * scale, region[3] * scale
+        if not (0 < w < 1e8 and 0 < h < 1e8):
+            return False
+        # Mapping.alignedFrameSize truncates physical pixels. Mapping.frameSize
+        # instead caps the unrounded dimensions, then rounds ties away from zero.
+        cruise = compute_tile_dimensions(int(w), int(h))[:2]
+        if cruise not in (first, second):
+            return False
+        for edge in (INSPECT_CAPTURE_MAX_EDGE, Config.max_edge):
+            k = min(1, edge / max(w, h))
+            source = (max(1, int(w * k + 0.5)), max(1, int(h * k + 0.5)))
+            if {first, second} == {source, cruise}:
+                return True
+        return False
+
+    # Uncropped frames omit the source rectangle. Only a capped inspect
+    # frame can need rounding compensation. Probe the short edge at +/-0.5
+    # pixels using doubled dimensions, still requiring an exact tile grid.
+    for (w, h), cruise in ((first, second), (second, first)):
+        if compute_tile_dimensions(w, h)[:2] == cruise:
+            return True
+        if scale is not None and max(w, h) == INSPECT_CAPTURE_MAX_EDGE:
+            for delta in (-1, 1):
+                candidate = (2 * w, 2 * h + delta) if w > h else (2 * w + delta, 2 * h)
+                if compute_tile_dimensions(*candidate)[:2] == cruise:
+                    return True
+    return False
+
+
 def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
@@ -426,7 +477,7 @@ def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False
     ):
         return "geometry"
     if (frame.width, frame.height) != (latest.width, latest.height):
-        if allow_scaled_surface and _same_scaled_surface(frame, latest):
+        if allow_scaled_surface and (_same_scaled_surface(frame, latest) or _same_tiled_surface(frame, latest)):
             return "pixels"
         return "geometry"
     if latest.jpeg != frame.jpeg:
@@ -1332,12 +1383,12 @@ class WireSink(Executor):
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
             # A direct live client (macOS Skydive) performs native sub-millisecond
-            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll;
+            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll/move;
             # skip redundant server-side Pillow JPEG decoding only for those natively guarded verbs.
             skip_server_pixel_stale = bool(
                 self.live_step is not None
                 and s.direct_live_client
-                and cmd.verb in ("click", "double", "drag", "scroll")
+                and cmd.verb in ("click", "double", "drag", "scroll", "move")
             )
             outdated = not check_approval and not skip_server_pixel_stale and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
@@ -3130,8 +3181,8 @@ class SessionBrain(Brain):
         table = None
         commands = parse()
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
-        direct = self.executor.live_action is not None
-        if self.elements and not direct and not spoken:
+        live_batch = self.executor.live_action is not None or self.executor.live_step is not None
+        if self.elements and not live_batch and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
             if table is not None:
                 commands = parse(table)
@@ -3143,14 +3194,14 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements and spoken and not direct:
+                    if self.elements and spoken and not live_batch:
                         # Let a queued Stop run before the next line is announced.
                         await asyncio.sleep(0)
                     elif (
                         self.elements
                         and not self.gate.direct
                         and (
-                            not direct
+                            self.executor.live_action is None
                             or (
                                 self.executor.s.mode in ("drive", "background")
                                 and cmd.verb in ("click", "double", "drag")
@@ -3169,8 +3220,10 @@ class SessionBrain(Brain):
                         # On timeout wait_for may return the previous table.
                         # Never clear a potential Send click using an old label.
                         # A canvas that never provided tables still uses pixels.
+                        # LiveStep has its own target checks, including the Windows
+                        # private-click refusal when the latest table is missing.
                         if (
-                            direct
+                            self.executor.live_action is not None
                             and self.elements.received
                             and (self.table is None or self.table.frame_seq < newest.seq)
                         ):

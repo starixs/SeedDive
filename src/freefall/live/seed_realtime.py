@@ -30,7 +30,7 @@ from freefall.config import SEED_REALTIME, ws_proxy
 from freefall.providers.base import ProviderError
 from freefall.redact import error_text, redact_provider_text
 from freefall.types import Frame, ToolSpec
-from freefall.live.base import LiveEvent, Usage, resample_pcm16
+from freefall.live.base import LiveEvent, Usage, raixis_voice_notice, resample_pcm16
 from freefall.live.local_wake import VoiceContext, VoiceContextChanged
 
 _log = logging.getLogger(__name__)
@@ -333,19 +333,6 @@ def _calls(items: list) -> list[LiveEvent]:
     return calls
 
 
-def _hosted_handshake_notice(status: int | None) -> str:
-    """A fixed user-facing reason for the desktop, never the response body."""
-    if status in (401, 403):
-        return "请检查锐识账号登录和实时语音权限"
-    if status == 402:
-        return "锐识积分不足，请充值后恢复监听"
-    if status == 429:
-        return "锐识实时请求过于频繁，请稍后重试。"
-    if status is not None and 400 <= status < 500:
-        return "锐识实时语音服务拒绝了请求"
-    return "锐识实时服务暂不可用，请稍后重试。"
-
-
 class SeedRealtimeBackend:
     max_fps = 2.0
     prefers_crops = False
@@ -540,7 +527,7 @@ class SeedRealtimeBackend:
             try:
                 token = await asyncio.to_thread(raixis_auth.get_access_token)
             except raixis_auth.RaixisAuthError as exc:
-                self.terminal_error = _hosted_handshake_notice(exc.status_code)
+                self.terminal_error = raixis_voice_notice(exc.status_code)
                 raise ProviderError(self.terminal_error) from None
             if not token:
                 self.terminal_error = "请先登录锐识账号"
@@ -616,7 +603,7 @@ class SeedRealtimeBackend:
                 code,
             )
             if self._hosted_session:
-                self.terminal_error = _hosted_handshake_notice(code)
+                self.terminal_error = raixis_voice_notice(code)
                 raise ProviderError(self.terminal_error) from None
             if code in (401, 403):
                 raise ProviderError("Check your Doubao Voice API key and Seed-Realtime access") from None

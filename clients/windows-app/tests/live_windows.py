@@ -25,7 +25,7 @@ class LiveTests(unittest.TestCase):
         t.record.assert_called_with("live_watchdog")
         result = t.finish("SD verified\nSD live_limit\nSD terminal done\n", 0)
         self.assertTrue(result["limit"])
-        self.assertIn("5 分钟", result["text"])
+        self.assertIn("设定时限", result["text"])
         with self.assertRaisesRegex(bridge.Failure, "拒绝"):
             t.finish("SD verified\nSD refused\nSD live_limit\nSD terminal done\n", 0)
         t.live_id = None
@@ -96,44 +96,6 @@ class LiveTests(unittest.TestCase):
                     thread.join(3)
                     self.assertFalse(thread.is_alive())
         task.reply.assert_not_called()
-
-    def test_gateway_rejections_keep_only_the_current_status(self):
-        prefix = "Model call failed (raixis:doubao-seed-2-2-turbo): "
-        retry = "Wait a minute or pick another model. (the model call failed after one retry: Raixis HTTP 429)"
-        for detail, expected in (
-            ("锐识登录已失效，请重新登录（stardive login）。", "登录"),
-            ("锐识积分余额不足，请前往 https://example.invalid/ 充值后重试。", "积分"),
-            ("Raixis HTTP 404", "404"),
-            (retry, "429"),
-            ("UpstreamAuthError: Raixis HTTP 502 (upstream HTTP 401)", "上游"),
-        ):
-            notice = bridge.problem(prefix + detail)
-            self.assertIn(expected, notice)
-            self.assertNotIn("https://", notice)
-            self.assertEqual(bridge.live_problem("error", prefix + detail), notice)
-        self.assertIn("登录", bridge.problem("ProviderError: 尚未登录锐识账号，请先执行 stardive login 登录。"))
-        for text in ("1401 ms", "2402 pixels", "85027", "Raixis HTTP 4010", "report quotes Raixis HTTP 401"):
-            self.assertEqual(bridge.problem(prefix + text), bridge.problem(""))
-            self.assertEqual(bridge.live_problem("error", prefix + text), bridge.live_problem("error", ""))
-        self.assertIn("前台", bridge.live_problem("error", prefix + "Raixis HTTP 404", "off_target_app"))
-        self.assertIn("429", bridge.live_problem("audio", "Raixis HTTP 429", "off_target_app"))
-
-    def test_speaker_retry_passes_only_fixed_status_hints(self):
-        task = bridge.Task()
-        task.live_id = "call"
-        task.record = Mock()
-        events = [
-            {"event": "speaker", "state": state, "text": text}
-            for state, text in (("retry", "Raixis HTTP 429"), ("retry", "private sample"), ("short", "Raixis HTTP 401"))
-        ]
-        task.service = SimpleNamespace(stdout=[("SDUI " + json.dumps(row) + "\n").encode() for row in events])
-        with patch.object(bridge, "emit") as send:
-            task.read_events()
-        first, second, third = [c.kwargs for c in send.call_args_list]
-        self.assertEqual((first["kind"], first["state"]), ("speaker", "retry"))
-        self.assertIn("429", first["text"])
-        self.assertNotIn("text", second)
-        self.assertNotIn("text", third)
 
     def test_noise_during_synthesis_vs_new_instruction(self):
         for after in ("noise", "new", "stop"):

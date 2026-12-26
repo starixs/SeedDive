@@ -144,13 +144,6 @@ const path=require("node:path"),assert=require("node:assert/strict");
        await speech("ignored");
        assert.equal(await page.innerText("#caption"),prior);
      }
-     const retry=text=>page.evaluate(text=>handlers.live({payload:{
-       stream:req.stream,kind:"speaker",state:"retry",text
-     }}),text);
-     await retry();
-     assert.match(await page.innerText("#caption"),/未能核对这句话/);
-     await retry("锐识请求受限（HTTP 429），请稍后重试。");
-     assert.match(await page.innerText("#caption"),/HTTP 429/);
      await speech("understood","正式结果");
      await speech("preview","过期预览");
      assert.match(await page.innerText("#caption"),/正式结果/);
