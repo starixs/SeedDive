@@ -186,7 +186,7 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 
 
 _MAX_NO_CHANGE_OBSERVES = 2
-_POST_ACTION_NO_CHANGE_SOFT_WAIT_S = 0.85
+_POST_ACTION_LATE_PAINT_S = 0.18
 
 _CONFIRM_APPROVE_RE = re.compile(
     r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
@@ -4943,6 +4943,20 @@ class QwenDirectLiveAgent:
                 name, bundle = step.opened
                 self._opened = (name or parsed.args["text"], bundle)
                 self._opened_windows_fg = None
+
+            def is_proven_post_action_frame(f: Frame) -> bool:
+                captured = f.meta.get("captured")
+                return (
+                    f.seq > raw_frame.seq
+                    and step.client_at is not None
+                    and bool(f.meta.get("meta_received"))
+                    and isinstance(captured, (int, float))
+                    and not isinstance(captured, bool)
+                    and captured > step.client_at
+                    and self.s.frame_hold(f) is None
+                )
+
+            saw_reverted_flash = False
             if step.text_target or step.text_verified:
                 # A bound field may look identical even after AX readback. Still
                 # require a fresh frame before the model can issue another action.
@@ -4991,17 +5005,6 @@ class QwenDirectLiveAgent:
             else:
                 obs_deadline = acknowledged_at + self.heartbeat_s
 
-                async def next_change(seq: int, deadline: float) -> Frame | None:
-                    return await self.s.ring.wait_for(
-                        lambda f: (
-                            f.seq > seq
-                            and f.changed
-                            and shows_after(f, acknowledged_at, step.client_at)
-                            and (step.client_at is None or f.meta.get("meta_received"))
-                        ),
-                        max(0, deadline - self.s.clock.now()),
-                    )
-
                 def click_change(candidate: Frame) -> tuple[bool, bool]:
                     if parsed.verb not in ("click", "double"):
                         return True, False
@@ -5029,54 +5032,44 @@ class QwenDirectLiveAgent:
                     )
                     return False, small
 
-                def is_proven_post_action_frame(f: Frame) -> bool:
-                    captured = f.meta.get("captured")
-                    return (
-                        f.seq > raw_frame.seq
-                        and step.client_at is not None
-                        and bool(f.meta.get("meta_received"))
-                        and isinstance(captured, (int, float))
-                        and not isinstance(captured, bool)
-                        and captured > step.client_at
-                        and self.s.frame_hold(f) is None
+                async def next_observation(seq: int) -> Frame | None:
+                    remaining = max(0.0, obs_deadline - self.s.clock.now())
+                    if step.client_at is not None:
+                        return await self.s.ring.wait_for(
+                            lambda f: f.seq > seq and is_proven_post_action_frame(f), remaining
+                        )
+                    # Legacy clients can only establish a change by arrival time.
+                    if seq == raw_frame.seq:
+                        return await self.s.ring.wait_change_after(acknowledged_at, remaining)
+                    return await self.s.ring.wait_for(
+                        lambda f: f.seq > seq and f.changed and f.t > acknowledged_at, remaining
                     )
 
-                def latest_proven_post_action_frame() -> Frame | None:
-                    for cand in reversed(self.s.ring.latest(8)):
-                        if is_proven_post_action_frame(cand):
-                            return cand
-                    return None
-
-                soft_wait = min(self.heartbeat_s, _POST_ACTION_NO_CHANGE_SOFT_WAIT_S)
-                changed = await self.s.ring.wait_change_after(acknowledged_at, soft_wait, step.client_at)
-                if changed is None and latest_proven_post_action_frame() is None:
-                    rem_wait = max(0.0, obs_deadline - self.s.clock.now())
-                    if rem_wait > 0:
-                        changed = await self.s.ring.wait_change_after(acknowledged_at, rem_wait, step.client_at)
-                # Fast-brain path: zero post-click transition settle delay.
-                # Only skip tiny unrelated noise or a reverted flash within the
-                # existing observation budget; never discard a genuine small-area
-                # UI update (such as a single Calculator digit) into effect_unknown.
+                # A quiet capture proves liveness, not success. Give it and
+                # small off-target paints one shared window for a late redraw.
                 fallback_changed: Frame | None = None
-                saw_reverted_flash = False
-                while changed is not None:
-                    latest = self.s.ring.newest()
-                    if latest is not None and latest.jpeg == raw_frame.jpeg:
-                        saw_reverted_flash = True
-                        fallback_changed = None
-                        changed = await next_change(latest.seq, obs_deadline)
-                        continue
-                    meaningful, small = click_change(changed)
-                    if not meaningful:
-                        if small:
-                            fallback_changed = changed
-                            small_deadline = min(obs_deadline, self.s.clock.now() + 0.45)
-                            changed = await next_change(changed.seq, small_deadline)
+                seq = raw_frame.seq
+                changed = None
+                while (candidate := await next_observation(seq)) is not None:
+                    seq = candidate.seq
+                    if candidate.changed:
+                        latest = self.s.ring.newest()
+                        if latest is not None and latest.jpeg == raw_frame.jpeg:
+                            saw_reverted_flash = True
+                            fallback_changed = None
+                            seq = latest.seq
                             continue
-                        fallback_changed = None
-                        changed = await next_change(changed.seq, obs_deadline)
+                        meaningful, small = click_change(candidate)
+                        if meaningful:
+                            changed = candidate
+                            break
+                        if not small:
+                            fallback_changed = None
+                            continue
+                        fallback_changed = candidate
+                    elif step.after_click is not None or saw_reverted_flash:
                         continue
-                    break
+                    obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_LATE_PAINT_S)
                 if changed is None and fallback_changed is not None:
                     latest = self.s.ring.newest()
                     if latest is None or latest.jpeg != raw_frame.jpeg:
@@ -5167,20 +5160,9 @@ class QwenDirectLiveAgent:
                 # 3. The client proved on its own clock (`captured > client_at`, `meta_received`)
                 #    that a fresh frame arrived strictly after OS dispatch.
                 post_frame = None
-                if step.after_click is None and not locals().get("saw_reverted_flash", False):
+                if step.after_click is None and not saw_reverted_flash:
                     post_frame = next(
-                        (
-                            f
-                            for f in reversed(self.s.ring.latest(8))
-                            if f.seq > raw_frame.seq
-                            and step.client_at is not None
-                            and bool(f.meta.get("meta_received"))
-                            and isinstance(f.meta.get("captured"), (int, float))
-                            and not isinstance(f.meta.get("captured"), bool)
-                            and f.meta["captured"] > step.client_at
-                            and self.s.frame_hold(f) is None
-                        ),
-                        None,
+                        (f for f in reversed(self.s.ring.latest(8)) if is_proven_post_action_frame(f)), None
                     )
                 if post_frame is None:
                     if parsed.verb in ("click", "double"):
