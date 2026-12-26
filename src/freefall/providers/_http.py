@@ -101,6 +101,7 @@ def is_unrecoverable_ws_close_code(code: int | None) -> bool:
         return False
     return code in (1003, 1008) or (4000 <= code <= 4999)
 
+
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # Bounded first-byte/chunk read timeout for Windows hosted planner turns so a
 # stalled gateway socket fails over into the planner's single retry instead of

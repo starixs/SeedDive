@@ -1243,9 +1243,7 @@ class QwenDirectLiveAgent:
     def _is_speaking(self) -> bool:
         if self.duplex is not None:
             return (
-                self.duplex.gate.state == "open"
-                or self.duplex.current is not None
-                or self.duplex.finishing is not None
+                self.duplex.gate.state == "open" or self.duplex.current is not None or self.duplex.finishing is not None
             )
         return bool(self.vad.is_speaking)
 

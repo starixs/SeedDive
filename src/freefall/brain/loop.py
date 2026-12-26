@@ -2916,11 +2916,7 @@ class Brain:
                     allowed = allowed.filter(ImageFilter.BoxBlur(radius)).point(lambda v: 255 if v else 0)
                 own.append((box[0] - slack, box[1] - slack, allowed))
 
-            anchor = (
-                frames[turn_acted - 1]
-                if turn_acted > 0 and turn_acted <= len(frames)
-                else frame_before
-            )
+            anchor = frames[turn_acted - 1] if turn_acted > 0 and turn_acted <= len(frames) else frame_before
             pending = decode(anchor) if anchor is not frame_before else base
             post = list(frames[turn_acted:]) if turn_acted > 0 else []
             if not any(f is frame_after for f in post):
