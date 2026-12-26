@@ -702,8 +702,12 @@ class SeedRealtimeAgent(LiveAgent):
     def revoke_memory(self):
         self.s.control_question = None
         self._memory_revoked = True
-        self.hosted.clear()
-        self._wake.reset()
+        hosted = getattr(self, "hosted", None)
+        if hosted is not None:
+            hosted.clear()
+        wake = getattr(self, "_wake", None)
+        if wake is not None:
+            wake.reset()
 
     def _voice_instructions(self):
         # Rebuild immediately before each session.create, including a rejected

@@ -228,4 +228,34 @@ import Testing
         #expect(info.value == String(repeating: "文", count: 120))
         #expect(info.help?.count == ElementContext.nameLimit)
     }
+
+    @Test func axNodeDescriptionRedactsSecureFieldsWithoutReadingValue() {
+        for (role, subrole) in [("AXSecureTextField", ""), ("AXTextField", "AXSecureTextField")] {
+            var readCalled = false
+            let desc = AXNode.formatDescription(
+                role: role,
+                subrole: subrole,
+                title: "Password",
+                label: "",
+                identifier: "",
+                readValue: {
+                    readCalled = true
+                    return "super-secret-password"
+                }
+            )
+            #expect(!readCalled, "must never read value attribute on secure field \(role)/\(subrole)")
+            #expect(desc == "\(role) 'Password' value='<redacted>'")
+            #expect(!desc.contains("super-secret-password"))
+        }
+
+        let plain = AXNode.formatDescription(
+            role: "AXTextField",
+            subrole: "",
+            title: "Search",
+            label: "",
+            identifier: "",
+            readValue: { String(repeating: "a", count: 80) }
+        )
+        #expect(plain == "AXTextField 'Search' value='\(String(repeating: "a", count: 60))'")
+    }
 }

@@ -482,6 +482,21 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     }
     #expect(!cancelled.3)
     #expect(cancelled.0 != 0)
+
+    // 5. Large stdin written to an immediately-exiting child must not crash on SIGPIPE (F_SETNOSIGPIPE)
+    let brokenPipe: (Int32?, Data, Data, Bool) = await withCheckedContinuation { cont in
+        _ = AppState.runProcess(
+            executable: "/bin/sh",
+            arguments: ["-c", "exit 0"],
+            environment: ["PATH": "/bin:/usr/bin"],
+            stdin: Data(repeating: 0x41, count: 256 * 1024),
+            timeout: 5
+        ) { code, out, err, timedOut in
+            cont.resume(returning: (code, out, err, timedOut))
+        }
+    }
+    #expect(brokenPipe.0 == 0)
+    #expect(!brokenPipe.3)
 }
 
 @MainActor

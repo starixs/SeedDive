@@ -1631,9 +1631,37 @@ def _tab_then_press(text: str) -> bool:
 # asks.
 TYPED_LINE_CAP = 4000
 TYPED_LINE_NOTE = " (the whole typed line)"
+TYPED_LINE_EDITED_REASON = "the typed line was edited or pasted and cannot be checked"
 # Control+M is a carriage return and Control+J a line feed in a terminal: both
 # run the line like Return.
 RETURN_CHORDS = [{"control", "m"}, {"control", "j"}]
+_PRESS_TEXT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789=+-[]';\\,/.`")
+_SHIFTED_PRESS_CHARS: dict[str, str] = {
+    "1": "!",
+    "2": "@",
+    "3": "#",
+    "4": "$",
+    "5": "%",
+    "6": "^",
+    "7": "&",
+    "8": "*",
+    "9": "(",
+    "0": ")",
+    "-": "_",
+    "=": "+",
+    "[": "{",
+    "]": "}",
+    "\\": "|",
+    ";": ":",
+    "'": '"',
+    ",": "<",
+    ".": ">",
+    "/": "?",
+    "`": "~",
+}
+_CURSOR_EDIT_KEYS = frozenset({"left", "right", "home", "end", "forwarddelete"})
+_HISTORY_NAV_KEYS = frozenset({"up", "down"})
+_CTRL_LINE_EDIT_KEYS = frozenset({"a", "e", "b", "f", "u", "k", "w", "y", "r", "p", "n"})
 
 
 @dataclass
@@ -2138,7 +2166,9 @@ class SafetyGate:
                 backend = f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
             except Exception as exc:
                 backend = f"local (decider failed: {type(exc).__name__})"
-                if getattr(self.decider, "name", "").startswith(("structured:bailian:", "structured:ark:")):
+                if getattr(self.decider, "name", "").startswith(
+                    ("structured:bailian:", "structured:ark:", "structured:raixis:")
+                ):
                     return None, (time.perf_counter() - t0) * 1000, "visual safety check unavailable"
         if answers is not None:
             # The decider answered. A missing risk answer or an unusable score
@@ -2306,7 +2336,9 @@ class SafetyGate:
         if v is not None:
             return Verdict(v.action, v.reason + TYPED_LINE_NOTE)
         if self.typed_overflow:
-            return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check")
+            if len(self.typed_line) >= TYPED_LINE_CAP:
+                return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check")
+            return Verdict("confirm", TYPED_LINE_EDITED_REASON)
         return None
 
     def track_line(self, cmd: Command) -> None:
@@ -2321,8 +2353,60 @@ class SafetyGate:
                 self.typed_line, self.typed_overflow = "", False
                 return
             line = self.typed_line + "\n"  # a backslash continues the line
-        elif cmd.verb == "press" and cmd.args["keys"] == ["delete"]:
-            line = self.typed_line[:-1]
+        elif cmd.verb in TEXT_VERBS:
+            held = self.held_keys()
+            for ch in cmd.args["text"]:
+                k = typed_key(ch)
+                if k == "v" and ("cmd" in held or "control" in held):
+                    self.typed_overflow = True
+                    return
+                if self.typed_line and "control" in held and k in _CTRL_LINE_EDIT_KEYS:
+                    self.typed_overflow = True
+                    return
+            return
+        elif cmd.verb == "press" or (cmd.verb == "hold" and cmd.args.get("key") != "mouse"):
+            if cmd.verb == "press":
+                raw_keys = [_unside(k) for k in cmd.args["keys"]]
+                mods = (set(raw_keys) | self.held_keys()) & MODIFIER_KEYS
+                non_mod = [k for k in raw_keys if k not in MODIFIER_KEYS]
+            else:
+                hk = _unside(str(cmd.args.get("key") or ""))
+                if hk in MODIFIER_KEYS:
+                    return
+                mods = self.held_keys() & MODIFIER_KEYS
+                non_mod = [hk]
+            if "v" in non_mod and ("cmd" in mods or "control" in mods):
+                self.typed_overflow = True
+                return
+            if non_mod == ["delete"] and not (mods - {"shift"}):
+                line = self.typed_line[:-1]
+            elif "delete" in non_mod and (mods & CHORD_MODIFIERS):
+                if self.typed_line:
+                    self.typed_overflow = True
+                return
+            elif self.typed_line and any(k in _CURSOR_EDIT_KEYS for k in non_mod):
+                self.typed_overflow = True
+                return
+            elif self.typed_line and any(k in _HISTORY_NAV_KEYS for k in non_mod):
+                self.typed_overflow = True
+                return
+            elif self.typed_line and "control" in mods and any(k in _CTRL_LINE_EDIT_KEYS for k in non_mod):
+                self.typed_overflow = True
+                return
+            elif not (mods - {"shift"}) and len(non_mod) == 1:
+                k = non_mod[0]
+                if k == "space":
+                    ch = " "
+                elif k in _PRESS_TEXT_CHARS:
+                    if "shift" in mods:
+                        ch = k.upper() if "a" <= k <= "z" else _SHIFTED_PRESS_CHARS.get(k, k)
+                    else:
+                        ch = k
+                else:
+                    return
+                line = self.typed_line + ch
+            else:
+                return
         else:
             return
         if len(line) > TYPED_LINE_CAP:

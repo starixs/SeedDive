@@ -4309,8 +4309,10 @@ final class AppState: ObservableObject {
         try? inPipe?.fileHandleForReading.close()
         if let inPipe, let stdin {
             ioQueue.async {
-                try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
-                try? inPipe.fileHandleForWriting.close()
+                let writer = inPipe.fileHandleForWriting
+                _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? writer.write(contentsOf: stdin)
+                try? writer.close()
             }
         }
         try? out.fileHandleForWriting.close()

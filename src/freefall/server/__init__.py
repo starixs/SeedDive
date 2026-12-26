@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import stat
 import struct
 import sys
@@ -27,8 +28,35 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
-from .dispatch import MissingKey
-from .session import Session
+from freefall.redact import error_text, redact_provider_text
+from freefall.server.dispatch import MissingKey
+from freefall.server.session import Session
+
+_log = logging.getLogger("freefall.server")
+
+
+def _safe_ws_op(msg: object) -> str:
+    if isinstance(msg, (bytes, bytearray, memoryview)):
+        return "binary"
+    if not isinstance(msg, str):
+        return type(msg).__name__
+    try:
+        parsed = json.loads(msg)
+    except ValueError:
+        return "invalid_json"
+    if isinstance(parsed, dict):
+        kind = parsed.get("type")
+        if isinstance(kind, str) and len(kind) <= 64 and kind.isascii() and kind.isprintable():
+            return kind
+    return "unknown"
+
+
+def _safe_err(exc: BaseException, *, extra: tuple[str, ...] = ()) -> str:
+    if isinstance(exc, json.JSONDecodeError):
+        raw = f"JSONDecodeError: {exc.msg}"
+    else:
+        raw = error_text(exc, limit=256)
+    return redact_provider_text(raw, extra=extra)[:200]
 
 
 def socket_path(port):
@@ -225,6 +253,13 @@ class Hub:
                 try:
                     await s.receive(msg)
                 except MissingKey as exc:
+                    _log.warning(
+                        "ws_receive_missing_key session_id=%s op=%s exc_type=%s err=%s",
+                        getattr(s, "id", None),
+                        _safe_ws_op(msg),
+                        type(exc).__name__,
+                        _safe_err(exc),
+                    )
                     await s.emit("error", code="missing_key", message=str(exc))
                 except (
                     ValueError,
@@ -236,13 +271,26 @@ class Hub:
                     SyntaxError,
                     struct.error,
                     OSError,
-                ):
+                ) as exc:
+                    _log.warning(
+                        "ws_receive_error session_id=%s op=%s exc_type=%s err=%s",
+                        getattr(s, "id", None),
+                        _safe_ws_op(msg),
+                        type(exc).__name__,
+                        _safe_err(exc),
+                    )
                     await s.emit(
                         "error",
                         code="bad_event",
                         message="Invalid event or busy session",
                     )
-        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError) as exc:
+            _log.warning(
+                "ws_handshake_error session_id=%s exc_type=%s err=%s",
+                getattr(s, "id", None),
+                type(exc).__name__,
+                _safe_err(exc),
+            )
             await ws.close(1008, "invalid session.create")
         except ConnectionClosed:
             pass
@@ -254,11 +302,18 @@ class Hub:
         # Tracked so a brain shutdown can cancel it (cancel_control).
         task = asyncio.current_task()
         self._control_tasks.add(task)
+        op = None
+        session_id = None
+        scrub_extra = (token,) if isinstance(token, str) and token else ()
         try:
             try:
                 async with asyncio.timeout(5):
                     line = await reader.readline()
                 req = json.loads(line)
+                if isinstance(req, dict):
+                    raw_op = req.get("op")
+                    if isinstance(raw_op, str) and len(raw_op) <= 64 and raw_op.isascii() and raw_op.isprintable():
+                        op = raw_op
                 if token is not None:  # Windows loopback port: anyone local can connect
                     presented = req.pop("token", None) if isinstance(req, dict) else None
                     if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
@@ -270,12 +325,27 @@ class Hub:
                 else:
                     with Session.called_by(reader):
                         session = next(iter(self.sessions))
+                        session_id = getattr(session, "id", None)
                         result = {"value": await session.call(**req)}
                         if req.get("op") == "task_status" and isinstance(getattr(session, "id", None), str):
                             result["session"] = session.id
             except ValueError as exc:
+                _log.warning(
+                    "control_value_error session_id=%s op=%s exc_type=%s err=%s",
+                    session_id,
+                    op,
+                    type(exc).__name__,
+                    _safe_err(exc, extra=scrub_extra),
+                )
                 result = {"error": str(exc)}
-            except Exception:
+            except Exception as exc:
+                _log.warning(
+                    "control_error session_id=%s op=%s exc_type=%s err=%s",
+                    session_id,
+                    op,
+                    type(exc).__name__,
+                    _safe_err(exc, extra=scrub_extra),
+                )
                 result = {"error": "control request failed"}
             writer.write(json.dumps(result).encode() + b"\n")
             await writer.drain()
@@ -463,6 +533,44 @@ def _remove_if_ours(path: Path, ours: os.stat_result) -> None:
         path.unlink(missing_ok=True)
 
 
+def _cleanup_stale_unix_socket(path: Path) -> None:
+    """Remove a leftover dead Unix socket before binding; never overwrite a live listener or symlink."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise PermissionError(f"refusing symlink at control socket path: {path}")
+    if not stat.S_ISSOCK(info.st_mode):
+        raise OSError(errno.EADDRINUSE, f"control socket path exists and is not a socket: {path}")
+    if info.st_uid != os.getuid():
+        raise PermissionError(f"control socket is not owned by current user: {path}")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.setblocking(False)
+        probe.connect(os.fspath(path))
+    except ConnectionRefusedError:
+        try:
+            now = path.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISSOCK(now.st_mode) and (now.st_dev, now.st_ino) == (info.st_dev, info.st_ino):
+            path.unlink(missing_ok=True)
+        return
+    except FileNotFoundError:
+        return
+    except BlockingIOError:
+        raise OSError(errno.EADDRINUSE, f"control socket already in use: {path}") from None
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINPROGRESS):
+            raise OSError(errno.EADDRINUSE, f"control socket already in use: {path}") from None
+        raise
+    else:
+        raise OSError(errno.EADDRINUSE, f"control socket already in use: {path}")
+    finally:
+        probe.close()
+
+
 async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None = None):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port) if port else None
@@ -482,6 +590,7 @@ async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None 
             if sys.platform == "win32":
                 control = await _start_windows_control(hub, path)
             else:
+                _cleanup_stale_unix_socket(path)
                 try:
                     control = await asyncio.start_unix_server(hub.control, path)
                 except asyncio.CancelledError:

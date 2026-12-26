@@ -45,7 +45,22 @@ from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, Verdict, _unside, plain_line
+from freefall.safety.gate import (
+    AX_FOCUS_FAILED,
+    CHORD_MODIFIERS,
+    CLOSE_REASON,
+    DEFENDER_REASON,
+    ESCAPED_REASON,
+    MODIFIER_KEYS,
+    SYSTEM_REASON,
+    TEXT_VERBS,
+    TYPED_LINE_EDITED_REASON,
+    SafetyGate,
+    Verdict,
+    _unside,
+    plain_line,
+    typed_key,
+)
 from ..tasks.routines import Recording
 from .action_approval import needs_approval, sensitive_control
 from .display_stream import AnswerView
@@ -458,6 +473,20 @@ def _reported_name(name: str) -> str:
     return _unside(normalize_key(k) or k)
 
 
+_HARD_CONFIRM_PREFIXES = (
+    DEFENDER_REASON,
+    SYSTEM_REASON,
+    "starts another desktop agent",
+    ESCAPED_REASON,
+    "the typed line is over ",
+    TYPED_LINE_EDITED_REASON,
+)
+
+
+def _is_hard_confirm_reason(reason: str) -> bool:
+    return bool(reason) and reason.startswith(_HARD_CONFIRM_PREFIXES)
+
+
 class WireGate(SafetyGate):
     def __init__(self, session, decider, *, direct=False, live_step=None):
         self.s = session
@@ -487,13 +516,61 @@ class WireGate(SafetyGate):
     control_command = None
     offered_press = None
 
+    def _has_system_combo(self, cmd, held=()) -> str | None:
+        keys = self.keys_down(cmd, held)
+        if keys and any(combo <= keys for combo in self.system_combos):
+            return "+".join(sorted(keys))
+        if cmd.verb in TEXT_VERBS:
+            mods = self.held_keys(held) & CHORD_MODIFIERS
+            if mods:
+                base = self.held_keys(held)
+                for ch in cmd.args["text"]:
+                    chord = base | {typed_key(ch)}
+                    if any(combo <= chord for combo in self.system_combos):
+                        return "+".join(sorted(chord))
+        return None
+
+    def _has_non_exempt_combo(self, cmd, held=()) -> bool:
+        keys = self.keys_down(cmd, held)
+        if keys and (
+            any(combo <= keys for combo in self.confirm_combos) or any(combo <= keys for combo in self.system_combos)
+        ):
+            return True
+        if cmd.verb in TEXT_VERBS:
+            mods = self.held_keys(held) & CHORD_MODIFIERS
+            if mods:
+                base = self.held_keys(held)
+                for ch in cmd.args["text"]:
+                    chord = base | {typed_key(ch)}
+                    if any(combo <= chord for combo in self.confirm_combos) or any(
+                        combo <= chord for combo in self.system_combos
+                    ):
+                        return True
+        return False
+
+    def _local_policy_exempts_confirm(self, cmd, verdict, held=()) -> bool:
+        reason = verdict.reason or ""
+        exempt = (
+            reason.startswith(f"{CLOSE_REASON}: ")
+            or reason.startswith("sends: ")
+            or reason == "multiline text presses Return"
+        )
+        if not exempt:
+            return False
+        return not self._has_non_exempt_combo(cmd, held)
+
     def rule_check(self, cmd, held=()):
         verdict = super().rule_check(cmd, held)
-        if verdict and verdict.action == "confirm" and self._uses_local_approval_policy():
-            # Send/close shortcuts and multiline input no longer ask. Keep
-            # deletion chords, including keys held by earlier commands.
-            if not any(combo <= self.keys_down(cmd, held) for combo in self.confirm_combos):
-                verdict = None
+        if (
+            verdict
+            and verdict.action == "confirm"
+            and self._uses_local_approval_policy()
+            and self._local_policy_exempts_confirm(cmd, verdict, held)
+        ):
+            # Explicitly exempt only ordinary send/close shortcuts and plain
+            # multiline input. Never erase deletion chords or high-risk rules
+            # (Defender tampering, Win+R/Win+L, agent relaunch, ANSI-C escapes).
+            verdict = None
         if self.offered_press is None or cmd.verb != "el_press":
             return verdict
         if verdict and verdict.action == "deny":
@@ -720,9 +797,28 @@ class WireGate(SafetyGate):
     def ordered_verdict(self, cmd, v):
         if v.backend == "local control" and not self.verified_control(cmd, self.held):
             return Verdict("deny", "the verified control changed before dispatch")
+        hard_confirm: str | None = None
+        if self.direct:
+            if v.action == "confirm" and _is_hard_confirm_reason(v.reason):
+                hard_confirm = v.reason
+            else:
+                again = self.rule_check(cmd)
+                if again is not None and again.action == "confirm" and _is_hard_confirm_reason(again.reason):
+                    hard_confirm = again.reason
+                elif sys_combo := self._has_system_combo(cmd):
+                    hard_confirm = f"{SYSTEM_REASON}: {sys_combo}"
+                else:
+                    line = self.line_check(cmd)
+                    if line is not None and line.action == "confirm" and _is_hard_confirm_reason(line.reason):
+                        hard_confirm = line.reason
         v = super().ordered_verdict(cmd, v)
-        if self.direct and v.action == "confirm":
-            v.action = "allow"
+        if self.direct:
+            if v.action == "deny":
+                return v
+            if hard_confirm is not None:
+                return Verdict("confirm", hard_confirm, v.risk, v.decision_ms, v.backend)
+            if v.action == "confirm":
+                v.action = "allow"
         return v
 
     async def finalize(self, cmd, v):

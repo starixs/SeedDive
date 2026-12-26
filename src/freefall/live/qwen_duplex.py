@@ -3,26 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
+from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ..audio import local_speech
-from ..skydive.adapters.qwen_realtime import HostedError, QwenRealtimeAdapter, direct_error, hosted_error
-from ..skydive.arbiter import BargeInArbiter
-from ..skydive.audio_gate import AudioGate
-from ..skydive.context import is_checkpoint_resume_phrase
-from ..skydive.eou import EOUController, EOUState, evaluate_semantic_closure
-from ..skydive.lazy_transport import LazyTransport
-from ..skydive.mailbox import IntentMailbox, QueuedIntent
-from ..skydive.vision import scale_frame
-from ..types import Frame
-from .speaker_lock import SpeakerExecutionLock
+from freefall.audio import local_speech
+from freefall.live.speaker_lock import SpeakerExecutionLock
+from freefall.redact import error_text, redact_provider_text
+from freefall.skydive.adapters.qwen_realtime import HostedError, QwenRealtimeAdapter, direct_error, hosted_error
+from freefall.skydive.arbiter import BargeInArbiter
+from freefall.skydive.audio_gate import AudioGate
+from freefall.skydive.context import is_checkpoint_resume_phrase
+from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
+from freefall.skydive.lazy_transport import LazyTransport
+from freefall.skydive.mailbox import IntentMailbox, QueuedIntent
+from freefall.skydive.vision import scale_frame
+from freefall.types import Frame
 
 if TYPE_CHECKING:
-    from .qwen_direct import QwenDirectLiveAgent
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+_log = logging.getLogger(__name__)
+_GATE_ERROR_EMIT_COOLDOWN_S = 5.0
+_DRAIN_WAIT_TIMEOUT_S = 1.5
 
 
 @dataclass
@@ -145,6 +152,7 @@ class QwenDuplex:
             agent.adapter,
             agent.context,
             hot_tail_s=min(30, max(15, agent.idle_disconnect_s or 30)),
+            handshake_timeout_s=5.0,
             allowed=self.allowed,
         )
         self.events = asyncio.Queue()
@@ -152,10 +160,16 @@ class QwenDuplex:
         self.draining = None
         self.cleanup = set()
         self.holds = set()
+        self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
 
     def report_dial_failure(self, exc):
         a = self.agent
         if a._hosted and not self.connected and isinstance(exc, HostedError) and self.disconnect is None:
+            _log.warning(
+                "duplex_dial_failure exc_type=%s err=%s",
+                type(exc).__name__,
+                redact_provider_text(error_text(exc, limit=256))[:200],
+            )
             # The initial handshake moved out of live_start. Preserve its terminal
             # off/error notification without stopping a replacement session.
             async def stop():
@@ -197,12 +211,42 @@ class QwenDuplex:
             self.calibrate = False
         a = self.agent
         target = self.current.eou.closure.target_silence_ms if self.current else 600
-        for event in self.gate.feed_packet(
-            packet,
-            ts,
-            target_silence_ms=target,
-            pending_bytes=self.events.qsize() * len(packet) if ts is not None else 0,
-        ):
+        try:
+            events = self.gate.feed_packet(
+                packet,
+                ts,
+                target_silence_ms=target,
+                pending_bytes=self.events.qsize() * len(packet) if ts is not None else 0,
+            )
+        except Exception as exc:
+            _log.warning(
+                "duplex_audio_gate_error seq=%s exc_type=%s err=%s",
+                seq,
+                type(exc).__name__,
+                redact_provider_text(error_text(exc, limit=256))[:200],
+            )
+            a.stats["last_error"] = type(exc).__name__
+            with suppress(Exception):
+                self.gate.reset()
+            self.calibrate = True
+            self.reset_candidate("audio_gate_error")
+            a._trace("audio_gate_error", error=type(exc).__name__)
+            now = time.monotonic()
+            if not a._closed and now - self._last_gate_error_at >= _GATE_ERROR_EMIT_COOLDOWN_S:
+                self._last_gate_error_at = now
+                with suppress(RuntimeError):
+                    asyncio.get_running_loop()
+                    task = asyncio.create_task(
+                        a.s.emit(
+                            "error",
+                            code="audio_gate_error",
+                            message="语音检测暂时异常，已自动重置，请重试。",
+                        )
+                    )
+                    self.cleanup.add(task)
+                    task.add_done_callback(self.cleanup.discard)
+            return
+        for event in events:
             if event.kind in ("reset", "drop_stale", "overflow"):
                 if event.reason == "clock":
                     self.calibrate = ts is None
@@ -284,6 +328,7 @@ class QwenDuplex:
             self.agent._speech_ready.set()
 
     def retire(self, reason, *, preserve_goal: bool = True):
+        _log.info("duplex_retire reason=%s epoch=%s wire_epoch=%s", reason, self.epoch, self.wire_epoch)
         epoch = self.wire_epoch
         self.wire_epoch += 1
         owner, self.owner = self.owner, None
@@ -379,6 +424,12 @@ class QwenDuplex:
                     else:
                         await self.audio(c, *value)
             except Exception as exc:
+                _log.warning(
+                    "duplex_process_error kind=%s exc_type=%s err=%s",
+                    kind,
+                    type(exc).__name__,
+                    redact_provider_text(error_text(exc, limit=256))[:200],
+                )
                 self.agent.stats["last_error"] = type(exc).__name__
                 if self.current:
                     await self.discard(self.current, "audio_error")
@@ -426,8 +477,26 @@ class QwenDuplex:
             self.put("probe", (c, token, text))
         return text
 
+    async def _drain_before_send(self, timeout_s: float = _DRAIN_WAIT_TIMEOUT_S) -> None:
+        draining = self.draining
+        if draining is None:
+            return
+        try:
+            async with asyncio.timeout(timeout_s):
+                await asyncio.gather(asyncio.shield(draining), return_exceptions=True)
+        except TimeoutError:
+            _log.warning("duplex_drain_timeout timeout_s=%.2f", timeout_s)
+            await self.retire("drain_timeout")
+            if not draining.done():
+                draining.cancel()
+            await asyncio.gather(draining, return_exceptions=True)
+        finally:
+            if self.draining is draining:
+                self.draining = None
+
     async def send(self, c, data):
         if not c.sent:
+            await self._drain_before_send()
             if self.cleanup:
                 await asyncio.gather(*self.cleanup, return_exceptions=True)
             self.wire_epoch += 1
@@ -683,9 +752,7 @@ class QwenDuplex:
         pcm = kwargs["audio_pcm"]
         if self.cleanup:
             await asyncio.gather(*self.cleanup, return_exceptions=True)
-        if self.draining:
-            await asyncio.gather(self.draining, return_exceptions=True)
-            self.draining = None
+        await self._drain_before_send()
         if not self.native_stream:
             await a.adapter.open(a.context.system_prompt)
             async for delta in a.adapter.stream_turn(**kwargs):

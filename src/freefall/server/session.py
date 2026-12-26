@@ -1810,7 +1810,7 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
-            if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
+            if isinstance(self.live, SeedRealtimeAgent):
                 self.live.revoke_memory()
             elif self.live is not None and hasattr(self.live, "revoke_memory"):
                 if getattr(self.live, "_managed_disk_db", False) and not getattr(

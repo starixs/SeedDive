@@ -335,4 +335,213 @@ import Testing
         #expect(UpdateInstall.Hdiutil.wholeDisk(plist: Data(plist.utf8)) == "/dev/disk7")
         #expect(UpdateInstall.Hdiutil.wholeDisk(plist: Data("junk".utf8)) == nil)
     }
+
+    // MARK: rollback path & signature hardening + irreversible install commit
+
+    @Test func rollbackRefusesTamperedPathsSymlinksBundleIDAndSignatures() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid ABCDE12345")
+        let i = installer()
+        let staged = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid ABCDE12345"), runningApp: running,
+                                 expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
+        let baseState = try i.install(staged, runningApp: running)
+        #expect(version(running) == "0.3.0")
+
+        func writeState(previousPath: String, fromVersion: String = "0.2.0") throws {
+            var s = baseState
+            s.fromVersion = fromVersion
+            s.previousPath = previousPath
+            s.brainFailures = UpdateInstall.failuresBeforeRollback
+            try i.save(s)
+        }
+
+        // 1. External path outside profile
+        let external = try Self.makeApp(at: root.appendingPathComponent("external/StarDive.app"),
+                                        version: "0.2.0", sig: "valid ABCDE12345")
+        try writeState(previousPath: external.path)
+        #expect(i.rollbackVersion == nil)
+        #expect(throws: UpdateInstall.Failure.self) { try i.rollback(runningApp: running) }
+        #expect(version(running) == "0.3.0")
+
+        // 2. Path traversal (`..`)
+        try writeState(previousPath: profile.path + "/Updates/../StarDive-previous.app")
+        #expect(i.rollbackVersion == nil)
+        #expect(throws: UpdateInstall.Failure.self) { try i.rollback(runningApp: running) }
+        try writeState(previousPath: profile.path + "/../external/StarDive.app")
+        #expect(throws: UpdateInstall.Failure.self) { try i.rollback(runningApp: running) }
+        #expect(version(running) == "0.3.0")
+
+        // 3. Symlink at StarDive-previous.app (with and without trailing slash)
+        let savedBackup = root.appendingPathComponent("saved-backup.app")
+        try FileManager.default.moveItem(at: i.previousApp, to: savedBackup)
+        try FileManager.default.createSymbolicLink(at: i.previousApp, withDestinationURL: external)
+        for path in [i.previousApp.path, i.previousApp.path + "/"] {
+            try writeState(previousPath: path)
+            #expect(i.rollbackVersion == nil)
+            #expect(throws: UpdateInstall.Failure.self) { try i.rollback(runningApp: running) }
+            #expect(version(running) == "0.3.0")
+        }
+        try FileManager.default.removeItem(at: i.previousApp)
+        try FileManager.default.moveItem(at: savedBackup, to: i.previousApp)
+        try writeState(previousPath: i.previousApp.path)
+
+        // 4. Bundle ID mismatch
+        try FileManager.default.removeItem(at: i.previousApp)
+        try Self.makeApp(at: i.previousApp, version: "0.2.0", sig: "valid ABCDE12345", id: "com.evil.app")
+        #expect(throws: UpdateInstall.Failure.self) { try i.rollback(runningApp: running) }
+        #expect(version(running) == "0.3.0")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+
+        // 5. Invalid CFBundleShortVersionString
+        try FileManager.default.removeItem(at: i.previousApp)
+        try Self.makeApp(at: i.previousApp, version: "not-semver", sig: "valid ABCDE12345")
+        #expect(throws: UpdateInstall.Failure.self) { try i.rollback(runningApp: running) }
+        #expect(version(running) == "0.3.0")
+
+        // 6. Broken / wrong-team / self-signed / ad-hoc signatures against Developer ID running app
+        for badSig in ["broken", "valid ZZZZZ99999", "selfsigned ABCDE12345", "valid adhoc"] {
+            try FileManager.default.removeItem(at: i.previousApp)
+            try Self.makeApp(at: i.previousApp, version: "0.2.0", sig: badSig)
+            #expect(throws: UpdateInstall.Failure.self, "should refuse backup sig: \(badSig)") {
+                try i.rollback(runningApp: running)
+            }
+            #expect(version(running) == "0.3.0")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+        }
+
+        // 7. Restoring a legitimate matching Developer ID backup succeeds
+        try FileManager.default.removeItem(at: i.previousApp)
+        try Self.makeApp(at: i.previousApp, version: "0.2.0", sig: "valid ABCDE12345")
+        #expect(i.rollbackVersion == "0.2.0")
+        try i.rollback(runningApp: running)
+        #expect(version(running) == "0.2.0")
+        #expect(i.load() == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+    }
+
+    @Test func rollbackWithRealSignatureCheckerRefusesTamperedBackup() throws {
+        defer { cleanup() }
+        func adhocSign(_ app: URL) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            p.arguments = ["--force", "--sign", "-", app.path]
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            try #require(p.terminationStatus == 0)
+        }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "n/a")
+        try adhocSign(running)
+        let d = try dmg(version: "0.3.0", sig: "n/a")
+        try adhocSign(d.appendingPathComponent("StarDive.app"))
+
+        let realInstaller = UpdateInstaller(profile: profile, signatures: UpdateInstall.SecSignatureChecker(),
+                                            mounter: FolderMounter())
+        let staged = try realInstaller.stage(dmg: d, runningApp: running, expectedVersion: "0.3.0", manifestTeamID: nil)
+        try realInstaller.install(staged, runningApp: running)
+        #expect(version(running) == "0.3.0")
+
+        // Tamper with the backup binary so real SecStaticCodeCheckValidity fails.
+        try "tampered".write(to: realInstaller.previousApp.appendingPathComponent("Contents/MacOS/StarDive"),
+                             atomically: true, encoding: .utf8)
+        #expect(throws: UpdateInstall.Failure.self) { try realInstaller.rollback(runningApp: running) }
+        #expect(version(running) == "0.3.0")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+    }
+
+    @Test func installSucceedsBestEffortWhenPostReplaceBackupAndStateFail() throws {
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: profile.path)
+            cleanup()
+        }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid adhoc")
+        let i = installer()
+        var warnings: [String] = []
+        i.onWarning = { warnings.append($0) }
+        let staged = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid adhoc"), runningApp: running,
+                                 expectedVersion: "0.3.0", manifestTeamID: nil)
+
+        // 1. Make profile read-only so `moveItem(to: previousApp)` fails AFTER
+        // `replaceItemAt` has already committed the new bundle on disk.
+        // Must not throw and must not record an invalid `previousPath`.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: profile.path)
+        let state = try i.install(staged, runningApp: running)
+        #expect(state.fromVersion == "0.2.0" && state.toVersion == "0.3.0")
+        #expect(state.previousPath.isEmpty)
+        #expect(version(running) == "0.3.0")
+        #expect(warnings.count == 1)
+        #expect(i.load() == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+
+        // 2. Make profile writable again, but place a directory at `stateURL` so
+        // `moveItem(to: previousApp)` succeeds while `save(state)` fails.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: profile.path)
+        try FileManager.default.createDirectory(at: i.stateURL, withIntermediateDirectories: true)
+        warnings.removeAll()
+        let staged2 = try i.stage(dmg: try dmg(version: "0.4.0", sig: "valid adhoc"), runningApp: running,
+                                  expectedVersion: "0.4.0", manifestTeamID: nil)
+        let state2 = try i.install(staged2, runningApp: running)
+        #expect(state2.fromVersion == "0.3.0" && state2.toVersion == "0.4.0")
+        #expect(state2.previousPath == i.previousApp.path)
+        #expect(version(running) == "0.4.0")
+        #expect(version(i.previousApp) == "0.3.0")
+        #expect(warnings.count == 1)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+    }
+
+    @Test func checkAndCheckRollbackRefuseSymlinkStagedAndMissingCandidateIdentifier() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.3.0", sig: "valid ABCDE12345")
+        let realTarget = try Self.makeApp(at: root.appendingPathComponent("real/StarDive.app"),
+                                          version: "0.4.0", sig: "valid ABCDE12345")
+        let linkStaged = UpdateInstaller.stagedApp(next: running)
+        try FileManager.default.createSymbolicLink(at: linkStaged, withDestinationURL: realTarget)
+
+        let i = installer()
+        // 1. `check` refuses a symlink at staged even when it points at a valid newer bundle.
+        #expect(throws: UpdateInstall.Failure.self) {
+            try i.check(staged: linkStaged, runningApp: running, expectedVersion: "0.4.0", manifestTeamID: "ABCDE12345")
+        }
+
+        // 2. `checkRollback` refuses a symlink at staged.
+        let fakeState = UpdateInstall.State(fromVersion: "0.4.0", toVersion: "0.3.0",
+                                            appPath: running.path, previousPath: i.previousApp.path)
+        #expect(throws: UpdateInstall.Failure.self) {
+            try i.checkRollback(staged: linkStaged, runningApp: running, state: fakeState)
+        }
+        try FileManager.default.removeItem(at: linkStaged)
+
+        // 3. `checkRollback` refuses nil, empty, or mismatched candidate signing identifier
+        // whenever `running.identifier` is non-empty.
+        struct IdentSigner: UpdateInstall.SignatureChecking {
+            let runningURL: URL
+            let candidateIdentifier: String?
+            func signature(of bundle: URL, team: String?) -> UpdateInstall.Signature {
+                let ident = bundle.standardizedFileURL == runningURL.standardizedFileURL
+                    ? "com.starixs.StarDive"
+                    : candidateIdentifier
+                return UpdateInstall.Signature(valid: true, teamID: "ABCDE12345", adhoc: false, identifier: ident)
+            }
+        }
+        let prevStaged = try Self.makeApp(at: linkStaged, version: "0.2.0", sig: "valid ABCDE12345")
+        let rollbackState = UpdateInstall.State(fromVersion: "0.2.0", toVersion: "0.3.0",
+                                                appPath: running.path, previousPath: i.previousApp.path)
+        for badIdent in [nil as String?, "", "com.evil.other"] {
+            let strictInstaller = UpdateInstaller(
+                profile: profile,
+                signatures: IdentSigner(runningURL: running, candidateIdentifier: badIdent),
+                mounter: FolderMounter()
+            )
+            #expect(throws: UpdateInstall.Failure.self, "should refuse candidate identifier \(String(describing: badIdent))") {
+                try strictInstaller.checkRollback(staged: prevStaged, runningApp: running, state: rollbackState)
+            }
+        }
+        // Matching non-empty signing identifier passes.
+        let matchingInstaller = UpdateInstaller(
+            profile: profile,
+            signatures: IdentSigner(runningURL: running, candidateIdentifier: "com.starixs.StarDive"),
+            mounter: FolderMounter()
+        )
+        try matchingInstaller.checkRollback(staged: prevStaged, runningApp: running, state: rollbackState)
+    }
 }

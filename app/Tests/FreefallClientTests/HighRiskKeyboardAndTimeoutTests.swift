@@ -380,4 +380,106 @@ extension HighRiskKeyboardAndTimeoutTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: generic, forReturnSubmit: true) != nil)
         #expect(LocalAXGuard.matchRiskKeyword(in: generic) == nil)
     }
+
+    @Test("LocalAXGuard never sets a messaging timeout on AXUIElementCreateSystemWide and routes through app-level elements")
+    func systemWideTimeoutNeverMutatedAndRoutesThroughAppElement() {
+        // 1. `prepare` explicitly refuses AXNode.systemWide so global process-wide AX timeout is never poisoned.
+        let futureDeadline = DispatchTime.now().uptimeNanoseconds &+ 50_000_000
+        #expect(!LocalAXGuard.prepare(AXNode.systemWide, until: futureDeadline))
+
+        // 2. `systemAXReadOutcome` routes through the window-owning app element when a PID is found.
+        var appCalls: [(pid_t, CGPoint)] = []
+        var fallbackCalls = 0
+        let hitSnap = AXTargetSnapshot(role: "AXButton", title: "保存草稿")
+        let appRouted = LocalAXGuard.systemAXReadOutcome(
+            at: CGPoint(x: 120, y: 240),
+            deadline: futureDeadline,
+            isTrusted: { true },
+            pidAtPoint: { _ in 4242 },
+            appRead: { pid, pt in
+                appCalls.append((pid, pt))
+                return .resolved(hitSnap)
+            },
+            fallbackSystemRead: { _, _ in
+                fallbackCalls += 1
+                return .empty
+            }
+        )
+        #expect(appRouted == .resolved(hitSnap))
+        #expect(appCalls.count == 1 && appCalls[0].0 == 4242 && appCalls[0].1 == CGPoint(x: 120, y: 240))
+        #expect(fallbackCalls == 0)
+
+        // Untrusted process fails closed immediately without invoking readers.
+        let untrustedClick = LocalAXGuard.systemAXReadOutcome(
+            at: CGPoint(x: 10, y: 10),
+            deadline: futureDeadline,
+            isTrusted: { false },
+            pidAtPoint: { _ in 4242 },
+            appRead: { _, _ in Issue.record("must not read when untrusted"); return .empty },
+            fallbackSystemRead: { _, _ in Issue.record("must not fallback when untrusted"); return .empty }
+        )
+        #expect(untrustedClick == .unavailable(AXError.apiDisabled.rawValue))
+
+        // When no window PID matches (e.g. Desktop icons), falls back cleanly without setting systemWide timeout.
+        let fallbackOutcome = LocalAXGuard.systemAXReadOutcome(
+            at: CGPoint(x: 5, y: 5),
+            deadline: futureDeadline,
+            isTrusted: { true },
+            pidAtPoint: { _ in nil },
+            appRead: { _, _ in Issue.record("must not call appRead without PID"); return .empty },
+            fallbackSystemRead: { _, _ in
+                fallbackCalls += 1
+                return .empty
+            }
+        )
+        #expect(fallbackOutcome == .empty && fallbackCalls == 1)
+
+        // 3. `systemFocusedOutcome` reads through frontmost app PID rather than mutating systemWide timeout.
+        var focusedPIDs: [pid_t] = []
+        let focusSnap = AXTargetSnapshot(role: "AXButton", title: "立即支付")
+        #expect(LocalAXGuard.systemFocusedOutcome(
+            frontmostPID: { 7777 },
+            appFocused: { pid in focusedPIDs.append(pid); return .resolved(focusSnap) },
+            isTrusted: { true }
+        ) == .resolved(focusSnap))
+        #expect(focusedPIDs == [7777])
+        #expect(LocalAXGuard.systemFocusedOutcome(frontmostPID: { nil }, appFocused: { _ in .empty }, isTrusted: { true }) == .empty)
+        #expect(LocalAXGuard.systemFocusedOutcome(frontmostPID: { 7777 }, appFocused: { _ in .empty }, isTrusted: { false })
+            == .unavailable(AXError.apiDisabled.rawValue))
+
+        // 4. `BoundedProbe` enforces a 50 ms deadline without setting global timeout and rejects overlap while stalled.
+        let probe = LocalAXGuard.BoundedProbe()
+        let fastDeadline = DispatchTime.now().uptimeNanoseconds &+ 50_000_000
+        #expect(probe.run(deadlineNanos: fastDeadline) { .resolved(hitSnap) } == .resolved(hitSnap))
+
+        let release = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let stalledOutcome = probe.run(deadlineNanos: t0 &+ 50_000_000) {
+            entered.signal()
+            _ = release.wait(timeout: .now() + 2.0)
+            return .resolved(hitSnap)
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1e6
+        #expect(stalledOutcome == .timedOut)
+        #expect(elapsedMs < 1000.0, "BoundedProbe must time out well before the 2s stall (took \(elapsedMs)ms)")
+        _ = entered.wait(timeout: .now() + 0.5)
+        // While the stalled probe is still running, another caller immediately gets .timedOut without piling up threads.
+        #expect(probe.run(deadlineNanos: DispatchTime.now().uptimeNanoseconds &+ 50_000_000) {
+            Issue.record("must not start overlapping probe while busy")
+            return .empty
+        } == .timedOut)
+        release.signal()
+        // After the stalled probe finishes, BoundedProbe accepts subsequent work cleanly.
+        var recovered = false
+        let recoverDeadline = Date().addingTimeInterval(1.0)
+        while Date() < recoverDeadline {
+            if probe.run(deadlineNanos: DispatchTime.now().uptimeNanoseconds &+ 50_000_000, work: { .resolved(hitSnap) }) == .resolved(hitSnap) {
+                recovered = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        #expect(recovered)
+    }
 }

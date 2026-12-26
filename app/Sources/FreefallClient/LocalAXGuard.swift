@@ -454,10 +454,55 @@ public final class LocalAXGuard {
         return Float(deadline - now) / 1e9
     }
 
-    private static func prepare(_ node: AXNode, until deadline: UInt64) -> Bool {
-        guard let timeout = remainingTimeout(until: deadline) else { return false }
+    /// Sets a per-element AX messaging timeout within the remaining budget.
+    /// Never mutates `AXUIElementCreateSystemWide()` (which would poison the
+    /// process-wide default AX timeout for every other Accessibility call).
+    static func prepare(_ node: AXNode, until deadline: UInt64) -> Bool {
+        guard !CFEqual(node.element, AXNode.systemWide.element),
+              let timeout = remainingTimeout(until: deadline) else { return false }
         return AXUIElementSetMessagingTimeout(node.element, timeout) == .success
     }
+
+    /// Single-slot bounded runner for the rare system-wide hit-test fallback
+    /// (e.g., Desktop icons with no owning window PID). Enforces the 50 ms
+    /// deadline without calling `AXUIElementSetMessagingTimeout` on
+    /// `AXUIElementCreateSystemWide()`.
+    final class BoundedProbe: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "com.starixs.StarDive.local-ax-probe", qos: .userInitiated)
+        private let lock = NSLock()
+        private var busy = false
+
+        func run(deadlineNanos: UInt64, work: @escaping () -> AXReadOutcome) -> AXReadOutcome {
+            guard DispatchTime.now().uptimeNanoseconds < deadlineNanos else { return .timedOut }
+            lock.lock()
+            if busy {
+                lock.unlock()
+                return .timedOut
+            }
+            busy = true
+            lock.unlock()
+
+            final class Box: @unchecked Sendable { var outcome: AXReadOutcome = .timedOut }
+            let box = Box()
+            let done = DispatchSemaphore(value: 0)
+            queue.async { [self] in
+                let result = work()
+                lock.lock()
+                box.outcome = result
+                busy = false
+                lock.unlock()
+                done.signal()
+            }
+            guard done.wait(timeout: DispatchTime(uptimeNanoseconds: deadlineNanos)) == .success else {
+                return .timedOut
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return box.outcome
+        }
+    }
+
+    private static let systemWideProbe = BoundedProbe()
 
     private static let hitContainers: Set<String> = [
         "AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
@@ -501,18 +546,51 @@ public final class LocalAXGuard {
     }
 
     /// Structured system-wide AX hit-test distinguishing empty canvas from 50 ms timeout / IPC errors.
+    /// Resolves the visible window owner at `point` and sets the 50 ms timeout on that
+    /// application-level element (`AXNode.application(pid:)`) rather than `AXUIElementCreateSystemWide()`,
+    /// avoiding process-wide AX timeout poisoning.
     public static func systemAXReadOutcome(at point: CGPoint) -> AXReadOutcome {
-        let started = DispatchTime.now().uptimeNanoseconds
-        let deadline = started &+ totalBudgetNanos
-        let sys = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sys, 0.05)
-        var raw: AXUIElement?
-        let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
-        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
-        if err == .success, let el = raw {
-            return snapshotOutcome(AXNode(el), includeDefaultButton: false, deadline: deadline)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
+        return systemAXReadOutcome(
+            at: point,
+            deadline: deadline,
+            isTrusted: { AXIsProcessTrusted() },
+            pidAtPoint: { p in
+                Apps.pidAt(p, excluding: [ProcessInfo.processInfo.processIdentifier])
+                    ?? Apps.pidAt(p)
+            },
+            appRead: appAXReadOutcome,
+            fallbackSystemRead: boundedSystemWideHitTest
+        )
+    }
+
+    static func systemAXReadOutcome(
+        at point: CGPoint,
+        deadline: UInt64,
+        isTrusted: () -> Bool = { AXIsProcessTrusted() },
+        pidAtPoint: (CGPoint) -> pid_t?,
+        appRead: (pid_t, CGPoint) -> AXReadOutcome,
+        fallbackSystemRead: (CGPoint, UInt64) -> AXReadOutcome
+    ) -> AXReadOutcome {
+        guard isTrusted() else { return .unavailable(AXError.apiDisabled.rawValue) }
+        if let pid = pidAtPoint(point), pid > 0 {
+            return appRead(pid, point)
         }
-        return classifyAXError(err, elapsedNanos: elapsed)
+        return fallbackSystemRead(point, deadline)
+    }
+
+    private static func boundedSystemWideHitTest(at point: CGPoint, deadline: UInt64) -> AXReadOutcome {
+        systemWideProbe.run(deadlineNanos: deadline) {
+            let started = DispatchTime.now().uptimeNanoseconds
+            let sys = AXUIElementCreateSystemWide()
+            var raw: AXUIElement?
+            let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
+            let elapsed = DispatchTime.now().uptimeNanoseconds &- started
+            if err == .success, let el = raw {
+                return snapshotOutcome(AXNode(el), includeDefaultButton: false, deadline: deadline)
+            }
+            return classifyAXError(err, elapsedNanos: elapsed)
+        }
     }
 
     static func appAXRead(pid: pid_t, at point: CGPoint) -> AXTargetSnapshot? {
@@ -556,18 +634,24 @@ public final class LocalAXGuard {
     }
 
     /// Structured system-wide focused-element read distinguishing empty focus from 50 ms timeout.
+    /// Reads focus through the frontmost application's element (`AXNode.application(pid:)`) with a
+    /// per-app 50 ms timeout so `AXUIElementCreateSystemWide()`'s global timeout is never mutated.
     public static func systemFocusedOutcome() -> AXReadOutcome {
-        let started = DispatchTime.now().uptimeNanoseconds
-        let deadline = started &+ totalBudgetNanos
-        let sys = AXNode.systemWide
-        AXUIElementSetMessagingTimeout(sys.element, 0.05)
-        var raw: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(sys.element, kAXFocusedUIElementAttribute as CFString, &raw)
-        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
-        if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
-            return snapshotOutcome(AXNode(value as! AXUIElement), includeDefaultButton: true, deadline: deadline)
-        }
-        return classifyAXError(err, elapsedNanos: elapsed)
+        systemFocusedOutcome(
+            frontmostPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+            appFocused: appFocusedOutcome,
+            isTrusted: { AXIsProcessTrusted() }
+        )
+    }
+
+    static func systemFocusedOutcome(
+        frontmostPID: () -> pid_t?,
+        appFocused: (pid_t) -> AXReadOutcome,
+        isTrusted: () -> Bool = { AXIsProcessTrusted() }
+    ) -> AXReadOutcome {
+        guard isTrusted() else { return .unavailable(AXError.apiDisabled.rawValue) }
+        guard let pid = frontmostPID(), pid > 0 else { return .empty }
+        return appFocused(pid)
     }
 
     /// Read the currently focused AX element of a specific application with a 50 ms total budget.

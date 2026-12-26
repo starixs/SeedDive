@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from .adapters.base import TurnTelemetry
-from .adapters.qwen_realtime import QwenRealtimeAdapter
-from .context import ContextManager
-from .vision import ScaledFrame
+from freefall.redact import error_text, redact_provider_text
+from freefall.skydive.adapters.base import TurnTelemetry
+from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.skydive.context import ContextManager
+from freefall.skydive.vision import ScaledFrame
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -43,15 +47,19 @@ class LazyTransport:
         context: ContextManager,
         *,
         hot_tail_s: float = 30,
+        handshake_timeout_s: float = 1.5,
         max_pending_bytes: int | None = None,
         allowed: Callable[[int, int], bool] = lambda epoch, utterance_id: True,
     ):
         if not 15 <= hot_tail_s <= 30:
             raise ValueError("hot tail must be 15–30 seconds")
+        if handshake_timeout_s <= 0:
+            raise ValueError("handshake timeout must be positive")
         self._adapter = adapter
         self._context = context
         self._allowed = allowed
         self._tail = hot_tail_s
+        self._handshake_timeout_s = float(handshake_timeout_s)
         self._max_pending_bytes = max_pending_bytes
         self._turn: _Turn | None = None
         self._last = (-1, -1)
@@ -76,22 +84,44 @@ class LazyTransport:
             self._idle = None
         self._last = key
         self._turn = t = _Turn(
-            key, start, asyncio.get_running_loop().time() + 1.5, ws=getattr(self._adapter, "_ws", None)
+            key,
+            start,
+            asyncio.get_running_loop().time() + self._handshake_timeout_s,
+            ws=getattr(self._adapter, "_ws", None),
         )
         t.task = asyncio.create_task(self._pump(t))
         return t
+
+    async def _finish_failed_turn(self, t: _Turn) -> None:
+        if not t.task.done():
+            try:
+                async with asyncio.timeout(0.5):
+                    await asyncio.gather(asyncio.shield(t.task), return_exceptions=True)
+            except TimeoutError:
+                t.task.cancel()
+                await asyncio.gather(t.task, return_exceptions=True)
 
     async def send(self, epoch: int, utterance_id: int, sample_start: int, pcm16: bytes):
         if not pcm16 or len(pcm16) % 2 or sample_start < 0:
             raise ValueError("invalid PCM interval")
         key = (epoch, utterance_id)
         async with self._lock:
-            t = self._turn or self._begin(key, sample_start)
+            t = self._turn
+            if t is not None and t.failure is not None:
+                self._turn = None
+                await self._finish_failed_turn(t)
+                if key == t.key:
+                    raise t.failure
+                _log.warning(
+                    "lazy_transport_cleared_failed_turn prev_key=%s next_key=%s exc_type=%s",
+                    t.key,
+                    key,
+                    type(t.failure).__name__,
+                )
+                t = None
+            t = t or self._begin(key, sample_start)
             if key != t.key or t.committing:
                 raise ValueError("inactive turn")
-            if t.failure:
-                self._turn = None
-                raise t.failure
             self._check(t)
             if sample_start != t.end:
                 raise ValueError("non-contiguous utterance")
@@ -126,10 +156,17 @@ class LazyTransport:
                 t.pending_bytes -= len(packet)
             return await self._finish(t, packet)
         except asyncio.CancelledError:
+            _log.info("lazy_transport_pump_cancelled key=%s", t.key)
             await self._retire_turn_socket(t)
             raise
         except Exception as exc:
             t.failure = exc
+            _log.warning(
+                "lazy_transport_pump_failed key=%s exc_type=%s err=%s",
+                t.key,
+                type(exc).__name__,
+                redact_provider_text(error_text(exc, limit=256))[:200],
+            )
             await self._retire_turn_socket(t)
 
     async def commit(
@@ -145,6 +182,16 @@ class LazyTransport:
         key = (epoch, utterance_id)
         async with self._lock:
             t = self._turn
+            if t is not None and t.key != key and t.failure is not None:
+                self._turn = None
+                await self._finish_failed_turn(t)
+                _log.warning(
+                    "lazy_transport_cleared_failed_turn_on_commit prev_key=%s next_key=%s exc_type=%s",
+                    t.key,
+                    key,
+                    type(t.failure).__name__,
+                )
+                t = None
             if t is None and user_text and not audio_pcm:
                 t = self._begin(key, 0)
             if not t or t.key != key or t.committing:
@@ -194,6 +241,7 @@ class LazyTransport:
             t = self._turn
             if not t or t.key[0] > epoch:
                 return
+            _log.info("lazy_transport_cancel epoch=%s key=%s reason=%s", epoch, t.key, reason)
             self._turn = None
             t.task.cancel(reason)
             await self._retire_turn_socket(t)

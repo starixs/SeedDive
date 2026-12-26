@@ -417,4 +417,99 @@ import FreefallCore
         center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
         #expect(!session.screensAsleep && session.captureRestart != nil && session.captureRestarts == 2)
     }
+
+    @Test func screenLockWithoutDisplaySleepRecoversOnUnlock() {
+        let session = ClientSession(config: SessionConfig())
+        defer { session.close() }
+        let c = session.newCapturer()
+        session.capturer = c
+        session.capturing = true
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+        session.watchScreens(center: workspace, distributedCenter: distributed)
+
+        distributed.post(name: ClientSession.screenLockedNotification, object: nil)
+        #expect(session.screenLocked && !session.displayAsleep && !session.sessionInactive && session.screensAsleep)
+        session.captureStopped(c)
+        #expect(session.captureRestart == nil && !session.capturing && session.captureRestarts == 1)
+
+        distributed.post(name: ClientSession.screenUnlockedNotification, object: nil)
+        #expect(!session.screenLocked && !session.screensAsleep)
+        #expect(session.captureRestart != nil && session.captureRestarts == 2)
+    }
+
+    @Test func screenLockAndDisplaySleepDoNotResumeOnDisplayWakeAlone() {
+        let session = ClientSession(config: SessionConfig())
+        defer { session.close() }
+        let c = session.newCapturer()
+        session.capturer = c
+        session.capturing = true
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+        session.watchScreens(center: workspace, distributedCenter: distributed)
+
+        distributed.post(name: ClientSession.screenLockedNotification, object: nil)
+        workspace.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        #expect(session.screenLocked && session.displayAsleep && session.screensAsleep)
+        session.captureStopped(c)
+        #expect(session.captureRestart == nil && !session.capturing && session.captureRestarts == 1)
+
+        // Display wakes briefly while still locked: must NOT restart capture yet.
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(!session.displayAsleep && session.screenLocked && session.screensAsleep)
+        #expect(session.captureRestart == nil && session.captureRestarts == 1)
+
+        // Unlocking clears the final gate and schedules capture recovery.
+        distributed.post(name: ClientSession.screenUnlockedNotification, object: nil)
+        #expect(!session.screenLocked && !session.screensAsleep)
+        #expect(session.captureRestart != nil && session.captureRestarts == 2)
+    }
+
+    @Test func fastUserSwitchResignAndBecomeActiveRestoresCapture() {
+        let session = ClientSession(config: SessionConfig())
+        defer { session.close() }
+        let c = session.newCapturer()
+        session.capturer = c
+        session.capturing = true
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+        session.watchScreens(center: workspace, distributedCenter: distributed)
+
+        workspace.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        #expect(session.sessionInactive && session.screensAsleep)
+        session.captureStopped(c)
+        #expect(session.captureRestart == nil && !session.capturing && session.captureRestarts == 1)
+
+        // Display wake while another user session is active must not resume.
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(session.screensAsleep && session.captureRestart == nil)
+
+        workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        #expect(!session.sessionInactive && !session.screensAsleep)
+        #expect(session.captureRestart != nil && session.captureRestarts == 2)
+    }
+
+    @Test func screenObserversDetachOnCloseAndDeinit() {
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+
+        let session = ClientSession(config: SessionConfig())
+        session.watchScreens(center: workspace, distributedCenter: distributed)
+        session.close()
+        distributed.post(name: ClientSession.screenLockedNotification, object: nil)
+        workspace.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        #expect(!session.screensAsleep && !session.screenLocked && !session.sessionInactive)
+
+        weak var weakSession: ClientSession?
+        do {
+            let ephemeral = ClientSession(config: SessionConfig())
+            ephemeral.watchScreens(center: workspace, distributedCenter: distributed)
+            weakSession = ephemeral
+        }
+        #expect(weakSession == nil)
+        workspace.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        distributed.post(name: ClientSession.screenLockedNotification, object: nil)
+        workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        distributed.post(name: ClientSession.screenUnlockedNotification, object: nil)
+    }
 }

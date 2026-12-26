@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -36,7 +37,7 @@ from ..config import (
     split_spec,
 )
 from ..providers.base import ProviderError
-from ..redact import batch_redactor
+from freefall.redact import batch_redactor, error_text, redact_provider_text
 from ..skydive.adapters.base import ModelSessionAdapter
 from ..skydive.adapters.qwen_realtime import (
     QwenRealtimeAdapter,
@@ -54,12 +55,13 @@ from ..skydive.audio import (
 )
 from ..server.action_approval import sensitive_intent as is_sensitive_intent
 from ..skydive.arbiter import matches_option
-from ..skydive.context import (
+from freefall.skydive.context import (
     CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
     ColdMemoryStore,
     CompactionPolicy,
     ContextManager,
+    KeychainUnavailableError,
     TurnRecord,
     _contains_sensitive_intent,
     classify_utterance,
@@ -117,6 +119,7 @@ from .seed_context import shared_frame_bounds
 if TYPE_CHECKING:
     from ..server.windows_click import WindowsField
 
+_log = logging.getLogger(__name__)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 # Request up to 2048px on the long edge when escalating from cruise (768t) to inspect (2048t).
 INSPECT_CAPTURE_MAX_EDGE = 2048
@@ -690,12 +693,21 @@ class QwenDirectLiveAgent:
         )
         resolved_db = mem_policy.db_path
         self._managed_disk_db = mem_policy.managed_disk
-        if mem_policy.managed_disk and isinstance(resolved_db, Path):
-            store = open_managed_cold_store(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
-        else:
-            store = ColdMemoryStore(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+        try:
+            if mem_policy.managed_disk and isinstance(resolved_db, Path):
+                store = open_managed_cold_store(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+            else:
+                store = ColdMemoryStore(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+        except KeychainUnavailableError as exc:
+            _log.warning(
+                "fastbrain_memory_degraded_to_ram reason=keychain_unavailable returncode=%s",
+                exc.returncode,
+            )
+            self._managed_disk_db = False
+            resolved_db = ":memory:"
+            store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         self._writer_closing_store = False
-        if mem_policy.managed_disk and getattr(session, "_pending_fastbrain_purge", False):
+        if self._managed_disk_db and getattr(session, "_pending_fastbrain_purge", False):
             with suppress(Exception):
                 store.purge_scope("", vacuum=False)
                 session._pending_fastbrain_purge = False
@@ -892,12 +904,19 @@ class QwenDirectLiveAgent:
             return
         disk_path = mem_policy.db_path
         scope = self._explicit_scope_key or self._compute_scope_key(disk_path)
-        old_store, purged = upgrade_context_to_managed_disk(
-            self.context,
-            disk_path=disk_path,
-            scope_key=scope,
-            pending_purge=bool(getattr(self.s, "_pending_fastbrain_purge", False)),
-        )
+        try:
+            old_store, purged = upgrade_context_to_managed_disk(
+                self.context,
+                disk_path=disk_path,
+                scope_key=scope,
+                pending_purge=bool(getattr(self.s, "_pending_fastbrain_purge", False)),
+            )
+        except KeychainUnavailableError as exc:
+            _log.warning(
+                "fastbrain_memory_upgrade_skipped reason=keychain_unavailable returncode=%s",
+                exc.returncode,
+            )
+            return
         if purged:
             self.s._pending_fastbrain_purge = False
         if old_store is not self.context.store:
@@ -1837,6 +1856,14 @@ class QwenDirectLiveAgent:
             return self._latest_frame
         return None
 
+    async def _retire_prestreamed_audio(self, reason: str) -> None:
+        if self.duplex is not None:
+            with suppress(Exception):
+                await self.duplex.retire(reason)
+        elif isinstance(self.adapter, QwenRealtimeAdapter):
+            with suppress(Exception):
+                await self.adapter.clear_live_audio()
+
     async def _try_local_fast_lane(
         self,
         text: str,
@@ -1908,11 +1935,9 @@ class QwenDirectLiveAgent:
                     self.stats["roi_blocks"] += 1
                     return False
 
-        # Clear any pre-streamed audio BEFORE awaiting `live_act` (which can wait on confirmation
-        # or be cancelled), preventing stale uncommitted audio from lingering on the WS.
-        if prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
-            with suppress(Exception):
-                await self.adapter.clear_live_audio()
+        # Retire pre-streamed audio via LazyTransport ONLY after fast-lane has confirmed takeover.
+        if prestreamed_audio:
+            await self._retire_prestreamed_audio("local_fast_lane")
 
         self._pending_ask_options.clear()
         await self.s.label("Working")
@@ -2655,13 +2680,6 @@ class QwenDirectLiveAgent:
         if fast_lane_text and not skip_fast_lane:
             handled_strategy = False
             try:
-                if (
-                    prestreamed_audio
-                    and isinstance(self.adapter, QwenRealtimeAdapter)
-                    and self._can_try_live_strategy(fast_lane_text)
-                ):
-                    with suppress(Exception):
-                        await self.adapter.clear_live_audio()
                 handled_strategy = await self._try_live_strategy(
                     fast_lane_text,
                     text_input=text_input,
@@ -2675,6 +2693,8 @@ class QwenDirectLiveAgent:
                     self._arm_idle_disconnect()
                 raise
             if handled_strategy:
+                if prestreamed_audio:
+                    await self._retire_prestreamed_audio("live_strategy")
                 self._busy = False
                 self._arm_idle_disconnect()
                 return
@@ -3458,6 +3478,12 @@ class QwenDirectLiveAgent:
                         )
                         break
                 except asyncio.CancelledError:
+                    _log.info(
+                        "qwen_direct_turn_cancelled turn=%s step=%s reason=%s",
+                        self.stats["turns"],
+                        turn_rec.step_id,
+                        self._interrupt_reason,
+                    )
                     if self.replay:
                         for event in parser.cancel(self._interrupt_reason):
                             self.replay.parsed(event)
@@ -3479,6 +3505,14 @@ class QwenDirectLiveAgent:
                     ):
                         ws_retry_count += 1
                         self.stats["transient_retries"] += 1
+                        _log.warning(
+                            "qwen_direct_ws_retry turn=%s step=%s attempt=%s exc_type=%s err=%s",
+                            self.stats["turns"],
+                            turn_rec.step_id,
+                            ws_retry_count,
+                            type(exc).__name__,
+                            redact_provider_text(error_text(exc, limit=256))[:200],
+                        )
                         await self.adapter.retire_socket(preserve_goal=True)
                         backoff_s = 0.15 if ws_retry_count == 1 else 0.4
                         if not await self._sleep_cancelable(backoff_s):
@@ -3486,6 +3520,14 @@ class QwenDirectLiveAgent:
                         next_tier = "cruise"
                         next_inspect_src = "none"
                         continue
+                    _log.warning(
+                        "qwen_direct_turn_error turn=%s step=%s transient=%s exc_type=%s err=%s",
+                        self.stats["turns"],
+                        turn_rec.step_id,
+                        transient_exc,
+                        type(exc).__name__,
+                        redact_provider_text(error_text(exc, limit=256))[:200],
+                    )
                     # A fault during dispatch does not imply that no input was posted.
                     outcome = "error"
                     turn_err = type(exc).__name__
@@ -3613,6 +3655,13 @@ class QwenDirectLiveAgent:
                     ):
                         ws_retry_count += 1
                         self.stats["transient_retries"] += 1
+                        _log.warning(
+                            "qwen_direct_telemetry_retry turn=%s step=%s attempt=%s tel_error=%s",
+                            self.stats["turns"],
+                            turn_rec.step_id,
+                            ws_retry_count,
+                            tel.error,
+                        )
                         await self.adapter.retire_socket(preserve_goal=True)
                         backoff_s = 0.15 if ws_retry_count == 1 else 0.4
                         if not await self._sleep_cancelable(backoff_s):
@@ -3620,6 +3669,13 @@ class QwenDirectLiveAgent:
                         next_tier = "cruise"
                         next_inspect_src = "none"
                         continue
+                    _log.warning(
+                        "qwen_direct_telemetry_error turn=%s step=%s tel_error=%s cancelled=%s",
+                        self.stats["turns"],
+                        turn_rec.step_id,
+                        tel.error,
+                        tel.cancelled,
+                    )
                     self.stats["last_error"] = tel.error
                     can_save_ckpt = bool(
                         transient_tel

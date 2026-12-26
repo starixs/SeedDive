@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 
 /// Built-in updates, the install half (design: src/freefall/update.py): stage the verified
@@ -235,7 +236,11 @@ public final class UpdateInstaller {
     public let profile: URL
     public var signatures: UpdateInstall.SignatureChecking
     public var mounter: UpdateInstall.DiskImageMounting
+    /// Optional hook for non-fatal post-commit warnings after `replaceItemAt` has
+    /// irreversibly swapped the app bundle on disk.
+    public var onWarning: ((String) -> Void)?
     let fm = FileManager.default
+    private static let logger = Logger(subsystem: "com.starixs.StarDive", category: "UpdateInstall")
 
     public init(profile: URL, signatures: UpdateInstall.SignatureChecking = UpdateInstall.SecSignatureChecker(),
                 mounter: UpdateInstall.DiskImageMounting = UpdateInstall.Hdiutil()) {
@@ -311,8 +316,24 @@ public final class UpdateInstaller {
         return Staged(app: staged, version: expectedVersion, note: note, manifestTeamID: manifestTeamID)
     }
 
+    private func requireDirectoryBundle(_ url: URL, rollback: Bool) throws {
+        var path = url.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let type = attrs[.type] as? FileAttributeType,
+              type == .typeDirectory else {
+            if rollback {
+                throw UpdateInstall.Failure(tr("待回退的应用包不是有效目录，未执行回退。",
+                                               "The staged rollback app is a link or not a valid app bundle, so nothing was changed."))
+            }
+            throw UpdateInstall.Failure(tr("待安装的应用包不是有效目录，未执行安装。",
+                                           "The staged update app is a link or not a valid app bundle, so nothing was changed."))
+        }
+    }
+
     @discardableResult
     func check(staged: URL, runningApp: URL, expectedVersion: String, manifestTeamID: String?) throws -> String? {
+        try requireDirectoryBundle(staged, rollback: false)
         let new = Self.bundleInfo(staged), old = Self.bundleInfo(runningApp)
         guard let id = new.id, id == old.id else {
             throw UpdateInstall.Failure(tr("下载的应用标识不匹配（\(new.id ?? "无")），未执行安装。", "The downloaded app is not StarDive (\(new.id ?? "no bundle id")), so it was not installed."))
@@ -358,21 +379,56 @@ public final class UpdateInstaller {
         // Check again right before the swap: the staged copy sat on disk.
         try check(staged: staged.app, runningApp: runningApp, expectedVersion: staged.version,
                   manifestTeamID: staged.manifestTeamID)
-        if fm.fileExists(atPath: previousApp.path) { try fm.removeItem(at: previousApp) }
+        if (try? fm.attributesOfItem(atPath: previousApp.path)) != nil {
+            try? fm.removeItem(at: previousApp)
+        }
         let backupName = ".StarDive-previous.app"
         let backup = runningApp.deletingLastPathComponent().appendingPathComponent(backupName)
-        if fm.fileExists(atPath: backup.path) { try fm.removeItem(at: backup) }
+        if (try? fm.attributesOfItem(atPath: backup.path)) != nil {
+            try fm.removeItem(at: backup)
+        }
         do {
             _ = try fm.replaceItemAt(runningApp, withItemAt: staged.app, backupItemName: backupName,
                                      options: [.withoutDeletingBackupItem])
         } catch {
             throw UpdateInstall.Failure(tr("无法替换现有 StarDive，未作任何更改。", "Could not replace StarDive (\(error.localizedDescription)). Nothing was changed."))
         }
-        if fm.fileExists(atPath: backup.path) { try fm.moveItem(at: backup, to: previousApp) }
+        // `replaceItemAt` succeeded: the new bundle is already committed on disk.
+        // Moving the backup and persisting update-state.json are best-effort so we
+        // never throw a misleading "nothing was changed" error that would keep the
+        // old process running against the replaced bundle on disk.
+        var backupMoved = false
+        if (try? fm.attributesOfItem(atPath: backup.path)) != nil {
+            do {
+                if (try? fm.attributesOfItem(atPath: previousApp.path)) != nil {
+                    try fm.removeItem(at: previousApp)
+                }
+                try fm.moveItem(at: backup, to: previousApp)
+                backupMoved = true
+            } catch {
+                recordPostCommitWarning("failed to move update backup to \(previousApp.path): \(error.localizedDescription)")
+                try? fm.removeItem(at: backup)
+            }
+        }
         let state = UpdateInstall.State(fromVersion: fromVersion, toVersion: staged.version, appPath: runningApp.path,
-                                        previousPath: previousApp.path)
-        try save(state)
+                                        previousPath: backupMoved ? previousApp.path : "")
+        if backupMoved {
+            do {
+                try save(state)
+            } catch {
+                recordPostCommitWarning("failed to save update state to \(stateURL.path): \(error.localizedDescription)")
+            }
+        } else {
+            // Avoid leaving a stale update-state.json pointing at a missing or
+            // outdated backup when moving the previous bundle failed.
+            try? fm.removeItem(at: stateURL)
+        }
         return state
+    }
+
+    private func recordPostCommitWarning(_ message: String) {
+        Self.logger.error("\(message, privacy: .public)")
+        onWarning?(message)
     }
 
     public func load() -> UpdateInstall.State? {
@@ -409,26 +465,104 @@ public final class UpdateInstaller {
         s.brainFailures += 1
         try? save(s)
         guard s.brainFailures >= UpdateInstall.failuresBeforeRollback,
-              fm.fileExists(atPath: s.previousPath) else { return .watching(failures: s.brainFailures) }
+              validatedPreviousURL(for: s) != nil else { return .watching(failures: s.brainFailures) }
         return .offerRollback(to: s.fromVersion)
     }
 
     public var rollbackVersion: String? {
         guard let s = load(), !s.healthy, s.brainFailures >= UpdateInstall.failuresBeforeRollback,
-              fm.fileExists(atPath: s.previousPath) else { return nil }
+              validatedPreviousURL(for: s) != nil else { return nil }
         return s.fromVersion
     }
 
-    /// Go back: swap StarDive-previous.app into the app's place. The failed
+    /// Validates that `state.previousPath` resolves strictly to the controlled
+    /// `previousApp` directory inside `profile` — rejecting relative paths,
+    /// path traversal (`..`), symlinks (via `lstat`), and any external target.
+    func validatedPreviousURL(for state: UpdateInstall.State) -> URL? {
+        var raw = state.previousPath
+        guard raw.hasPrefix("/") else { return nil }
+        while raw.count > 1 && raw.hasSuffix("/") { raw.removeLast() }
+        let candidate = URL(fileURLWithPath: raw)
+        guard !candidate.pathComponents.contains("..") else { return nil }
+        // `attributesOfItem` uses `lstat` and never follows a final symlink.
+        guard let attrs = try? fm.attributesOfItem(atPath: raw),
+              let type = attrs[.type] as? FileAttributeType,
+              type == .typeDirectory else { return nil }
+        let expectedCanonical = profile.resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(previousApp.lastPathComponent).path
+        let candidateCanonical = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        guard candidateCanonical == expectedCanonical else { return nil }
+        return candidate
+    }
+
+    /// Verifies a staged rollback candidate with the same bundle-identity and
+    /// code-signature guarantees enforced by `check(...)` on forward updates.
+    func checkRollback(staged: URL, runningApp: URL, state: UpdateInstall.State) throws {
+        try requireDirectoryBundle(staged, rollback: true)
+        let prev = Self.bundleInfo(staged), cur = Self.bundleInfo(runningApp)
+        guard let prevID = prev.id, !prevID.isEmpty, prevID == cur.id else {
+            throw UpdateInstall.Failure(tr("备份的应用标识不匹配（\(prev.id ?? "无")），未执行回退。",
+                                           "The backup app is not StarDive (\(prev.id ?? "no bundle id")), so nothing was changed."))
+        }
+        guard let prevVersion = prev.version, UpdateCheck.Version(prevVersion) != nil else {
+            throw UpdateInstall.Failure(tr("备份的应用版本无效（\(prev.version ?? "无")），未执行回退。",
+                                           "The backup app has an invalid version (\(prev.version ?? "none")), so nothing was changed."))
+        }
+        if state.fromVersion != "?", prevVersion != state.fromVersion {
+            throw UpdateInstall.Failure(tr("备份的应用版本为 \(prevVersion)，与记录的上一版本 \(state.fromVersion) 不符，未执行回退。",
+                                           "The backup app is version \(prevVersion), not \(state.fromVersion), so nothing was changed."))
+        }
+        let (running, candidate) = signaturePair(runningApp: runningApp, staged: staged)
+        if let runIdent = running.identifier, !runIdent.isEmpty,
+           candidate.identifier != runIdent {
+            throw UpdateInstall.Failure(tr("备份的应用签名标识不匹配，未执行回退。",
+                                           "The backup app's signing identifier does not match, so nothing was changed."))
+        }
+        let expectedTeam = running.adhoc ? nil : running.teamID
+        switch UpdateInstall.trust(running: running, candidate: candidate, manifestTeamID: expectedTeam) {
+        case .accept: return
+        case .refuse(let why): throw UpdateInstall.Failure(why)
+        }
+    }
+
+    /// Go back: swap verified StarDive-previous.app into the app's place. The failed
     /// build is deleted and the state cleared.
     public func rollback(runningApp: URL) throws {
-        guard let s = load(), fm.fileExists(atPath: s.previousPath) else {
+        guard let s = load() else {
             throw UpdateInstall.Failure(tr("本机已不存在上一版本备份。", "The previous version is no longer on this Mac."))
         }
-        let previous = URL(fileURLWithPath: s.previousPath)
+        guard let previous = validatedPreviousURL(for: s) else {
+            if (try? fm.attributesOfItem(atPath: previousApp.path)) == nil && s.previousPath == previousApp.path {
+                throw UpdateInstall.Failure(tr("本机已不存在上一版本备份。", "The previous version is no longer on this Mac."))
+            }
+            throw UpdateInstall.Failure(tr("上一版本备份路径无效或不受信任，未执行回退。",
+                                           "The previous version backup path is invalid or untrusted, so nothing was changed."))
+        }
+        // Fail fast on bundle metadata before copying into `runningApp`'s folder.
+        let prevInfo = Self.bundleInfo(previous), curInfo = Self.bundleInfo(runningApp)
+        guard let prevID = prevInfo.id, !prevID.isEmpty, prevID == curInfo.id else {
+            throw UpdateInstall.Failure(tr("备份的应用标识不匹配（\(prevInfo.id ?? "无")），未执行回退。",
+                                           "The backup app is not StarDive (\(prevInfo.id ?? "no bundle id")), so nothing was changed."))
+        }
+        guard let prevVersion = prevInfo.version, UpdateCheck.Version(prevVersion) != nil else {
+            throw UpdateInstall.Failure(tr("备份的应用版本无效（\(prevInfo.version ?? "无")），未执行回退。",
+                                           "The backup app has an invalid version (\(prevInfo.version ?? "none")), so nothing was changed."))
+        }
         let staged = Self.stagedApp(next: runningApp)
-        if fm.fileExists(atPath: staged.path) { try fm.removeItem(at: staged) }
-        try fm.copyItem(at: previous, to: staged)
+        if (try? fm.attributesOfItem(atPath: staged.path)) != nil { try fm.removeItem(at: staged) }
+        do {
+            try fm.copyItem(at: previous, to: staged)
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw UpdateInstall.Failure(tr("无法复制上一版本到应用目录，未作任何更改。",
+                                           "Could not copy the previous version next to StarDive (\(error.localizedDescription)). Nothing was changed."))
+        }
+        do {
+            try checkRollback(staged: staged, runningApp: runningApp, state: s)
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw error
+        }
         do {
             _ = try fm.replaceItemAt(runningApp, withItemAt: staged)
         } catch {

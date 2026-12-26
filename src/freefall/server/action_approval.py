@@ -6,8 +6,9 @@ command needs the current intent too. Never scan history or a typed draft.
 
 import re
 
-from ..commands import element_dialog, element_name, element_names
-from ..decide.local import BACKS_OUT, normalize
+from freefall.commands import element_dialog, element_name, element_names
+from freefall.decide.local import BACKS_OUT, normalize
+from freefall.safety.gate import has_line_break
 
 _SPEND = re.compile(
     r"付款|支付(?!设置|方式|记录|寶|宝)|扣[款费費]|[购購][买買]|下[单單]|结[账算]|結[帳算]|"
@@ -83,11 +84,11 @@ def needs_approval(cmd, context, under, elements, keys, *, intent_sensitive=None
     if cmd.verb in ("type", "el_type"):
         # Typing a description of a purchase is not purchasing. A line
         # break, however, can activate the current dialog.
-        if not any(c in cmd.args["text"] for c in "\r\n"):
+        if not has_line_break(cmd.args["text"]):
             return False
     elif cmd.verb == "open":
         text = cmd.args["text"]
-        return text.startswith(("https://", "http://")) and sensitive(text)
+        return text.strip().lower().startswith(("https://", "http://")) and sensitive(text)
     elif cmd.verb in ("press", "hold", "release"):
         if not keys & {"return", "space"} and cmd.args.get("key") != "mouse":
             return False

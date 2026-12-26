@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Built-in updates, the app's half of the check (design: src/freefall/update.py). The
@@ -152,6 +153,59 @@ public enum UpdateCheck {
 
     public static let unreadable = tr("无法读取更新检查结果，请稍后再试。", "StarDive could not read the update check's answer. Try again later.")
 
+    public static let allowedHosts: Set<String> = [
+        "github.com",
+        "starixs.com",
+        "www.starixs.com",
+        "downloads.starixs.com",
+        "starixs-downloads.oss-cn-hangzhou.aliyuncs.com",
+    ]
+
+    /// Allow only official `https://` release/notes URLs on `allowedHosts`
+    /// (without embedded credentials, percent-encoded host characters, invalid
+    /// DNS labels, or non-443 ports), plus `http://`/`https://` loopback test
+    /// feeds (`127.0.0.0/8`, `localhost`, `::1`).
+    public static func validatedURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              components.user == nil, components.password == nil,
+              let rawHost = components.host, !rawHost.isEmpty,
+              let encodedHost = components.percentEncodedHost,
+              !encodedHost.contains("%")
+        else { return nil }
+
+        let unbracketed = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let stripped = unbracketed.hasSuffix(".") ? String(unbracketed.dropLast()) : unbracketed
+        guard !stripped.isEmpty, !stripped.hasPrefix("."), !stripped.contains("..") else { return nil }
+        let host = stripped.lowercased()
+
+        if Disclosure.isLoopback(host: unbracketed) || host == "localhost" {
+            let normalizedEncoded = encodedHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+            guard normalizedEncoded == unbracketed.lowercased(),
+                  components.port.map({ (1...65535).contains($0) }) ?? true
+            else { return nil }
+            return components.url
+        }
+
+        guard scheme == "https",
+              encodedHost == rawHost,
+              components.port == nil || components.port == 443
+        else { return nil }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        let validLabels = !labels.isEmpty && labels.allSatisfy { label in
+            guard !label.isEmpty, !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+            return label.unicodeScalars.allSatisfy { s in
+                (s.value >= 0x61 && s.value <= 0x7A)
+                    || (s.value >= 0x30 && s.value <= 0x39)
+                    || s.value == 0x2D
+            }
+        }
+        guard validLabels, allowedHosts.contains(host) else { return nil }
+        return components.url
+    }
+
     /// Parse the one JSON object `update check|download --json` prints. Any
     /// surprise is a plain failure, and an offer that is not strictly newer
     /// than `current` is refused here too.
@@ -160,7 +214,7 @@ public enum UpdateCheck {
         guard let line, let raw = try? JSONDecoder().decode(Raw.self, from: Data(line.utf8)) else {
             return .failed(unreadable, releases: nil)
         }
-        let releases = raw.releases_url.flatMap(URL.init(string:))
+        let releases = validatedURL(raw.releases_url)
         switch raw.status {
         case "up_to_date": return .upToDate(raw.message ?? tr("StarDive 已是最新版本。", "StarDive is up to date."))
         case "no_key": return .noKey(raw.message ?? tr("当前构建不支持自动验证更新。", "This build cannot verify updates."), releasesURL: releases)
@@ -180,7 +234,7 @@ public enum UpdateCheck {
                 return .failed(tr("安装包版本不高于当前版本 \(current)，已拒绝安装。", "The update would not be newer than \(current), so it was refused."), releases: releases)
             }
             let fileOrDir = raw.status == "applied" ? raw.patch_dir : raw.path
-            let offer = Offer(current: current, version: v, tag: tag, notesURL: raw.notes_url.flatMap(URL.init(string:)),
+            let offer = Offer(current: current, version: v, tag: tag, notesURL: validatedURL(raw.notes_url),
                               releasesURL: releases, asset: asset, path: fileOrDir, source: raw.source, kind: kind)
             if raw.status == "available" { return .available(offer) }
             if raw.status == "applied" {
@@ -337,10 +391,21 @@ public enum UpdateCheck {
             p.standardOutput = out
             p.standardError = err
             p.standardInput = FileHandle.nullDevice
+            let outRead = out.fileHandleForReading
+            let errRead = err.fileHandleForReading
+            defer {
+                outRead.readabilityHandler = nil
+                errRead.readabilityHandler = nil
+                try? outRead.close()
+                try? errRead.close()
+            }
             var collected = Data()
             let lock = NSLock()
-            out.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
+            outRead.readabilityHandler = { h in
+                guard let d = try? h.read(upToCount: 65536), !d.isEmpty else {
+                    h.readabilityHandler = nil
+                    return
+                }
                 lock.lock(); collected.append(d); lock.unlock()
             }
             var pending = ""
@@ -357,16 +422,41 @@ public enum UpdateCheck {
                 lock.unlock()
                 for (d, t) in found { progress(d, t) }
             }
-            err.fileHandleForReading.readabilityHandler = { h in lines(h.availableData, flush: false) }
-            do { try p.run() } catch { return nil }
+            errRead.readabilityHandler = { h in
+                guard let d = try? h.read(upToCount: 65536), !d.isEmpty else {
+                    h.readabilityHandler = nil
+                    return
+                }
+                lines(d, flush: false)
+            }
+            do {
+                try p.run()
+            } catch {
+                try? out.fileHandleForWriting.close()
+                try? err.fileHandleForWriting.close()
+                return nil
+            }
+            try? out.fileHandleForWriting.close()
+            try? err.fileHandleForWriting.close()
             let deadline = Date().addingTimeInterval(timeout)
             while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-            if p.isRunning { p.terminate(); p.waitUntilExit(); return nil }
+            if p.isRunning {
+                p.terminate()
+                let killDeadline = Date().addingTimeInterval(0.5)
+                while p.isRunning && Date() < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if p.isRunning && p.processIdentifier > 0 {
+                    kill(p.processIdentifier, SIGKILL)
+                }
+                p.waitUntilExit()
+                return nil
+            }
             p.waitUntilExit()
-            out.fileHandleForReading.readabilityHandler = nil
-            err.fileHandleForReading.readabilityHandler = nil
-            let rest = out.fileHandleForReading.readDataToEndOfFile()
-            lines(err.fileHandleForReading.readDataToEndOfFile(), flush: true)
+            outRead.readabilityHandler = nil
+            errRead.readabilityHandler = nil
+            let rest = (try? outRead.readToEnd()) ?? Data()
+            lines((try? errRead.readToEnd()) ?? Data(), flush: true)
             lock.lock(); defer { lock.unlock() }
             return collected + rest
         }

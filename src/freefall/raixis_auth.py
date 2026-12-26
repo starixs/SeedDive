@@ -20,6 +20,7 @@ Security invariants:
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -34,6 +35,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -225,6 +227,8 @@ def _env_with_fallback(primary: str, fallback: str) -> tuple[str | None, str]:
 def api_base(override: str | None = None) -> str:
     if override is not None:
         return validate_base_url(override, label="STARDIVE_RAIXIS_API_BASE")
+    if is_official_build() or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        return DEFAULT_API_BASE
     raw, label = _env_with_fallback("STARDIVE_RAIXIS_API_BASE", "SEEDDIVE_RAIXIS_API_BASE")
     return validate_base_url(raw if raw is not None else DEFAULT_API_BASE, label=label)
 
@@ -232,6 +236,8 @@ def api_base(override: str | None = None) -> str:
 def web_base(override: str | None = None) -> str:
     if override is not None:
         return validate_base_url(override, label="STARDIVE_RAIXIS_WEB_BASE")
+    if is_official_build() or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        return DEFAULT_WEB_BASE
     raw, label = _env_with_fallback("STARDIVE_RAIXIS_WEB_BASE", "SEEDDIVE_RAIXIS_WEB_BASE")
     return validate_base_url(raw if raw is not None else DEFAULT_WEB_BASE, label=label)
 
@@ -487,6 +493,8 @@ class FileCredentialStore:
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
+                return None
+            if sys.platform != "win32" and (st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0):
                 return None
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
@@ -773,6 +781,90 @@ def exchange_code(
     return session
 
 
+def _refresh_lock_path(cred_store: CredentialStore) -> Path | None:
+    explicit = getattr(cred_store, "lock_path", None)
+    if isinstance(explicit, (str, Path)):
+        return Path(explicit).expanduser()
+    if isinstance(cred_store, FileCredentialStore):
+        return cred_store.path.parent / f".{cred_store.path.name}.lock"
+    if isinstance(cred_store, MacOSKeychainStore):
+        raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
+        data_dir = Path(raw_dir or (Path.home() / ".stardive")).expanduser()
+        return data_dir / "raixis_refresh.lock"
+    return None
+
+
+@contextlib.contextmanager
+def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
+    """Serialize token refreshes across threads and local StarDive processes."""
+    with _REFRESH_LOCK:
+        lock_path = _refresh_lock_path(cred_store)
+        if lock_path is None:
+            yield
+            return
+        fd: int | None = None
+        locked = False
+        try:
+            parent = lock_path.parent
+            if parent.is_symlink() or lock_path.is_symlink():
+                fd = None
+            else:
+                if sys.platform == "win32":
+                    parent.mkdir(parents=True, exist_ok=True)
+                else:
+                    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                fd = os.open(lock_path, flags, 0o600)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or (sys.platform != "win32" and st.st_uid != os.getuid()):
+                    os.close(fd)
+                    fd = None
+                elif sys.platform == "win32":
+                    import msvcrt
+
+                    deadline = time.monotonic() + 15.0
+                    while True:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                            locked = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.05)
+                else:
+                    import fcntl
+
+                    if (st.st_mode & 0o077) != 0:
+                        with contextlib.suppress(OSError):
+                            os.fchmod(fd, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    locked = True
+        except OSError:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                fd = None
+        try:
+            yield
+        finally:
+            if fd is not None:
+                if locked:
+                    with contextlib.suppress(OSError):
+                        if sys.platform == "win32":
+                            import msvcrt
+
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
 def _refresh_locked(
     *,
     cred_store: CredentialStore,
@@ -803,6 +895,19 @@ def _refresh_locked(
             _network_error_message(exc, action="token refresh", secrets_to_scrub=secrets_to_scrub)
         ) from None
     if resp.status_code in (401, 403):
+        # Another local process (e.g. StarDive.app or CLI) may have rotated the
+        # refresh token concurrently. Re-read the store before declaring logout.
+        reloaded = cred_store.load()
+        if (
+            reloaded is not None
+            and (
+                reloaded.refresh_token != session.refresh_token
+                or reloaded.access_token != session.access_token
+            )
+            and (failed_access_token is None or reloaded.access_token != failed_access_token)
+            and not reloaded.is_expired(now=now, skew_s=skew_s)
+        ):
+            return reloaded
         raise RaixisAuthError(
             "Raixis session expired; run `stardive login` again",
             status_code=resp.status_code,
@@ -837,7 +942,7 @@ def refresh_saved_session(
     skew_s: float = REFRESH_SKEW_S,
 ) -> RaixisSession:
     cred_store = store or default_store()
-    with _REFRESH_LOCK:
+    with _cross_process_refresh_lock(cred_store):
         return _refresh_locked(
             cred_store=cred_store,
             api_base_url=api_base_url,
@@ -882,7 +987,7 @@ def get_access_token(
         return None
     if not session.is_expired(now=now, skew_s=skew_s):
         return session.access_token
-    with _REFRESH_LOCK:
+    with _cross_process_refresh_lock(cred_store):
         current = cred_store.load()
         if current is None:
             return None

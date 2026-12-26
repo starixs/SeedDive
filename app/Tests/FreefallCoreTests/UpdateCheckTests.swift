@@ -201,4 +201,65 @@ import Testing
         #expect(UpdateCheck.applyHotfixArguments(current: "0.2.0", shellVersion: "0.2.0", patchRoot: "/p").contains("apply-hotfix"))
         #expect(UpdateCheck.hotfixHealthArguments(ok: false, patchRoot: "/p").contains("--failed"))
     }
+
+    @Test func validatedURLAllowsOfficialHostsAndLoopbackAndRejectsUntrusted() {
+        let allowed = [
+            "https://github.com/starixs/StarDive/releases",
+            "https://github.com:443/starixs/StarDive/releases/tag/v0.3.0",
+            "https://starixs.com/news/stardive",
+            "https://www.starixs.com/downloads/stardive",
+            "https://downloads.starixs.com/stardive",
+            "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/releases",
+            "http://127.0.0.1:8765/releases",
+            "http://localhost:8000/notes",
+            "https://localhost/notes",
+            "http://[::1]:8000/releases",
+        ]
+        for raw in allowed {
+            #expect(UpdateCheck.validatedURL(raw) != nil, "expected allowed URL: \(raw)")
+        }
+
+        let userinfo = "https://attacker" + "@github.com/starixs/StarDive/releases"
+        let disallowed = [
+            "",
+            "http://github.com/starixs/StarDive/releases",
+            "http://www.starixs.com/downloads",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://evil.com/releases",
+            "https://github.com.evil.com/releases",
+            "https://evil-starixs.com/releases",
+            "https://github.com:8443/releases",
+            "https://evil.com%2f.github.com/releases",
+            "https://evil.com%40.starixs.com/releases",
+            "http://127.0.0.1.evil.com/releases",
+            userinfo,
+        ]
+        for raw in disallowed {
+            #expect(UpdateCheck.validatedURL(raw) == nil, "expected rejected URL: \(raw)")
+        }
+
+        // `parse` strips untrusted `notes_url` / `releases_url` to nil rather than passing them to NSWorkspace.open.
+        let tampered = Data("""
+        {"status":"available","current":"0.2.0","version":"0.3.0","tag":"v0.3.0",\
+        "notes_url":"file:///Applications/Calculator.app","releases_url":"https://evil.example/releases",\
+        "asset":{"name":"StarDive.dmg","size":123,"sha256":"\(Self.sha)"}}
+        """.utf8)
+        guard case .available(let offer) = UpdateCheck.parse(tampered, current: "0.2.0") else {
+            Issue.record("expected available offer with scrubbed URLs"); return
+        }
+        #expect(offer.notesURL == nil && offer.releasesURL == nil)
+
+        let badNoKey = Data(#"{"status":"no_key","message":"m","releases_url":"http://github.com/o/r"}"#.utf8)
+        #expect(UpdateCheck.parse(badNoKey, current: "0.2.0") == .noKey("m", releasesURL: nil))
+    }
+
+    @Test func runnerForcesSIGKILLOnSIGTERMResistantChild() {
+        let r = UpdateCheck.Runner(executable: "/bin/sh", prefix: ["-c", "trap '' TERM; sleep 30"], environment: [:])
+        let t0 = Date()
+        let out = r.run([], timeout: 0.2)
+        let elapsed = Date().timeIntervalSince(t0)
+        #expect(out == nil)
+        #expect(elapsed < 3.0, "Runner must SIGKILL SIGTERM-resistant child promptly (took \(elapsed)s)")
+    }
 }

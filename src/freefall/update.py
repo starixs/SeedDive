@@ -42,6 +42,8 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
 
+from freefall.edition import is_official_build
+
 # The public repo the releases come from. scripts/export_public.py rewrites
 # it to the repo named by --repo-url.
 FEED_REPO = "starixs/StarDive"
@@ -72,6 +74,7 @@ OFFICIAL_MIRROR_HOSTS = frozenset(
         "starixs-downloads.oss-cn-hangzhou.aliyuncs.com",
     }
 )
+NOTES_ALLOWED_HOSTS = GITHUB_HOSTS | OFFICIAL_MIRROR_HOSTS
 MIRROR_ENV = "FREEFALL_UPDATE_MIRROR"
 PLATFORMS = ("macos-arm64", "windows-x64", "linux-x86_64")
 KEYS_FILE = Path(__file__).with_name("update_keys.json")
@@ -241,8 +244,29 @@ class Feed:
         )
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _allow_test_feed(env) -> bool:
+    if is_official_build():
+        return False
+    if (env.get("STARDIVE_EDITION") or "").strip().lower() == "official":
+        return False
+    if env.get("FREEFALL_EXIT_WITH_APP") == "1" or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        return False
+    return True
+
+
 def default_feed(environ: dict | None = None) -> Feed:
     env = os.environ if environ is None else environ
+    if not _allow_test_feed(env):
+        return Feed()
     test = env.get(TEST_FEED_ENV)
     if not test:
         return Feed()
@@ -256,7 +280,7 @@ def default_feeds(environ: dict | None = None) -> list[Feed]:
     Starixs website mirror second, GitHub Releases last.
     Test runs with FREEFALL_UPDATE_TEST_FEED use only the local test feed."""
     env = os.environ if environ is None else environ
-    if env.get(TEST_FEED_ENV):
+    if _allow_test_feed(env) and env.get(TEST_FEED_ENV):
         return [default_feed(env)]
     mirror = (env.get(MIRROR_ENV) or "").strip()
     if mirror.lower() in ("off", "0", "false", "none"):
@@ -523,6 +547,24 @@ class Manifest:
     assets: dict[str, Asset] = field(default_factory=dict)
 
 
+def _validate_notes_url(url: str, bad: str) -> None:
+    if not url:
+        return
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        raise UpdateError(f"{bad} (notes_url).") from None
+    if not host or parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise UpdateError(f"{bad} (notes_url).")
+    if parts.scheme == "https" and host in NOTES_ALLOWED_HOSTS and parts.port in (None, 443):
+        return
+    if parts.scheme == "http" and port is not None and _is_loopback_host(host):
+        return
+    raise UpdateError(f"{bad} (notes_url).")
+
+
 def parse_manifest(raw: bytes) -> Manifest:
     """Schema 1 exactly (shared with the release workflow). Anything else is refused."""
     bad = "The update's manifest is not valid, so the update was refused"
@@ -540,6 +582,7 @@ def parse_manifest(raw: bytes) -> Manifest:
     for k in ("published", "notes_url"):
         if not isinstance(data[k], str):
             raise UpdateError(f"{bad} ({k}).")
+    _validate_notes_url(data["notes_url"], bad)
     if not isinstance(data["assets"], dict):
         raise UpdateError(f"{bad} (assets).")
     assets = {}
@@ -671,6 +714,8 @@ def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[b
     sig = fetch(feed, feed.asset_url(tag, SIGNATURE_NAME), MAX_SIGNATURE_BYTES, timeout=timeout)
     verify_signature(manifest_raw, sig, keys)  # before anything in it is trusted
     m = parse_manifest(manifest_raw)
+    if feed.scheme == "https" and m.notes_url and urlsplit(m.notes_url).scheme != "https":
+        raise UpdateError("The update's manifest is not valid, so the update was refused (notes_url).")
     if m.tag != tag:
         raise UpdateError(f"The signed manifest is for {m.tag}, not {tag}, so the update was refused.")
     if parse_version(m.version) <= current:
@@ -700,6 +745,8 @@ def _find_direct(feed: Feed, current: tuple[int, int, int], platform: str, keys:
             "version": m.version,
             "message": f"StarDive {m.version} has no build for this computer ({platform}).",
         }
+    if feed.scheme == "https" and m.notes_url and urlsplit(m.notes_url).scheme != "https":
+        raise UpdateError("The update's manifest is not valid, so the update was refused (notes_url).")
     return Found(m, asset, m.notes_url or feed.releases_page)
 
 

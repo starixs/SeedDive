@@ -246,7 +246,10 @@ final class UpdateController: NSObject {
                         return
                     }
                     self.applyHotfix(o)
-                case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
+                case .alertThirdButtonReturn:
+                    if let u = o.notesURL.flatMap({ UpdateCheck.validatedURL($0.absoluteString) }) {
+                        NSWorkspace.shared.open(u)
+                    }
                 default: break
                 }
             }
@@ -263,7 +266,10 @@ final class UpdateController: NSObject {
                      buttons: [tr("下载", "Download"), tr("稍后", "Later"), tr("更新说明", "Release notes")]) { [weak self] a in
             switch a {
             case .alertFirstButtonReturn: self?.download(o)
-            case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
+            case .alertThirdButtonReturn:
+                if let u = o.notesURL.flatMap({ UpdateCheck.validatedURL($0.absoluteString) }) {
+                    NSWorkspace.shared.open(u)
+                }
             default: break  // Later: stays in the menu as "Download StarDive X…"
             }
         }
@@ -467,6 +473,9 @@ final class UpdateController: NSObject {
 
     func rollback() {
         guard phase != .installing, !state.recordingOrSaving else { return }
+        guard !appURL.path.contains("/AppTranslocation/") else {
+            return fail(tr("当前使用系统临时副本。请将 StarDive 移到应用程序文件夹，从那里打开后重试。", "Move StarDive to Applications, open it there and try again."), releases: nil)
+        }
         phase = .installing
         detachSessionForRestart()
         let brain = state.brain
@@ -494,17 +503,19 @@ final class UpdateController: NSObject {
     // MARK: - Words
 
     func fail(_ words: String, releases: URL?) {
-        presentAlert(tr("StarDive 更新失败", "StarDive could not update"), words, buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")]) { response in
-            if response == .alertSecondButtonReturn, let releases {
-                NSWorkspace.shared.open(releases)
+        let safeReleases = releases.flatMap { UpdateCheck.validatedURL($0.absoluteString) }
+        presentAlert(tr("StarDive 更新失败", "StarDive could not update"), words, buttons: safeReleases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")]) { response in
+            if response == .alertSecondButtonReturn, let safeReleases {
+                NSWorkspace.shared.open(safeReleases)
             }
         }
     }
 
     func tell(_ words: String, releases: URL?) {
-        presentAlert(words, "", buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")]) { response in
-            if response == .alertSecondButtonReturn, let releases {
-                NSWorkspace.shared.open(releases)
+        let safeReleases = releases.flatMap { UpdateCheck.validatedURL($0.absoluteString) }
+        presentAlert(words, "", buttons: safeReleases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")]) { response in
+            if response == .alertSecondButtonReturn, let safeReleases {
+                NSWorkspace.shared.open(safeReleases)
             }
         }
     }

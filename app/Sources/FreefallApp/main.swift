@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Combine
+import Darwin
 import FreefallClient
 import FreefallCore
 import SwiftUI
@@ -776,6 +777,9 @@ final class Hotkey {
 }
 
 // MARK: - Entry
+
+// Prevent broken child pipes or sockets from terminating the GUI process with SIGPIPE.
+signal(SIGPIPE, SIG_IGN)
 
 let argv = CommandLine.arguments
 if argv.dropFirst().contains(where: { $0.hasPrefix(ArkKeyImport.flag) || $0.hasPrefix(BailianKeyImport.flag) }) {

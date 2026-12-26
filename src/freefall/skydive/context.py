@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -52,6 +53,15 @@ _KEYCHAIN_KEY_CACHE_LOCK = threading.Lock()
 _KEYCHAIN_KEY_CACHE: dict[tuple[str, str], bytes] = {}
 _DB_MAINT_LOCKS_GUARD = threading.Lock()
 _DB_MAINT_LOCKS: dict[str, threading.RLock] = {}
+_log = logging.getLogger(__name__)
+
+
+class KeychainUnavailableError(RuntimeError):
+    """Raised when macOS Keychain cannot be accessed (locked, denied, timed out, or save failed)."""
+
+    def __init__(self, message: str, *, returncode: int | None = None) -> None:
+        super().__init__(message)
+        self.returncode = returncode
 
 
 def _db_maint_lock(path: str) -> threading.RLock:
@@ -539,26 +549,36 @@ def load_or_create_local_key(
                 with _KEYCHAIN_KEY_CACHE_LOCK:
                     _KEYCHAIN_KEY_CACHE[cache_key] = existing
             return existing
-        # Non-44 Keychain failure (e.g. locked/user-canceled): never overwrite Keychain.
-        if rc is None or rc == 44:
-            if legacy_path.exists():
-                raw = legacy_path.read_bytes()
-                if len(raw) >= 32:
-                    migrated = raw[:32]
-                    if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, migrated, runner=security_runner):
-                        _secure_unlink(legacy_path)
-                        if security_runner is None and _run_security is _DEFAULT_RUN_SECURITY:
-                            with _KEYCHAIN_KEY_CACHE_LOCK:
-                                _KEYCHAIN_KEY_CACHE[cache_key] = migrated
-                    return migrated
-            key = os.urandom(32)
-            if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, key, runner=security_runner):
-                if use_cache:
-                    with _KEYCHAIN_KEY_CACHE_LOCK:
-                        _KEYCHAIN_KEY_CACHE[cache_key] = key
-                return key
-            _write_key_file_atomic(legacy_path, key)
+        # Non-44 Keychain failure (locked, denied, timeout, or unreadable item):
+        # never fall through to generating a new plaintext key file on disk,
+        # which would fail MAC decryption on an existing Keychain-encrypted DB.
+        if rc != 44:
+            _log.warning("skydive_keychain_unavailable service=%s returncode=%s", service, rc)
+            raise KeychainUnavailableError(
+                f"macOS Keychain unavailable for {service} (rc={rc}); refusing plaintext key fallback",
+                returncode=rc,
+            )
+        if legacy_path.exists():
+            raw = legacy_path.read_bytes()
+            if len(raw) >= 32:
+                migrated = raw[:32]
+                if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, migrated, runner=security_runner):
+                    _secure_unlink(legacy_path)
+                    if security_runner is None and _run_security is _DEFAULT_RUN_SECURITY:
+                        with _KEYCHAIN_KEY_CACHE_LOCK:
+                            _KEYCHAIN_KEY_CACHE[cache_key] = migrated
+                return migrated
+        key = os.urandom(32)
+        if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, key, runner=security_runner):
+            if use_cache:
+                with _KEYCHAIN_KEY_CACHE_LOCK:
+                    _KEYCHAIN_KEY_CACHE[cache_key] = key
             return key
+        _log.warning("skydive_keychain_save_failed service=%s", service)
+        raise KeychainUnavailableError(
+            f"macOS Keychain save failed for {service}; refusing plaintext key fallback",
+            returncode=None,
+        )
 
     if sys.platform == "win32":
         dpapi_path = Path.home() / ".stardive" / ".skydive_mem.dpapi"

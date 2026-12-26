@@ -237,16 +237,18 @@ def test_keychain_key_load_create_race_and_fallback(tmp_path, monkeypatch):
     assert len(k1) == 32 and k1 == k2
     assert any(a[-1] == "-i" for a, _ in calls)
 
-    # Locked/denied Keychain (non-44) must NOT overwrite Keychain and must fall back cleanly to private file.
+    # Locked/denied Keychain (non-44) must NOT overwrite Keychain and must NOT fall through to a plaintext file.
+    import pytest
+    from freefall.skydive.context import KeychainUnavailableError
+
     def locked_runner(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 36, stdout="", stderr="user canceled")
 
-    k3 = load_or_create_local_key(use_keychain=True, keychain_service="com.starixs.Test", security_runner=locked_runner)
-    assert len(k3) == 32
+    with pytest.raises(KeychainUnavailableError) as exc_info:
+        load_or_create_local_key(use_keychain=True, keychain_service="com.starixs.Test", security_runner=locked_runner)
+    assert exc_info.value.returncode == 36
     key_file = tmp_path / ".local" / "share" / "stardive" / ".skydive_mem.key"
-    assert key_file.read_bytes() == k3
-    if os.name == "posix":
-        assert (key_file.stat().st_mode & 0o777) == 0o600
+    assert not key_file.exists()
 
 
 def test_memory_ring_cap_200_turns_and_disk_quota_ttl_gc(tmp_path):

@@ -239,8 +239,32 @@ public struct AXNode: CustomStringConvertible {
     }
 
     public var description: String {
+        Self.formatDescription(
+            role: role,
+            subrole: subrole,
+            title: title,
+            label: label,
+            identifier: identifier,
+            readValue: { value }
+        )
+    }
+
+    static func formatDescription(
+        role: String,
+        subrole: String,
+        title: String,
+        label: String,
+        identifier: String,
+        readValue: () -> String?
+    ) -> String {
         let name = [title, label, identifier].first(where: { !$0.isEmpty }) ?? ""
-        return "\(role)\(name.isEmpty ? "" : " '\(name)'")\(value.map { " value='\($0.prefix(60))'" } ?? "")"
+        let valueSuffix: String
+        if AXSearch.isSecure(role: role, subrole: subrole) {
+            valueSuffix = " value='<redacted>'"
+        } else {
+            valueSuffix = readValue().map { " value='\($0.prefix(60))'" } ?? ""
+        }
+        return "\(role)\(name.isEmpty ? "" : " '\(name)'")\(valueSuffix)"
     }
 }
 

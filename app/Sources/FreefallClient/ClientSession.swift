@@ -837,12 +837,34 @@ public final class ClientSession {
     /// sets the next one's delay.
     var captureRestarts = 0
     var captureRestart: DispatchWorkItem?
-    /// The displays sleep: a capture cannot start until they wake.
-    var screensAsleep = false
+    /// The displays sleep, screen is locked, or fast-user-switch session is inactive:
+    /// capture cannot run until all three clear.
+    var displayAsleep = false
+    var screenLocked = false
+    var sessionInactive = false
+    var screensAsleep: Bool {
+        get { displayAsleep || screenLocked || sessionInactive }
+        set {
+            if newValue {
+                displayAsleep = true
+            } else {
+                displayAsleep = false
+                screenLocked = false
+                sessionInactive = false
+            }
+        }
+    }
+    static let screenLockedNotification = Notification.Name("com.apple.screenIsLocked")
+    static let screenUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
     private var wakeRestartScheduled = false
     private var screenObservers: [NSObjectProtocol] = []
     private var screenObserverCenter: NotificationCenter?
-    private var screenLockObserver: NSObjectProtocol?
+    private var screenLockObservers: [NSObjectProtocol] = []
+    private var screenDistributedCenter: NotificationCenter?
+
+    deinit {
+        stopCaptureRetries()
+    }
 
     /// One second after the first stop in a row, doubling up to 30 seconds.
     static func captureRestartDelay(after restarts: Int) -> TimeInterval {
@@ -892,9 +914,10 @@ public final class ClientSession {
         screenObservers.forEach { center.removeObserver($0) }
         screenObservers.removeAll()
         screenObserverCenter = nil
-        if let lock = screenLockObserver {
-            DistributedNotificationCenter.default().removeObserver(lock)
-            screenLockObserver = nil
+        if let dist = screenDistributedCenter {
+            screenLockObservers.forEach { dist.removeObserver($0) }
+            screenLockObservers.removeAll()
+            screenDistributedCenter = nil
         }
     }
 
@@ -928,43 +951,83 @@ public final class ClientSession {
         DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
-    /// A restart while the displays sleep fails (there is nothing to capture),
-    /// and the system stops no stream when they wake. So: know when they
-    /// sleep, and restart as soon as they wake.
-    func watchScreens(center: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+    /// A restart while the displays sleep, the screen is locked, or the user
+    /// session is inactive fails (there is nothing to capture), and the system
+    /// stops no stream when they recover. Track each gate separately and only
+    /// restart once all three have cleared.
+    func watchScreens(
+        center: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        distributedCenter: NotificationCenter? = nil
+    ) {
         guard screenObservers.isEmpty else { return }
         screenObserverCenter = center
         screenObservers = [
             center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.screensSlept()
+                self?.displayDidSleep()
             },
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.screensSlept()
+                self?.displayDidSleep()
             },
             center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.screensSlept()
+                self?.sessionDidResignActive()
             },
             center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.screensWoke()
+                self?.displayDidWake()
             },
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.screensWoke()
+                self?.displayDidWake()
+            },
+            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.sessionDidBecomeActive()
             },
         ]
-        if center === NSWorkspace.shared.notificationCenter {
-            screenLockObserver = DistributedNotificationCenter.default().addObserver(
-                forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-            ) { [weak self] _ in
-                self?.screensSlept()
-            }
+        if let dist = distributedCenter ?? (center === NSWorkspace.shared.notificationCenter ? DistributedNotificationCenter.default() : nil) {
+            screenDistributedCenter = dist
+            screenLockObservers = [
+                dist.addObserver(forName: Self.screenLockedNotification, object: nil, queue: .main) { [weak self] _ in
+                    self?.screenDidLock()
+                },
+                dist.addObserver(forName: Self.screenUnlockedNotification, object: nil, queue: .main) { [weak self] _ in
+                    self?.screenDidUnlock()
+                },
+            ]
         }
     }
 
-    /// Displays or the Mac entered sleep or screen lock: drop late frames,
-    /// halt any in-flight input commands so held keys/buttons are released,
-    /// and defer any pending capture restart until wake.
-    func screensSlept() {
-        screensAsleep = true
+    private func displayDidSleep() {
+        displayAsleep = true
+        pauseForScreenUnavailable()
+    }
+
+    private func displayDidWake() {
+        displayAsleep = false
+        if !screensAsleep { screensWoke() }
+    }
+
+    private func screenDidLock() {
+        screenLocked = true
+        pauseForScreenUnavailable()
+    }
+
+    private func screenDidUnlock() {
+        screenLocked = false
+        if !screensAsleep { screensWoke() }
+    }
+
+    private func sessionDidResignActive() {
+        sessionInactive = true
+        pauseForScreenUnavailable()
+    }
+
+    private func sessionDidBecomeActive() {
+        sessionInactive = false
+        if !screensAsleep { screensWoke() }
+    }
+
+    /// Displays or the Mac entered sleep, screen lock, or inactive session:
+    /// drop late frames, halt any in-flight input commands so held keys/buttons
+    /// are released, and defer any pending capture restart until all gates clear.
+    private func pauseForScreenUnavailable() {
         wakeRestartScheduled = false
         if captureRestart != nil {
             cancelCaptureRestart()
@@ -975,10 +1038,16 @@ public final class ClientSession {
         }
     }
 
-    /// The displays woke: a capture the system stopped, waiting or failed,
-    /// starts again after a second, not after its next wait.
+    func screensSlept() {
+        displayDidSleep()
+    }
+
+    /// The displays woke (and neither screen lock nor inactive session remains):
+    /// a capture the system stopped, waiting or failed, starts again after a
+    /// second, not after its next wait.
     func screensWoke() {
-        screensAsleep = false
+        displayAsleep = false
+        guard !screensAsleep else { return }
         guard captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
         if captureRestart != nil && wakeRestartScheduled { return }
         scheduleCaptureRestart(of: c, after: 1, why: "capture: the displays woke")
