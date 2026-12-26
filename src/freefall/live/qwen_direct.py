@@ -109,6 +109,7 @@ from ..skydive.vision import (
     PixelDiffTracker,
     ScaledFrame,
     TileDiffDetector,
+    frame_diff_tiles,
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
     logical_to_norm,
@@ -4972,6 +4973,7 @@ class QwenDirectLiveAgent:
                 return "effect_unknown", "failed"
             pointer_before = self._physical_pointer_norm(raw_frame)
             verified_local_pixel_diff = False
+            strong_click_evidence = True
             self._awaiting_action_effect = True
             try:
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
@@ -5129,9 +5131,11 @@ class QwenDirectLiveAgent:
                     min_post_seq = raw_frame.seq
 
                     def click_change(candidate: Frame) -> tuple[bool, bool]:
-                        nonlocal verified_local_pixel_diff
+                        nonlocal verified_local_pixel_diff, strong_click_evidence
                         if parsed.verb == "open":
                             return True, False
+                        if not shows_after(candidate, acknowledged_at, step.client_at):
+                            return False, False
                         # Fast <0.1ms lossless client diff_tiles path (0 JPEG decode).
                         post_frames = [
                             f
@@ -5139,20 +5143,24 @@ class QwenDirectLiveAgent:
                             if min_post_seq < f.seq <= candidate.seq
                             and shows_after(f, acknowledged_at, step.client_at)
                         ]
-                        if not any(f.seq == candidate.seq for f in post_frames):
+                        if shows_after(candidate, acknowledged_at, step.client_at) and not any(
+                            f.seq == candidate.seq for f in post_frames
+                        ):
                             post_frames.append(candidate)
                         is_click = parsed.verb in ("click", "double")
-                        pd = self.pixel_diff.meaningful_change(
+                        classified = self.pixel_diff.classify_change(
                             post_frames,
                             now=self.s.clock.now(),
                             click_norm=(cmd.args["x"], cmd.args["y"]) if is_click else None,
                             pointer_before_norm=pointer_before if is_click else None,
                             raw_frame=raw_frame,
                         )
-                        if pd is not None:
-                            if pd:
+                        if classified is not None:
+                            meaningful_pd, strong_pd = classified
+                            if meaningful_pd:
                                 verified_local_pixel_diff = True
-                            return pd, False
+                                strong_click_evidence = strong_pd
+                            return meaningful_pd, False
                         if not is_click:
                             return True, False
                         # Zero-decode <0.1ms check: accept immediately if click ROI
@@ -5168,9 +5176,11 @@ class QwenDirectLiveAgent:
                         )
                         if roi.mutated:
                             verified_local_pixel_diff = True
+                            strong_click_evidence = True
                             return True, False
                         ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
                         if ratio >= self.diff_detector.changed_tile_ratio:
+                            strong_click_evidence = True
                             return True, False
                         # A small change elsewhere in a window (e.g. a result
                         # digit) may merit observing, but a clock tick cannot.
@@ -5180,6 +5190,7 @@ class QwenDirectLiveAgent:
                         )
                         if small:
                             verified_local_pixel_diff = True
+                            strong_click_evidence = False
                         return False, small
 
                     def is_proven_post_action_frame(f: Frame) -> bool:
@@ -5214,16 +5225,37 @@ class QwenDirectLiveAgent:
                     saw_reverted_flash = False
                     while changed is not None:
                         latest = self.s.ring.newest()
-                        if latest is not None and latest.seq > min_post_seq:
-                            for f in self.s.ring.latest(16):
-                                if min_post_seq < f.seq <= latest.seq and f.jpeg == raw_frame.jpeg:
-                                    min_post_seq = f.seq
-                            if latest.jpeg == raw_frame.jpeg:
+                        if (
+                            latest is not None
+                            and latest.seq > min_post_seq
+                            and shows_after(latest, acknowledged_at, step.client_at)
+                            and self.s.frame_hold(latest) is None
+                        ):
+                            post_ring = [
+                                f
+                                for f in self.s.ring.latest(16)
+                                if min_post_seq < f.seq <= latest.seq
+                                and shows_after(f, acknowledged_at, step.client_at)
+                                and self.s.frame_hold(f) is None
+                            ]
+                            had_distinct_post_jpeg = any(
+                                f.jpeg != raw_frame.jpeg for f in post_ring if f.seq < latest.seq
+                            )
+                            latest_tiles, latest_overflow = frame_diff_tiles(latest)
+                            latest_has_lossless_diff = bool(latest_tiles) or latest_overflow
+                            if latest.jpeg == raw_frame.jpeg and (
+                                had_distinct_post_jpeg or not latest_has_lossless_diff
+                            ):
                                 min_post_seq = max(min_post_seq, latest.seq)
                                 saw_reverted_flash = True
                                 fallback_changed = None
                                 changed = await next_change(latest.seq, obs_deadline)
                                 continue
+                            for f in post_ring:
+                                if f.seq < latest.seq and f.jpeg == raw_frame.jpeg:
+                                    ftiles, fover = frame_diff_tiles(f)
+                                    if not (ftiles or fover):
+                                        min_post_seq = max(min_post_seq, f.seq)
                             if latest.seq > changed.seq and (
                                 step.client_at is None or latest.meta.get("meta_received")
                             ):
@@ -5322,7 +5354,10 @@ class QwenDirectLiveAgent:
                 if (
                     (self._opened and not self._target_valid())
                     or self.s.frame_hold(raw_frame) is not None
-                    or (changed is not None and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None))
+                    or (
+                        changed is not None
+                        and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None)
+                    )
                 ):
                     return "effect_unknown", "failed"
                 if changed is None:
@@ -5377,9 +5412,14 @@ class QwenDirectLiveAgent:
                 self._stale_observe_count = 0
                 self._no_change_observe_count = 0
                 self._clicked_field = step.text_target
-                # Unrelated pixels can change after launch or typing. Neither
-                # authorizes replay of the same line in a model continuation.
-                if parsed.verb != "open" and (parsed.verb != "type" or step.text_verified):
+                # Unrelated pixels can change after launch or typing, and a small
+                # remote-only pixel change outside the clicked region is enough to
+                # observe a new frame without authorizing replay of the exact same click.
+                if (
+                    parsed.verb != "open"
+                    and (parsed.verb != "type" or step.text_verified)
+                    and (parsed.verb not in ("click", "double") or strong_click_evidence)
+                ):
                     self._unknown_lines.discard(key)
                     if norm_key is not None:
                         self._unknown_norm_keys.discard(norm_key)

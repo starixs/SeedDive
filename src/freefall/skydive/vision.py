@@ -201,7 +201,7 @@ class PixelDiffTracker:
         r1 = min(TILE_GRID_ROWS - 1, max(0, int((yc + 28.0) * TILE_GRID_ROWS / 1000.0)))
         return {r * TILE_GRID_COLS + c for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)}
 
-    def meaningful_change(
+    def classify_change(
         self,
         frames: Sequence[Any],
         *,
@@ -211,11 +211,18 @@ class PixelDiffTracker:
         raw_frame: Any | None = None,
         min_px: int | None = None,
         min_delta: int | None = None,
-    ) -> bool | None:
-        """Judge whether post-action `frames` contain a real UI change.
+    ) -> tuple[bool, bool] | None:
+        """Judge post-action `frames` and separate observation from replay-guard evidence.
 
         Returns `None` when none of `frames` carry `diff_tiles` metadata so
-        callers fall back to legacy JPEG / tile-grid comparison.
+        callers fall back to legacy JPEG / tile-grid comparison. Otherwise
+        returns `(meaningful, strong_evidence)`:
+        - `meaningful`: True when a genuine UI change occurred (including small
+          interior remote updates such as a single Calculator result digit).
+        - `strong_evidence`: True only when the change is strong enough to clear
+          anti-replay guards for the same click (clicked tile mutated, overflow,
+          or a large >= 400 px change), preventing first-time unrelated remote
+          noise from authorizing duplicate clicks.
 
         When `frames` contains multiple incremental post-action frames and
         `raw_frame` is supplied, any hit that could have reverted in a later
@@ -299,6 +306,7 @@ class PixelDiffTracker:
                         return True
             return False
 
+        saw_remote_meaningful = False
         for frame_obj, tiles, overflow in parsed:
             is_latest = frame_obj is latest_frame
             if overflow:
@@ -309,7 +317,7 @@ class PixelDiffTracker:
                     and getattr(raw_frame, "jpeg", None) == getattr(latest_frame, "jpeg", None)
                 ):
                     continue
-                return True
+                return True, True
             for idx, px, delta, sw, sh in tiles:
                 if px < eff_px or delta < eff_delta:
                     continue
@@ -317,7 +325,7 @@ class PixelDiffTracker:
                     if multi_frame and (not is_latest or tile_hits.get(idx, 0) > 1):
                         if not _net_tile_changed(idx):
                             continue
-                    return True
+                    return True, True
                 amb = self._ambient.get(idx)
                 if amb is not None:
                     # Escape hatch: a major real UI change landing on a small
@@ -326,7 +334,7 @@ class PixelDiffTracker:
                         if multi_frame and (not is_latest or tile_hits.get(idx, 0) > 1):
                             if not _net_tile_changed(idx):
                                 continue
-                        return True
+                        return True, True
                     continue
                 if idx in old_ptr_tiles and px < 160 and sw <= 32 and sh <= 32:
                     # Cursor sprite disappearing from its pre-click resting tile.
@@ -334,11 +342,48 @@ class PixelDiffTracker:
                 if sw <= 4 and sh <= 48 and px < 160:
                     # Isolated remote narrow vertical bar (blinking caret elsewhere).
                     continue
+                if (
+                    click_norm is not None
+                    and px < 400
+                    and (idx < TILE_GRID_COLS or idx >= TILE_GRID_TILES - TILE_GRID_COLS)
+                ):
+                    # First-time small change on top/bottom edge strip (menu bar /
+                    # taskbar clock) away from the click point: mirrors legacy
+                    # `interior_only=True` so unlearned corner ticks never confirm
+                    # an unrelated click.
+                    continue
                 if multi_frame and (not is_latest or tile_hits.get(idx, 0) > 1):
                     if not _net_tile_changed(idx):
                         continue
-                return True
-        return False
+                if px >= 400:
+                    return True, True
+                saw_remote_meaningful = True
+        if saw_remote_meaningful:
+            return True, False
+        return False, False
+
+    def meaningful_change(
+        self,
+        frames: Sequence[Any],
+        *,
+        now: float,
+        click_norm: tuple[float, float] | None = None,
+        pointer_before_norm: tuple[float, float] | None = None,
+        raw_frame: Any | None = None,
+        min_px: int | None = None,
+        min_delta: int | None = None,
+    ) -> bool | None:
+        """Judge whether post-action `frames` contain a real UI change."""
+        res = self.classify_change(
+            frames,
+            now=now,
+            click_norm=click_norm,
+            pointer_before_norm=pointer_before_norm,
+            raw_frame=raw_frame,
+            min_px=min_px,
+            min_delta=min_delta,
+        )
+        return None if res is None else res[0]
 
 
 def decode_tile_grid_rgb(encoded: Any) -> bytes | None:

@@ -1283,9 +1283,16 @@ class Session:
                             f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
                             if d["diff_tile_overflow"]:
                                 f.changed = True
-                        if validated_tiles == [] and f.meta.get("diff_tile_overflow") is False:
-                            # Client explicitly confirmed lossless zero change: ignore
-                            # sub-threshold compositor jitter that altered JPEG bytes.
+                        if (
+                            validated_tiles == []
+                            and f.meta.get("diff_tile_overflow") is False
+                            and not (
+                                f.meta.get("tile_diff_ratio", 0.0) > 0.0
+                                or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
+                            )
+                        ):
+                            # Client explicitly confirmed lossless zero change and adjacent
+                            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
                             f.changed = False
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:

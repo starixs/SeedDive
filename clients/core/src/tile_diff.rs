@@ -37,7 +37,11 @@ const MAX_DIFF_TILE_SPAN: u32 = 16_384;
 /// Deterministically sort sparse `diff_tiles` by `(changed_px DESC, max_delta DESC, tile_idx ASC)`
 /// and truncate to `MAX_DIFF_TILES`, returning `true` if more than `MAX_DIFF_TILES` tiles changed.
 pub fn finalize_diff_tiles(raw: &mut Vec<[u32; 5]>) -> bool {
-    raw.sort_unstable_by(|a, b| b[1].cmp(&a[1]).then_with(|| b[2].cmp(&a[2])).then_with(|| a[0].cmp(&b[0])));
+    raw.sort_unstable_by(|a, b| {
+        b[1].cmp(&a[1])
+            .then_with(|| b[2].cmp(&a[2]))
+            .then_with(|| a[0].cmp(&b[0]))
+    });
     let overflow = raw.len() > MAX_DIFF_TILES;
     if overflow {
         raw.truncate(MAX_DIFF_TILES);
