@@ -392,6 +392,9 @@ def failure_note(result, message: str) -> str:
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
 
+# On caller cancellation, give each best-effort local notification its own budget.
+CANCELLED_STOP_NOTICE_S = 0.1
+
 # How long a new start waits for a job whose task already finished: it is
 # only sending its last task list and "Listening" label, which wait while the
 # app's socket drains. Past this the start is refused busy, as before.
@@ -498,7 +501,7 @@ class Session:
         self.mode: ExecutionMode = DEFAULT_MODE
         self.modes: set[ExecutionMode] = {DEFAULT_MODE}
         self._publish_lock = asyncio.Lock()
-        self._published_tasks: dict[int, tuple[str, bool, bool, bool]] = {}
+        self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
         self._last_note_id = 0
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
@@ -1693,6 +1696,15 @@ class Session:
         elif (line := draw.feedback_line(kind, ids, by)) not in self.draw_notes:
             self.draw_notes = (self.draw_notes + [line])[-4:]
 
+    def _task_state(self, t: Task) -> str:
+        if t.id in self.stopped:
+            return "stopped"
+        if t.id == self.current and t.status == "done":
+            # A planner can close its own row to move notes to another task.
+            # Only the end of the session job settles its outcome for clients.
+            return "queued" if self.tasks.active() is not None else "active"
+        return t.status
+
     def _drop_ephemeral_surfaces(self) -> None:
         for sid in [k for k, rec in self.active_surfaces.items() if rec.lifecycle == "ephemeral"]:
             self.active_surfaces.pop(sid, None)
@@ -1837,7 +1849,7 @@ class Session:
         return dict(
             task_id=t.id,
             title=t.title,
-            state="stopped" if t.id in self.stopped else t.status,
+            state=self._task_state(t),
             notes=self.tasks.notes(t.id),
             # "user": typed, spoken or re-activated in the app. The app's
             # memory keeps only these, never a task the model added.
@@ -1867,7 +1879,8 @@ class Session:
         each observation grow with every finished task. `tasks_omitted`
         counts the finished ones left out; freefall_tasks and task_status
         still read them."""
-        visible, omitted = self.tasks.for_observe(finished_kept)
+        running = self.current if self.current not in self.stopped else None
+        visible, omitted = self.tasks.for_observe(finished_kept, running=running)
         return dict(tasks=[self.describe_mcp(t) for t in visible], tasks_omitted=omitted)
 
     async def publish_tasks(self, completed=None, candidate=None):
@@ -1876,7 +1889,7 @@ class Session:
         if completed is not None:
             self._conversation_tasks.pop(completed, None)
         # One connection per session: send each task once, then only when its
-        # state, stopped flag, origin, input need or notes change. Titles never change, and
+        # visible state, origin, input need or notes change. Titles never change, and
         # a new note invalidates its task even when nothing else did.
         async with self._publish_lock:
             for note_id, key in self.tasks.note_targets_since(self._last_note_id):
@@ -1884,9 +1897,9 @@ class Session:
                     self._published_tasks.pop(key, None)
                 self._last_note_id = note_id
             for t in self.tasks.list():
-                stopped = t.id in self.stopped
-                needs_input = t.status == "done" and not stopped and t.id in self.asked
-                version = (t.status, stopped, t.id in self.user_tasks, needs_input)
+                state = self._task_state(t)
+                needs_input = state == "done" and t.id in self.asked
+                version = (state, t.id in self.user_tasks, needs_input)
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
@@ -4293,6 +4306,8 @@ class Session:
                 # Cancel all before waiting so the planner cannot send another
                 # command while the speech recognizer closes, and a Live batch
                 # has let go of the turn before the next request is accepted.
+                live, starts = self.live, self.live_starts
+                deferred_cancel = None
                 waits = []
                 if cancelled:
 
@@ -4323,43 +4338,100 @@ class Session:
                     # its "stopped by the user" reply. A stalled provider socket can
                     # hold that send for tens of seconds: stop waits for it only briefly.
                     waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
-                if waits:
-                    await asyncio.gather(*waits)
-                if self.current:
-                    self._conversation_tasks.pop(self.current, None)
-                    self.stopped.add(self.current)
-                    self.tasks.done(self.current)
-                    self.current = None
-                    self.tasks.requeue_active()  # as at the end of plan()
+                try:
+                    if waits:
+                        # Both waits are bounded. Cancelling this caller must not report
+                        # the task settled while the planner still owns its turn.
+                        started = asyncio.get_running_loop().time()
+                        drain = asyncio.gather(*waits)
+                        try:
+                            await asyncio.shield(drain)
+                        except asyncio.CancelledError as exc:
+                            while not drain.done():
+                                with suppress(asyncio.CancelledError):
+                                    await asyncio.shield(drain)
+                            # Timed-out workers may still own the turn. Never join them again.
+                            if any(not t.done() for t in (*cancelled, *tools)):
+                                raise
+                            deferred_cancel = exc
+                finally:
+                    # _cancelled_job defers to stop() while stopping is set.
+                    # The caller may itself have been cancelled during the drain.
+                    if self.current:
+                        self._conversation_tasks.pop(self.current, None)
+                        self.stopped.add(self.current)
+                        self.tasks.done(self.current)
+                        self.current = None
+                        self.tasks.requeue_active()
                 detached_provider = None
                 if self._detached_voice_job is not None:
                     detached_provider = self._detached_voice_job.provider
                     self._detached_voice_job = None
-                if self.live is not None and getattr(self.live, "audio_paused", False):
-                    detached_provider = self.live.backend.name
-                    await self.live_stop(notify=False)
-            finally:
-                # Never leave the session busy for good, even when the caller is
-                # cancelled while waiting.
-                self.stopping = False
-            if notify:
-                if self.desktop is None and detached_provider is not None and not self._closed and self.live is None:
-                    with suppress(Exception):
-                        await self.emit(
-                            "live.state",
-                            on=False,
-                            audio_on=False,
-                            task_active=False,
-                            provider=detached_provider,
-                        )
-                # A failed task update must not prevent clients from releasing held input.
-                try:
-                    await self.publish_tasks()
-                finally:
-                    if nack_id is None:
-                        await self.label("Paused")
+                if self.live is live and self.live_starts == starts and getattr(live, "audio_paused", False):
+                    detached_provider = live.backend.name
+                    if deferred_cancel is None:
+                        await self.live_stop(notify=False)
                     else:
-                        await self.label("Paused", nack_id=nack_id)
+                        # Stay on the event pump and use only its remaining drain budget.
+                        budget = max(
+                            STOP_CANCEL_WAIT_TIMEOUT_S if cancelled else 0,
+                            LIVE_TOOL_STOP_WAIT_S if tools else 0,
+                        )
+                        # An additional cancellation can interrupt close after detachment.
+                        # The original cancellation is still re-raised after the off notice.
+                        with suppress(Exception, asyncio.CancelledError):
+                            async with asyncio.timeout_at(started + budget):
+                                await self.live_stop(notify=False)
+                if (
+                    notify
+                    and self.desktop is None
+                    and detached_provider is not None
+                    and not self._closed
+                    and self.live is None
+                    and self.live_starts == starts
+                ):
+                    with suppress(Exception):
+                        async with asyncio.timeout(CANCELLED_STOP_NOTICE_S if deferred_cancel else None):
+                            await self.emit(
+                                "live.state",
+                                on=False,
+                                audio_on=False,
+                                task_active=False,
+                                provider=detached_provider,
+                            )
+                if deferred_cancel is not None:
+                    raise deferred_cancel
+            except asyncio.CancelledError:
+                if notify:
+                    await self._publish_stop(nack_id, cancelled=True)
+                raise
+            else:
+                if notify:
+                    await self._publish_stop(nack_id)
+            finally:
+                # A new job must not start before the previous stop's Paused label.
+                self.stopping = False
+
+    async def _publish_stop(self, nack_id, *, cancelled=False):
+        async def send(notify):
+            if not cancelled:
+                await notify()
+                return
+            # A stalled socket must not hold the stop lock or replace CancelledError.
+            with suppress(Exception):
+                async with asyncio.timeout(CANCELLED_STOP_NOTICE_S):
+                    await notify()
+
+        self.held.clear()
+        try:
+            await send(self.publish_tasks)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            # Even if task publication failed, give the client its release signal.
+            pause = partial(self.label, "Paused")
+            await send(pause if nack_id is None else partial(pause, nack_id=nack_id))
 
     def _capture_active(self) -> bool:
         return (

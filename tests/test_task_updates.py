@@ -251,3 +251,98 @@ def test_task_status_rejects_out_of_range_ids_and_accepts_decimal_task_actions()
             assert (await s.call("task_status", id=task.id))["state"] == "done"
 
     asyncio.run(run())
+
+
+def test_cancelled_stop_update_is_not_replaced_by_a_label_disconnect():
+    async def run():
+        async with asyncio.timeout(3), session() as s:
+            s.current = s.tasks.add("First draft", activate=True).id
+            s.held.add("shift")
+            s.status = "Working"
+            sending = asyncio.Event()
+            labels = []
+
+            async def emit(kind, **data):
+                if kind == "task.updated":
+                    sending.set()
+                    await asyncio.Event().wait()
+                elif kind == "computer.label.updated":
+                    labels.append(data["label"])
+                    raise OSError("disconnected")
+
+            with patch.object(s, "emit", emit):
+                stop = asyncio.create_task(s.stop())
+                try:
+                    await sending.wait()
+                    assert s.turn_busy()
+                finally:
+                    stop.cancel()
+                    await asyncio.gather(stop, return_exceptions=True)
+                with pytest.raises(asyncio.CancelledError):
+                    await stop
+            assert labels == ["Paused"]
+            assert not s.held and not s.stopping and s.current is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("followup", ["paused", "resumed", "replaced", "cancel_close"])
+def test_cancelled_live_stop_gets_a_turn_complete_before_the_planner_drains(followup):
+    from freefall.live.base import LiveEvent
+
+    async def run():
+        async with asyncio.timeout(5), session() as s:
+            agent = s.live = LiveAgent(s, FakeLiveBackend(), None, None)
+            row = s.tasks.add("Draft", activate=True)
+            s.current, s.status = row.id, "Working"
+            started, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def planner():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    draining.set()
+                    await release.wait()
+
+            s.job = asyncio.create_task(planner())
+            await started.wait()
+            await agent._on_event(LiveEvent("tool_call", call_id="one", name="task", args={"op": "stop"}))
+            stop = agent._tool_tasks["one"]
+            try:
+                await draining.wait()
+                await s.live_stop(keep_task=True)
+                await agent._on_event(LiveEvent("tool_cancel", args={"ids": ["one"]}))
+                await asyncio.sleep(0)
+                await agent._on_event(LiveEvent("turn_complete"))
+                assert s.turn_busy() and not stop.done()
+                if followup == "cancel_close":
+                    # A second cancellation may land after live_stop has detached the stream.
+                    async def close():
+                        stop.cancel()
+                        await asyncio.sleep(0)
+
+                    agent.backend.close = close
+                elif followup == "resumed":
+                    assert agent.resume_audio(agent.backend.name)
+                elif followup == "replaced":
+                    await s.live_stop(notify=False)
+                    s.live_starts += 1
+                    replacement = s.live = LiveAgent(s, FakeLiveBackend(), None, None)
+                    replacement._awaiting_model = True
+                    assert replacement.pause_audio()
+            finally:
+                release.set()
+                await asyncio.gather(stop, s.job, return_exceptions=True)
+
+            assert stop.cancelled() and not s.turn_busy()
+            assert s.status == "Paused" and s.describe_mcp(s.tasks.get(row.id))["outcome"] == "stopped"
+            states = [c.kwargs["task_active"] for c in s.emit.await_args_list if c.args == ("live.state",)]
+            if followup in ("paused", "cancel_close"):
+                assert states == [True, False] and agent.closed and s.live is None
+            elif followup == "resumed":
+                assert states == [True] and s.live is agent and not agent.closed
+            else:
+                assert states == [True] and s.live is replacement and not replacement.closed
+
+    asyncio.run(run())

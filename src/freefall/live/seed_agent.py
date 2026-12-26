@@ -1176,16 +1176,30 @@ class SeedRealtimeAgent(LiveAgent):
 
         async def cancel_cloud():
             if cancel:
-                try:
-                    async with asyncio.timeout(1):
-                        await self.backend.cancel_response()
-                except Exception:
-                    if self.s.live is self:
-                        await self.s.live_stop(disconnected=True)
+                async with asyncio.timeout(1):
+                    await self.backend.cancel_response()
 
         if self.hosted and self.s.job and not self.s.job.done():
             self.s.job.voice_cause = cause
-        await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
+        # The event pump can hear a late stop after the mic was muted. Closing
+        # from one of its children would cancel the pump while it awaited that
+        # very child. Keep both shutdown paths in the caller, and only run the
+        # two outbound notifications concurrently.
+        notices = asyncio.gather(flush(), cancel_cloud(), return_exceptions=True)
+        try:
+            await self.s.stop()
+        except BaseException:
+            notices.cancel()
+            with suppress(asyncio.CancelledError):
+                await notices
+            raise
+        flushed, remote = await notices
+        if isinstance(remote, Exception) and self.s.live is self:
+            await self.s.live_stop(disconnected=True)
+        if isinstance(flushed, BaseException):
+            raise flushed
+        if isinstance(remote, asyncio.CancelledError):
+            raise remote
 
     def _forget(self):
         self._record("views_reset", count=len(self._views), had_click=self._click is not None)
@@ -1398,6 +1412,9 @@ class SeedRealtimeAgent(LiveAgent):
             await self.s.emit("live.activity", who="agent", active=False, interrupted=True, cancel_actions=False)
             return
         if ev.kind == "transcript_in" and ev.final:
+            # A queued close can lose to accepted speech before response.created.
+            if self._retiring and self.is_running_task():
+                self._retiring = False
             self.probe.turn += 1
             self._record(
                 "speech_completed",
@@ -1431,6 +1448,9 @@ class SeedRealtimeAgent(LiveAgent):
         if ev.kind == "error":
             self._record("error")
         if ev.kind == "response_started":
+            # A new response can win the race with a queued retirement. The
+            # session rechecks for active work, so allow this turn to retire too.
+            self._retiring = False
             if ev.args.get("from_speech"):
                 self._feedback = _ActionFeedback()
             elif self._feedback.pending:
@@ -1500,6 +1520,8 @@ class SeedRealtimeAgent(LiveAgent):
                 inbox.live_request = inbox.route(text)
             if ev.final and is_stop(text):
                 await self.takeover("spoken_stop")
+                if self.closed or self.s.live is not self:
+                    return  # Do not send this transcript after the final live.state.
             elif (
                 not self.hosted
                 and not self._superseded
@@ -1523,6 +1545,10 @@ class SeedRealtimeAgent(LiveAgent):
         await super()._on_event(ev)
         if ev.kind == "turn_complete":
             await self.s.emit("live.activity", who="agent", active=False)
+        elif ev.kind == "interrupted":
+            # A cancelled generation has no turn_complete. Playback-only
+            # interruptions return earlier and keep their pending tool batch.
+            self._maybe_retire_paused()
 
     def _tool_handler(self, name):
         if self.hosted:

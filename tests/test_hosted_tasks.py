@@ -418,7 +418,7 @@ def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
 
 @pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize(
-    "status", ["ready", "local", "direction", "ambiguous", "stale", "pending", "missing_proof", "shortcut"]
+    "status", ["ready", "local", "direction", "ambiguous", "stale", "pending", "missing_proof", "shortcut", "takeover"]
 )
 @pytest.mark.parametrize("scope", ["app", "screen"])
 @pytest.mark.parametrize("raixis_grid", [False, True])
@@ -463,7 +463,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_gri
                 return await visual()
 
             monkeypatch.setattr(SessionBrain, "_early_done", check)
-            actions, queries = [], []
+            actions, queries, completion = [], [], []
 
             def frame_at(at):
                 jpg = BytesIO()
@@ -481,6 +481,9 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_gri
                     queries.append(data)
                     if actions:
                         assert data["directory_token"] == token
+                        if status == "takeover":
+                            s.planning.completion_trace = completion.append
+                            s.planning.interrupt("user input")
                         return dict(
                             directory_status={"pending": "pending", "missing_proof": "missing"}.get(status, "opened"),
                             directory_token=token,
@@ -496,7 +499,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_gri
                         assert data["directory_gesture"] == ("open" if status == "local" else "double")
                     return dict(
                         directory_status="ready"
-                        if status in ("pending", "missing_proof", "shortcut", "local", "direction")
+                        if status in ("pending", "missing_proof", "shortcut", "local", "direction", "takeover")
                         else status,
                         directory_token=token,
                         frame=[1280, 831],
@@ -529,6 +532,11 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_gri
                 assert verbs == ["click", "press"]
                 assert all(cmd["open_folder"] == {"table": token, "n": 1} for cmd in actions)
                 assert updates[-1]["state"] == "done"
+            elif status == "takeover":
+                assert any("status=stopped" in line for line in completion)
+                assert len(actions) == 1 and len(queries) == 2
+                assert updates[-1]["state"] == "stopped"
+                assert not any(k == "say" and "已打开" in d.get("text", "") for k, d in events)
             elif status == "pending":
                 assert len(actions) == 1 and len(queries) == 2
                 assert not any(k == "say" and "已打开" in d.get("text", "") for k, d in events)

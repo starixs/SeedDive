@@ -370,9 +370,11 @@ class SeedRealtimeBackend:
 
     @property
     def active_task(self) -> bool:
-        """True only while a response generation or tool batch/continuation is in flight."""
+        """A final accepted utterance can be waiting for response.created.
+        A partial transcript or an empty ASR turn alone does not keep audio paused.
+        """
         r = self._replies
-        return bool(r.phase is _Phase.ACTIVE or r.batches or r.trigger == "tool")
+        return bool(r.phase is _Phase.ACTIVE or r.batches or r.trigger)
 
     def discard_input_audio(self) -> None:
         self._onset = _SpeechOnset()

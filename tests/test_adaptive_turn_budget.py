@@ -214,6 +214,36 @@ def test_genuine_progress_extends_past_soft_limit_and_finishes():
     assert len(planner.calls) == 6
 
 
+@pytest.mark.parametrize("stop", [False, True])
+def test_deadline_retains_the_budget_of_an_extended_run(monkeypatch, stop):
+    events = []
+
+    def expire(brain, turn):
+        if turn == 1:
+            brain._log = lambda kind, **fields: events.append((kind, fields))
+        if turn == 3:
+            deadline = brain._deadline
+            assert deadline is not None
+            monkeypatch.setattr(brain.clock, "now", lambda: deadline)
+            if stop:
+                brain.killswitch.trigger("manual stop")
+
+    result, _, backend, _ = _run_with_frames(
+        "click 670 475\n",
+        after_action=lambda _b, tick: _jpeg(tick, page=tick),
+        during_plan=expire,
+        max_turns=2,
+        max_turns_hard=6,
+        early_done_threshold=None,
+    )
+    assert result.status == ("stopped" if stop else "timeout")
+    assert result.turns == 3 and _clicks(backend) == result.commands == 2
+    assert sum(kind == "turn_extended" for kind, _ in events) == 1
+    assert (result.base_max_turns, result.extensions) == (2, 1)
+    [done] = [fields for kind, fields in events if kind == "run_done"]
+    assert (done["base_max_turns"], done["extensions"]) == (2, 1)
+
+
 def test_endless_genuine_progress_caps_strictly_at_hard_limit():
     result, planner, backend, _ = _run_with_frames(
         "click 670 475\n",
