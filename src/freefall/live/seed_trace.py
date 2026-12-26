@@ -141,6 +141,8 @@ _SEND_CLAIM = re.compile(
 
 def error_code(error: object) -> str:
     if isinstance(error, str):
+        if error == "skipped:readonly_mode":  # Older Windows clients used this exact spelling.
+            return "readonly_mode"
         if error == "no permission to post events (Accessibility)":
             return "post_permission_denied"
         if error.startswith("could not create ") and error.endswith(" event"):

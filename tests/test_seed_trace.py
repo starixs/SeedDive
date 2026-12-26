@@ -49,6 +49,9 @@ def test_only_desktop_defaults_to_safe_trace(monkeypatch, tmp_path):
 
 
 def test_only_known_fields_and_categories_survive():
+    assert error_code("readonly_mode") == error_code("skipped:readonly_mode") == "readonly_mode"
+    assert error_code("skipped:stale_target") == "other"
+    assert error_code(f"skipped:readonly_mode:{PRIVATE}") == "other"
     assert error_code("no permission to post events (Accessibility)") == "post_permission_denied"
     assert error_code(f"could not create {PRIVATE} event") == "event_creation_failed"
     assert error_code(PRIVATE) == "other"

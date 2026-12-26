@@ -411,6 +411,128 @@ def test_fast_lane_click_never_uses_ai_contaminated_pointer(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("error", "observed", "expected"),
+    [
+        ("skipped:readonly_mode", None, "readonly_mode"),
+        ("readonly_mode", {"via": "none"}, "readonly_mode"),
+        ("stale_context", {"via": "none"}, "stale_context"),
+        ("local_ax_guard_cancelled", {"via": "none"}, "local_ax_guard_cancelled"),
+        ("local_ax_guard_timeout", {"via": "none"}, "local_ax_guard_timeout"),
+        ("stale_context", {"via": "none", "posted": "1"}, "stale_context"),
+    ],
+)
+def test_fast_lane_never_remembers_a_refused_scroll(monkeypatch, error, observed, expected):
+    from unittest.mock import AsyncMock
+
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _AckWS()
+        s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner, s.mode, s.platform = True, "drive", "macos"
+        s.modes.add("drive")
+        s.ring.push(_frame())
+        s.request = AsyncMock(return_value={"ok": False, "error": error, "observed": observed})
+        adapter = _CountingAdapter()
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter)
+        try:
+            await agent.run_text_once("往下滑")
+            s.request.assert_awaited_once()
+            assert not adapter.stream_calls
+            assert agent.stats["last_error"] == expected
+            assert not agent.stats["local_fast_lane_hits"]
+            assert agent._last_fast_lane_scroll is None
+            assert bool(agent._unknown_lines) == (observed != {"via": "none"})
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "key",
+        "refused",
+        "partial",
+        "unknown",
+        "batch",
+        "cancel",
+        "same_tick",
+        "repeat",
+        "age",
+        "expired",
+        "reset",
+        "reply",
+    ],
+)
+def test_repeat_only_uses_the_latest_acknowledged_fast_scroll(monkeypatch, case):
+    from unittest.mock import AsyncMock
+
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _AckWS()
+        s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner, s.mode, s.platform = True, "drive", "macos"
+        s.modes.add("drive")
+        now = 20.0
+        monkeypatch.setattr(s.clock, "now", lambda: now)
+        s.ring.push(_frame(t=now))
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_CountingAdapter())
+        try:
+            await agent.run_text_once("往下滑")
+            first = s.last_scroll
+            assert first is not None
+            if case == "key":
+                await s.live_act(["press tab"])
+            elif case in ("refused", "partial", "unknown"):
+                observed = {"via": "none"} if case == "refused" else {"via": "hid-events", "posted": "1"}
+                reply = {"ok": False, "error": "stale_context", "observed": None if case == "unknown" else observed}
+                with monkeypatch.context() as m:
+                    m.setattr(s, "request", AsyncMock(return_value=reply))
+                    await agent.run_text_once("往上滑")
+                assert bool(agent._unknown_lines) == (case != "refused")
+            elif case == "batch":
+                reply = {"ok": False, "error": "readonly_mode", "observed": {"via": "none"}}
+                with monkeypatch.context() as m:
+                    m.setattr(s, "request", AsyncMock(return_value=reply))
+                    await s.live_act(["scroll 640 400 0 -360", "press tab"])
+                    s.request.assert_awaited_once()
+            elif case == "cancel":
+                agent.cancel_tools()
+            elif case in ("same_tick", "repeat"):
+                if case == "same_tick":
+                    await s.live_act(["scroll 640 400 0 360"])
+                else:
+                    await agent.run_text_once("往下滑")
+                assert s.last_scroll == first and s.last_scroll is not first
+            elif case == "reply":
+                await agent._run_utterance(bytes(640), local_transcript="请简述这个界面")
+            else:
+                now += {"age": 15, "expired": 16, "reset": -1}[case]
+                s.ring.push(_frame(seq=s.ring.seq + 1, t=now))
+            sent = len(ws.messages)
+            await agent.run_text_once("再滑一下")
+            lines = [
+                c["line"]
+                for msg in ws.messages[sent:]
+                if msg.get("type") == "computer.commands"
+                for c in msg["data"]["cmds"]
+            ]
+            expected = case in ("repeat", "age", "reply")
+            assert lines == (["scroll 640 400 0 360"] if expected else [])
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_fast_lane_routes_strictly_through_safety_gate_and_denies_dangerous_commands(monkeypatch):
     """Even matched local fast-lane commands MUST route through SafetyGate (never bypass)."""
     import brain_host

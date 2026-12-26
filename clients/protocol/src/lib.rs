@@ -626,13 +626,11 @@ impl BrainEvent {
                         if let Some(epoch) = batch.epoch {
                             cmd.epoch.get_or_insert(epoch);
                         }
-                        if let Some(ro) = batch.readonly_mode {
-                            cmd.readonly_mode.get_or_insert(ro);
-                        }
-                        if let Some(si) = batch.sensitive_intent {
-                            cmd.sensitive_intent.get_or_insert(si);
-                        }
                     }
+                    // Even guarded commands inherit batch restrictions. A per-command false
+                    // cannot lower a batch true, and a command may add its own restriction.
+                    cmd.readonly_mode = cmd.readonly_mode.max(batch.readonly_mode);
+                    cmd.sensitive_intent = cmd.sensitive_intent.max(batch.sensitive_intent);
                 }
                 BrainEvent::Commands(batch)
             }
@@ -684,6 +682,25 @@ mod tests {
         assert_eq!(platform_of("freefall-test/0.1"), None);
         assert_eq!(platform_of("stardive-windows-evil/0.1"), None);
         assert!(PLATFORMS.contains(&"windows"));
+    }
+
+    #[test]
+    fn batch_policies_can_only_tighten() {
+        use serde_json::json;
+        for batch in [false, true] {
+            let data = json!({"readonly_mode":batch, "sensitive_intent":batch, "cmds":[
+                {"cmd_id":"a", "line":"wait 1", "readonly_mode":!batch, "sensitive_intent":!batch},
+                {"cmd_id":"b", "line":"press left", "mode":"background", "frame_seq":3, "single_window":true},
+            ]});
+            let event = encode(ev::COMMANDS, Some("s"), 1.0, 1, &data);
+            let BrainEvent::Commands(commands) = BrainEvent::parse(&event).unwrap() else {
+                panic!("expected commands");
+            };
+            assert_eq!(commands.cmds[0].readonly_mode, Some(true));
+            assert_eq!(commands.cmds[0].sensitive_intent, Some(true));
+            assert_eq!(commands.cmds[1].readonly_mode == Some(true), batch);
+            assert_eq!(commands.cmds[1].sensitive_intent == Some(true), batch);
+        }
     }
 
     #[test]

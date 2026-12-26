@@ -565,6 +565,34 @@ def test_transcript_keeps_the_release_pointer_across_a_typed_request(monkeypatch
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "error, hint",
+    [
+        ("stale_context", "screen changed"),
+        ("readonly_mode", "read-only"),
+        ("skipped:readonly_mode", "read-only"),
+        ("local_ax_guard_timeout", "timed out"),
+        ("local_ax_guard_cancelled: private detail", "cancelled"),
+    ],
+)
+def test_final_review_stops_without_replanning_or_echoing_details(monkeypatch, error, hint):
+    planner = FakeProvider(script=["click 2 3\npress space\n", "click 4 5\n"])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="test")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ws.send(frame(18, "red"))
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error=error)])
+            failed = await until(ws, "error", code="stopped")
+            assert hint in failed["message"] and "private detail" not in failed["message"]
+            await until(ws, "task.updated", state="stopped")
+            assert len(planner.calls) == 1
+
+    asyncio.run(run())
+
+
 def test_stale_replans(monkeypatch):
     planner = FakeProvider(script=["click 2 3\npress space\n", 'done "new"'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
@@ -584,7 +612,8 @@ def test_stale_replans(monkeypatch):
 
 
 @pytest.mark.parametrize("newer_frame", [False, True])
-def test_stale_instant_click_reports_the_refusal_without_waiting_to_replan(newer_frame):
+@pytest.mark.parametrize("refusal", ["stale_target", "stale_context"])
+def test_stale_instant_click_reports_the_refusal_without_waiting_to_replan(newer_frame, refusal):
     async def run():
         display = dict(id=7, origin=[0, 0], width_pt=128, height_pt=96)
         async with client(capture="screen", displays=[display]) as (ws, s):
@@ -594,7 +623,9 @@ def test_stale_instant_click_reports_the_refusal_without_waiting_to_replan(newer
             assert cmd["line"] == "click 20 20" and cmd["frame_seq"] == 17
             if newer_frame:
                 await ws.send(frame(18, "red"))
-            await ack(ws, cmd, False)  # stale_target
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=False, error=refusal)]
+            )
             error = await until(ws, "error", code="instant")
             assert "screen changed" in error["message"]
             await until(ws, "task.updated", state="stopped")
@@ -861,6 +892,37 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
                 assert name == "step" and step["surface"]["seq"] == sent["frame_seq"] == 18
                 assert step["cmd_id"] == sent["cmd_id"] == "test"
                 assert step["point"] == sent["target"] == {"x": 5, "y": 5, "display": 7}
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["stale_context", "readonly_mode", "local_ax_guard_timeout", "local_ax_guard_cancelled"],
+)
+def test_windows_final_review_keeps_refusal_code_and_expires_stale_approval(monkeypatch, reason):
+    from unittest.mock import Mock
+
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        try:
+            s.platform, s.owner, s.mode, s.cmd_id = "windows", True, "drive", "c_1"
+            s.modes.add("drive")
+            s.desktop = Mock()
+            s.request = AsyncMock(return_value={"ok": False, "error": reason})
+            s.media(frame(17))
+            old = s.ring.newest()
+            old.meta.update(display=7, scale=1, meta_received=True)
+            s.desktop_approval = (s.cmd_id, old)
+            result = await WireSink(s).execute(parse_line("click 5 5"), old)
+            s.request.assert_awaited_once()
+            s.desktop.send.assert_any_call("input_refused", reason=reason)
+            assert result.error == ("approval_stale" if reason == "stale_context" else reason)
+            assert s.desktop_approval is None
         finally:
             await s.close()
 

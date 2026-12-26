@@ -436,8 +436,9 @@ def test_fastbrain_ask_options_and_choice_continuation_preserves_sensitive_inten
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("error", ["stale_target", "stale_context"])
 @pytest.mark.parametrize("case", ["fresh", "frozen", "partial", "contradictory"])
-def test_fastbrain_stale_refusal_requires_zero_delivery_and_a_fresh_frame(monkeypatch, case):
+def test_fastbrain_stale_refusal_requires_zero_delivery_and_a_fresh_frame(monkeypatch, case, error):
     import brain_host
 
     brain_host.as_brain_host(monkeypatch, "macos")
@@ -464,15 +465,19 @@ def test_fastbrain_stale_refusal_requires_zero_delivery_and_a_fresh_frame(monkey
                             observed["posted"] = "1"
                         s.resolve(
                             item["cmd_id"],
-                            {"ok": False, "error": "stale_target", "observed": observed},
+                            {"ok": False, "error": error, "observed": observed},
                         )
                         if case == "frozen":
                             continue
                     else:
-                        s.resolve(item["cmd_id"], {"ok": True, "at": 20.5, "observed": {"via": "hid-events"}})
+                        s.resolve(item["cmd_id"], {"ok": True, "at": 22.5, "observed": {"via": "hid-events"}})
+                    # Supply complete, ordered client evidence before the server resumes.
+                    # Frame 2 precedes the successful input. Only frame 3 can confirm it.
                     seq = s.ring.seq + 1
                     img = _jpeg(1280, 800, color=((seq * 47) % 255, 60, 90))
-                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, 20.0 + seq, seq) + img)
+                    s.media(HEADER.pack(1, 20.0 + seq, seq) + img)
+                    meta = {"seq": seq, "captured": 20.0 + seq}
+                    await s.receive(json.dumps({"type": "media.frame.meta", "data": meta}))
 
     async def run():
         holder: list[Session | None] = [None]
@@ -482,7 +487,9 @@ def test_fastbrain_stale_refusal_requires_zero_delivery_and_a_fresh_frame(monkey
         s.modes.add("drive")
         s.platform = "macos"
         adapter = _StubAdapter(["click 500 500\n", "click 500 500\n", "done 已点击\n"])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=4, stream_dsl_deltas=False, heartbeat_s=0.1)
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=adapter, max_steps=2, max_observe_steps=1, stream_dsl_deltas=False, heartbeat_s=0.1
+        )
         await agent.start()
         try:
             s.media(HEADER.pack(1, 10.0, 1) + _jpeg(1280, 800))
@@ -491,6 +498,7 @@ def test_fastbrain_stale_refusal_requires_zero_delivery_and_a_fresh_frame(monkey
             await agent.close()
 
         cmds = [m for m in ws.messages if m.get("type") == "computer.commands"]
+        assert agent.stats["observe_steps"] == int(case == "fresh")
         if case != "fresh":
             assert len(cmds) == 1
             assert ("click 640 400" in agent._unknown_lines) == (case != "frozen")

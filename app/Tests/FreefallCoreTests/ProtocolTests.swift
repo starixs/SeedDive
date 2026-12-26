@@ -18,6 +18,20 @@ import Testing
         #expect(p.mode == "background")
     }
 
+    @Test func sessionCreateNamesTheMacKeyboardAndPreservesOlderPayloads() throws {
+        for mode in [InputMode.drive, .background] {
+            let create = SessionCreate(displays: [], mode: mode, inputBackend: "recording")
+            let env = Envelope(type: EventType.sessionCreate, ts: 0, data: try JSONValue.from(create))
+            let data = try Envelope.decode(env.encoded()).data
+            #expect(data["platform"] == .string("macos"))
+            #expect(data["client"] == .string(StarDive.clientName))
+        }
+
+        let old = #"{"client":"StarDive.app/0.0","displays":[],"modes":["drive"],"mode":"drive","input_backend":"recording"}"#
+        let decoded = try JSONDecoder().decode(SessionCreate.self, from: Data(old.utf8))
+        #expect(try JSONValue.from(decoded)["platform"] == nil)
+    }
+
     @Test func decodeBrainCommands() throws {
         let text = """
         {"type":"computer.commands","id":"evt_1","session":"s_1","ts":12.5,

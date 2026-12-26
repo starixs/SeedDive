@@ -1473,6 +1473,26 @@ fn foreground_readback_binds_latest_activation_and_never_returns_controls() {
     check(&mut c, &mut brain, "c1", "unknown");
 }
 
+#[test]
+fn a_stop_during_foreground_readback_keeps_the_result_local() {
+    let (mut c, mut brain, _) = off_target_session("stardive-windows/fixture", Mode::Drive, "off_target_window");
+    c.cfg.owner_token = Some("test".into());
+    c.cfg.scope = CaptureScope::FullScreen { display: 1 };
+    let open = json!([{"cmd_id":"c1","line":"open \"FixtureApp\"","frame_seq":1,"mode":"drive"}]);
+    assert_eq!(command(&mut brain, &mut c, open)[0]["ok"], true);
+
+    // No stop at query entry. Both presses are waiting by the time the window check returns.
+    c.set_user_monitor(monitor(vec![vec![], vec![esc(1.0), esc(1.1)]]));
+    brain.say("ax.query", json!({"query_id":"q1", "open_cmd_id":"c1"}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope":"escape", "cmd_ids":[], "released":[]})
+    );
+    assert!(c.stopped());
+    assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
+}
+
 fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (mut backends, h) = fakes::backends(Some(APP));
@@ -1885,13 +1905,40 @@ fn readonly_mode_refuses_mutating_and_move_commands_but_allows_noop() {
         ]),
     );
     assert_eq!(r[0]["ok"], false);
-    assert_eq!(r[0]["error"], "skipped:readonly_mode");
+    assert_eq!(r[0]["error"], "readonly_mode");
     assert_eq!(r[1]["ok"], false);
-    assert_eq!(r[1]["error"], "skipped:readonly_mode");
+    assert_eq!(r[1]["error"], "readonly_mode");
     assert_eq!(r[2]["ok"], false);
-    assert_eq!(r[2]["error"], "skipped:readonly_mode");
+    assert_eq!(r[2]["error"], "readonly_mode");
     assert_eq!(r[3]["ok"], true);
     assert!(h.posted.borrow().is_empty(), "readonly_mode must never post input");
+}
+
+#[test]
+fn readonly_batch_cannot_be_relaxed_by_a_command() {
+    let (mut c, mut brain, h) = drive_session();
+    brain.say(
+        ev::COMMANDS,
+        json!({"readonly_mode": true, "cmds": [
+            {"cmd_id":"a", "line":"click 100 100", "frame_seq":1, "mode":"drive", "readonly_mode":false},
+            cmd("b", "move 120 120"),
+            cmd("c", "wait 0")
+        ]}),
+    );
+    c.pump(T).unwrap();
+    let reply = brain.expect(ev::COMMAND_RESULTS);
+    let results = &reply["results"];
+    for i in [0, 1] {
+        assert_eq!(results[i]["ok"], false);
+        assert_eq!(results[i]["error"], "readonly_mode");
+    }
+    assert_eq!(results[2]["ok"], true);
+    assert!(h.posted.borrow().is_empty());
+
+    // Apply the restriction to this batch only.
+    let next = command(&mut brain, &mut c, json!([cmd("d", "click 100 100")]));
+    assert_eq!(next[0]["ok"], true);
+    assert!(!h.posted.borrow().is_empty());
 }
 
 #[test]

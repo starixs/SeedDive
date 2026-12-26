@@ -360,6 +360,11 @@ def test_timing_opt_in_and_no_untrusted_strings(monkeypatch, capsys):
     mark("secret")
     line = capsys.readouterr().out
     assert line.startswith("SDUI ") and "secret" not in line
+    for code in ("stale_context", "readonly_mode", "local_ax_guard_timeout", "local_ax_guard_cancelled"):
+        mark("command_result", reason=code)
+        assert json.loads(capsys.readouterr().out.removeprefix("SDUI "))["reason"] == code
+    mark("command_result", reason="local_ax_guard_cancelled: secret")
+    assert json.loads(capsys.readouterr().out.removeprefix("SDUI "))["reason"] == "other"
 
 
 def test_responses_classifies_audio_and_records_only_once_per_stage(monkeypatch, capsys):
