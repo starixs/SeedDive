@@ -27,6 +27,22 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 #[derive(Default)]
 struct Running(Mutex<Option<ChildStdin>>);
 
+// Covers island-side microphone acquisition before a native session starts.
+// Like the session host, this flag lives for one application process only.
+#[derive(Default)]
+struct IslandActivity(AtomicBool);
+
+#[tauri::command]
+fn island_activity(app: AppHandle, window: WebviewWindow, active: Option<bool>) -> Result<bool, String> {
+    let activity = app.state::<IslandActivity>();
+    match (window.label(), active) {
+        ("island", Some(value)) => activity.0.store(value, Ordering::Release),
+        ("main", None) => {}
+        _ => return Err("拒绝请求".into()),
+    }
+    Ok(activity.0.load(Ordering::Acquire) || app.state::<session_host::SessionHost>().is_busy())
+}
+
 #[derive(Default)]
 struct ActiveChild(Mutex<Option<u32>>);
 
@@ -717,6 +733,9 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                         Some("journal") => {
                             journal::append(&journal_id, msg["row"].clone());
                         }
+                        Some("voice_model_progress") if op == "voice_profile" => {
+                            let _ = app.emit_to("main", "voice-model-progress", &msg);
+                        }
                         Some("asr_progress") if op == "asr_model" => {
                             let _ = app.emit_to("main", "asr-progress", &msg);
                         }
@@ -797,13 +816,12 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     result
 }
 
-// The standard build uses the Mac default. Only an explicitly opted-in
-// local build starts with the switch off. Runtime environment cannot flip it.
 #[tauri::command]
 fn journal_enabled() -> bool {
     journal::ROOT.is_some()
 }
 
+// Only a build-time opt-in enables the default. Saved user preferences take precedence.
 #[tauri::command]
 fn confirmation_default() -> bool {
     option_env!("STARDIVE_REQUIRE_CONFIRMATIONS") == Some("1")
@@ -1231,6 +1249,7 @@ fn main() {
     }
     let app = tauri::Builder::default()
         .manage(Running::default())
+        .manage(IslandActivity::default())
         .manage(ActiveChild::default())
         .manage(ChildJobState(child_job))
         .manage(brain_manager)
@@ -1264,6 +1283,7 @@ fn main() {
             island::island_focus,
             confirmation_default,
             official_build,
+            island_activity,
             launch_at_login,
             open_external,
             install_update,

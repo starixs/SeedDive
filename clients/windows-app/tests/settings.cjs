@@ -16,6 +16,10 @@ const assets=path.resolve(__dirname,"../ui");
   });
   await page.addInitScript(()=>{
     window.calls=[];
+    window.owner=JSON.parse(sessionStorage.getItem("ownerFixture")||"null");
+    window.micRequests=0;
+    if(sessionStorage.loggedOut)window.account={signed:false};
+    navigator.mediaDevices.getUserMedia=async()=>{window.micRequests++;throw Error("offline");};
     navigator.mediaDevices.enumerateDevices=async()=>[
       {kind:"audioinput",deviceId:"test-a",label:"样例麦克风"},
       {kind:"audiooutput",deviceId:"test-b",label:"音箱"}
@@ -28,8 +32,11 @@ const assets=path.resolve(__dirname,"../ui");
         {voiceURI:"two",name:"本机声音 B",lang:"zh-CN",localService:true}],
       speak:line=>samples.push([line.voice.voiceURI,line.rate]),cancel:()=>samples.push("cancel")
     })});
-    window.__TAURI__={event:{listen(){}},core:{invoke:async(name,args={})=>{
+    window.modelReady=!!sessionStorage.testModelInstalled;
+    window.prepares=0;
+    window.__TAURI__={event:{listen(name,fn){if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
+      if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="confirmation_default")return false;
       if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
@@ -58,15 +65,21 @@ const assets=path.resolve(__dirname,"../ui");
       }
       if(req.op==="voice_profile"){
         const state=window.owner??={enrolled:false,enabled:false,broken:false,migrated:false};
+        if(req.action==="prepare"){
+          ++window.prepares;
+          sessionStorage.prepareCount=String(Number(sessionStorage.prepareCount||0)+1);
+          await new Promise((resolve,reject)=>{window.finishModel=resolve;window.failModel=reject;});
+          window.modelReady=true;sessionStorage.testModelInstalled="1";
+        }
         if(req.action==="enroll"){
           if(atob(req.pcm).length!==480000)throw Error("wrong enrollment length");
           state.enrolled=true;
-          state.migrated=false;
+          state.migrated=state.broken=false;
           if(req.enabled===true)state.enabled=true;
         }
         if(req.action==="delete")state.enrolled=state.enabled=state.migrated=false;
         if(req.action==="toggle")state.enabled=req.enabled;
-        return {...state};
+        return {...state,modelReady:window.modelReady};
       }
       if(req.op==="memory"){
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
@@ -88,20 +101,116 @@ const assets=path.resolve(__dirname,"../ui");
       }
       if(req.op==="logout")return window.account={signed:false};
       if(req.op==="login")return window.account={signed:true,name:"示例账号",credits:0,debt:0};
-      if(req.op==="screens"||req.op==="apps")return [{key:"one",label:"样例"}];
-      if(req.op==="version_info")return window.versionInfo||{version:"0.0.12",bundled_version:"0.0.12",patch_version:null,patch_healthy:false};
-      if(req.op==="update_check")return {status:"available",kind:"brain_patch",current:"0.0.12",version:"0.0.12.1",size:1048576};
+      if(req.op==="apps")return window.apps||[{key:"one",label:"记事本"}];
+      if(req.op==="screens")return [{key:"one",label:"显示器 1"}];
+      if(req.op==="version_info")return window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
+      if(req.op==="update_check")return {status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
       if(req.op==="update_apply"){
-        window.versionInfo={version:"0.0.12.1",bundled_version:"0.0.12",patch_version:"0.0.12.1",patch_healthy:false};
-        return {status:"applied",version:"0.0.12.1",current:"0.0.12",files:42};
+        window.versionInfo={version:"0.0.25.1",bundled_version:"0.0.25",patch_version:"0.0.25.1",patch_healthy:false};
+        return {status:"applied",version:"0.0.25.1",current:"0.0.25",files:42};
       }
+      if(req.op==="history")return {items:[
+        {id:"a",title:"整理今天的会议纪要",status:"done",mode:"drive",scope:"记事本",startedAt:Date.now(),durationMs:8600,result:"已整理出三项待办，并按截止日期排序。",provider:"raixis"},
+        {id:"b",title:"查找上周的项目周报",status:"stopped",mode:"background",scope:"文件资源管理器",startedAt:Date.now()-120000,result:"已停止",provider:"raixis"}
+      ]};
       if(req.op==="feedback_qr")return window.feedbackQrResp||{ok:true,source:"remote",dataUrl:""};
       throw new Error("unexpected command: "+req.op);
     }}};
   });
+  page.setDefaultTimeout(6000);
   const snap=name=>page.screenshot({path:path.join(evidence,name+".png")});
   await page.goto("https://settings.invalid/index.html");
+  await page.waitForSelector("#onboardingModal[open]");
+  assert.equal(await page.textContent("#obHeading"),"登录锐识账号");
+  assert.equal(await page.locator("#sourceModels,#connectionMode,#customProviderArea,#providerKey,[data-provider]").count(),0);
+  assert.equal(await page.isVisible("#raixisPanel"),true);
+  assert.doesNotMatch(await page.innerText("#onboardingModal"),/模型与接入方式|自有密钥|Ollama|OpenAI/);
+  await page.click("#logout");
+  assert.equal(await page.isVisible("#obNext"),false);
+  assert.match(await page.innerText("#accountHighlights"),/看屏理解/);
+  assert.match(await page.innerText("#obKeys"),/左 Shift \+ Z/);
+  await snap("setup-login");
+  await page.click("#login");
+  await page.waitForSelector("#voiceWizardModal[open]");
+  // A fresh status lookup should detect missing files without opening the microphone.
+  assert.equal(await page.textContent("#vwHeading"),"录制个人声纹");
+  assert.equal(await page.evaluate(()=>micRequests),0);
+  assert.equal(await page.textContent("#vwStart"),"下载模型");
+  assert.equal(await page.evaluate(()=>prepares),0);
+  await snap("voice-model-needed");
+  await page.click("#vwStart");
+  await page.waitForFunction(()=>window.prepares===1);
+  assert.equal(await page.isVisible("#vwCancel"),false);
+  assert.equal(await page.textContent("#vwPercent"),"0%");
+  assert.equal(await page.isVisible("#vwDownload"),true);
+  await snap("voice-model-start");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.isVisible("#voiceWizardModal[open]"),true);
+  assert.equal(await page.isVisible("#obSharing"),false);
+  assert.equal(await page.isDisabled("#vwStart"),true);
+  await page.evaluate(()=>modelProgress({payload:{received:44040192,total:71441527,speaker:true}}));
+  assert.equal(await page.textContent("#vwPercent"),"61%");
+  assert.match(await page.textContent("#vwBytes"),/42.0 MB .*68.1 MB/);
+  assert.equal(await page.isVisible(".obScriptCard"),true);
+  for(const [width,height] of [[900,650],[750,550]]){
+    await page.setViewportSize({width,height});
+    const bar=await page.locator("#vwFoot #vwDownload").boundingBox();
+    const note=await page.locator("#vwModelTitle").boundingBox();
+    const btn=await page.locator("#vwStart").boundingBox();
+    assert.ok(bar.y>=note.y+note.height&&Math.abs(bar.x-note.x)<1);
+    assert.ok(bar.x+bar.width<btn.x&&bar.y+bar.height<=height);
+    assert.equal(await page.locator("#vwFoot").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+    await snap(width===900?"voice-model-progress":"voice-model-compact");
+  }
+  await page.setViewportSize({width:900,height:650});
+  await page.evaluate(()=>failModel("下载失败，请检查网络后重试。"));
+  await page.waitForSelector("#voiceWizardModal[data-stage=downloadError]");
+  assert.equal(await page.isVisible("#vwCancel"),true);
+  await snap("voice-model-error");
+  await page.click("#vwStart");
+  await page.waitForFunction(()=>window.prepares===2);
+  await page.evaluate(()=>modelProgress({payload:{received:71441527,total:71441527,speaker:true}}));
+  assert.match(await page.textContent("#vwModelTitle"),/校验/);
+  assert.equal(await page.isVisible("#vwCancel"),false);
+  assert.equal(await page.textContent("#vwStart"),"校验中…");
+  await page.evaluate(()=>finishModel());
+  await page.waitForSelector("#voiceWizardModal[data-stage=ready]");
+  assert.equal(await page.evaluate(()=>micRequests),0);
+  assert.equal(await page.isVisible("#vwModel"),false);
+  assert.equal(await page.isVisible(".modelReady"),true);
+  assert.equal(await page.isVisible("#vwCancel"),true);
+  assert.match(await page.textContent("#vwStart"),/开始录制/);
+  await snap("voice-welcome");
+  await page.click("#vwCancel");
+  assert.equal(await page.evaluate(()=>micRequests),0);
+  await page.waitForSelector("#obNext:enabled");
+  await page.evaluate(()=>window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true});
+
+  await page.waitForSelector("#obNext:enabled");
+  assert.equal(await page.inputValue("#obTarget"),"pointer");
+  assert.equal(await page.textContent("#obPermissionStep"),"3权限");
+  await snap("setup-permissions");
+  await page.click("#obScopes button:last-child");
+  assert.equal(await page.isDisabled("#obNext"),true);
+  await page.selectOption("#obTarget","one");
+  await page.setViewportSize({width:750,height:550});
+  await page.emulateMedia({colorScheme:"dark"});
+  await snap("setup-app-dark");
+  assert.equal(await page.evaluate(()=>document.querySelector("#obBody").scrollWidth<=document.querySelector("#obBody").clientWidth),true);
+  await page.emulateMedia({colorScheme:"light"});
+  await page.setViewportSize({width:900,height:650});
+  await page.keyboard.press("Escape");
+  assert.equal(await page.isVisible("#obModel"),true);
+  await page.click("#obNext");
+  await page.click("#vwCancel");
+  await page.waitForSelector("#obNext:enabled");
+  assert.equal(await page.inputValue("#obTarget"),"one");
+  await page.click("#obClose");
+  assert.equal(await page.evaluate(()=>localStorage.prefs),undefined);
+  await page.reload();
   await page.waitForSelector("#modes button");
+  assert.equal(await page.isVisible("#onboardingModal"),false);
+  await snap("general");
   assert.deepEqual(await page.evaluate(()=>calls.filter(x=>x==="whoami")),["whoami"]);
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
   assert.match(await page.innerText("#modelSummary"),/星图锐识/);
@@ -150,6 +259,15 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.locator("#micDevice option").count(),2);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"test-a");
   await page.selectOption("#micDevice","");
+  assert.equal(await page.isVisible("#speechService"),false);
+  assert.deepEqual(await page.locator("#speech option").evaluateAll(els=>els.map(e=>e.value)),["raixis"]);
+  await snap("voice-official");
+  // A prior choice of on-device transcription must survive the upgrade.
+  await page.evaluate(()=>localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),speech:"local"}));
+  await page.reload();
+  await page.click('[data-page="1"]');
+  await page.click("#tabs button:last-child");
+  assert.equal(await page.inputValue("#speech"),"local");
   const speechOptions=await page.locator("#speech option").evaluateAll(els=>els.map(e=>e.value));
   assert.deepEqual(speechOptions,["local","whisper-local","raixis"]);
   await page.selectOption("#speech","whisper-local");
@@ -208,9 +326,9 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.isVisible("#personalVoice"),true);
   assert.equal(await page.locator("#speakerSetup").count(),0);
   await page.selectOption("#speaker","saved");
-  await page.waitForSelector("#voiceWizardModal:not([hidden])");
+  await page.waitForSelector("#voiceWizardModal[open]");
   await page.click("#vwCancel");
-  assert.equal(await page.inputValue("#speaker"),"off");
+  assert.equal(await page.inputValue("#speaker"),"session");
   assert.equal(await page.locator("#gatewaySpeak").count(),0);
   assert.equal(await page.locator("#realtime").count(),0);
   assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
@@ -248,7 +366,7 @@ const assets=path.resolve(__dirname,"../ui");
   await page.selectOption("#speechMode","single");
   assert.equal(await page.isVisible("#personalVoice"),true);
   await page.click("#voiceRecord");
-  await page.waitForSelector("#voiceWizardModal:not([hidden])");
+  await page.waitForSelector("#voiceWizardModal[open]");
   await page.click("#vwStart");
   await page.click("#vwCancel");
   assert.equal(await page.evaluate(()=>owner.enrolled),false);
@@ -256,12 +374,40 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.isChecked("#ownerOnly"),false);
   await page.click("#voiceRecord");
   await page.click("#vwStart");
+  await page.waitForFunction(()=>document.querySelector(".obScriptLine:nth-child(2)").classList.contains("active"));
+  await snap("voice-recording");
   await page.evaluate(()=>capture.stop());
   await page.waitForFunction(()=>owner.enrolled&&owner.enabled);
+  await snap("voice-complete");
   await page.click("#vwStart");
   assert.equal(await page.isChecked("#ownerOnly"),true);
   assert.equal(await page.inputValue("#speaker"),"saved");
+  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),2,"no new download after the initial failure and retry");
   await snap("voice-profile");
+  await page.click("#voiceRecord");
+  await page.click("#vwCancel");
+  assert.equal(await page.evaluate(()=>owner.enabled),true);
+  await page.click('[data-page="3"]');
+  await page.click("#openOnboarding");
+  await page.click("#obNext");
+  assert.equal(await page.textContent("#obHeading"),"权限与共享范围");
+  assert.doesNotMatch(await page.innerText("#obBody"),/声纹/);
+  await page.click("#obScopes button:last-child");
+  await page.selectOption("#obTarget","one");
+  await page.click("#obNext");
+  assert.equal(await page.evaluate(()=>owner.enabled),true);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speaker),"saved");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).target),"one");
+  await page.evaluate(()=>window.apps=[]);
+  await page.click('[data-page="0"]');
+  await page.click("#showPermissions");
+  await page.waitForFunction(()=>document.querySelector("#obScopeNote").textContent.includes("失效"));
+  assert.equal(await page.isDisabled("#obNext"),true);
+  await page.click("#obScopes button:first-child");
+  await page.selectOption("#obTarget","pointer");
+  await page.click("#obNext");
+  await page.click('[data-page="1"]');
+  await page.click("#tabs button:last-child");
   await page.click("#voiceDelete");
   await page.click("#voiceCancel");
   assert.equal(await page.evaluate(()=>owner.enabled),true);
@@ -269,18 +415,6 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#voiceDelete");
   await page.waitForFunction(()=>!owner.enrolled);
   assert.equal(await page.inputValue("#speaker"),"off");
-  // 3-step onboarding modal: Step 1 -> Step 2 (voiceprint prompt -> skip/close) -> Step 3
-  await page.click('[data-page="3"]');
-  await page.click("#openOnboarding");
-  await page.waitForSelector("#onboardingModal:not([hidden])");
-  assert.match(await page.innerText("#obStepTag"),/第 1 步 \/ 共 3 步/);
-  await page.click("#obNext");
-  assert.match(await page.innerText("#obStepTag"),/第 2 步 \/ 共 3 步/);
-  await page.click("#obClose");
-  assert.equal(await page.inputValue("#speaker"),"off");
-  assert.match(await page.innerText("#obStepTag"),/第 3 步 \/ 共 3 步/);
-  await page.click("#obNext");
-  assert.equal(await page.isVisible("#onboardingModal"),false);
   // Legacy prefs (ark / deepseek / seed) auto-migrate cleanly to raixis / raixis-live on reload.
   await page.evaluate(()=>{
     localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),provider:"ark",speech:"seed"});
@@ -343,7 +477,7 @@ const assets=path.resolve(__dirname,"../ui");
     localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),voiceShortcut:"Ctrl+Win+D"});
   });
   await page.reload();
-  await page.click('[data-jump="1"]');
+  await page.click("#voiceShortcutSummary");
   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
   assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
   await page.setViewportSize({width:750,height:550});
@@ -405,7 +539,7 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('[data-page="0"]');
   assert.equal(await page.inputValue("#memoryText"),"");
   await page.click('[data-page="3"]');
-  assert.equal(await page.textContent("#appVersion"),"0.0.12");
+  assert.equal(await page.textContent("#appVersion"),"0.0.25");
   assert.equal(await page.isVisible("#openWeChatQr"),true);
   assert.equal(await page.isVisible("#officialFeedbackCard"),true);
   assert.equal(await page.isVisible("#ossFeedbackCard"),false);
@@ -423,12 +557,35 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#checkUpdate");
   assert.equal(await page.isVisible("#applyUpdate"),true);
   await page.click("#applyUpdate");
-  assert.equal(await page.textContent("#appVersion"),"0.0.12.1（热更新）");
+  assert.equal(await page.textContent("#appVersion"),"0.0.25.1（热更新）");
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");
   await page.evaluate(()=>localStorage.edition="opensource");
   await page.reload();
+  await page.waitForSelector("#onboardingModal[open]");
+  assert.equal(await page.textContent("#obHeading"),"模型与接入方式");
+  assert.equal(await page.isVisible("#ollamaPanel"),true);
+  await page.setViewportSize({width:900,height:650});
+  await snap("setup-oss");
+  await page.fill("#ollamaBaseUrl","invalid");
+  await page.press("#ollamaBaseUrl","Tab");
+  assert.equal(await page.isDisabled("#obNext"),true);
+  await page.fill("#ollamaBaseUrl","https://model.example.org/v1?token=synthetic");
+  await page.press("#ollamaBaseUrl","Tab");
+  await page.click("#obNext");
+  assert.match(await page.innerText("#obDisclosure"),/model\.example\.org/);
+  assert.doesNotMatch(await page.innerText("#obDisclosure"),/synthetic/);
+  await page.click("#obBack");
+  await page.fill("#ollamaBaseUrl","");
+  await page.press("#ollamaBaseUrl","Tab");
+  await page.click('[data-provider="ark"]');
+  assert.equal(await page.isDisabled("#obNext"),true);
+  await page.click('[data-provider="ollama"]');
+  await page.click("#obNext");
+  await page.waitForSelector("#obNext:enabled");
+  assert.match(await page.innerText("#obDisclosure"),/本机 Ollama/);
+  await page.click("#obNext");
   await page.click('[data-jump="2"]');
   const modeLabels=await page.locator("#connectionMode button").allTextContents();
   assert.match(modeLabels[0],/自有密钥/);
@@ -498,5 +655,119 @@ const assets=path.resolve(__dirname,"../ui");
   await snap("source-about-feedback");
   assert.deepEqual(errors,[]);
   console.log("PASS source build local model, direct keys, disclosure, settings separation and optional account");
+  // Reinstall on the same PC: old device template and stale island state.
+  await page.evaluate(()=>{
+    localStorage.clear();
+    localStorage.state="处理中";
+    sessionStorage.ownerFixture=JSON.stringify({enrolled:false,enabled:false,broken:false,migrated:true});
+    sessionStorage.loggedOut="1";
+  });
+  await page.reload();
+  await page.waitForSelector("#login:enabled");
+  await page.waitForSelector("#voiceRecord:enabled",{state:"attached"});
+  assert.equal(await page.isVisible("#voiceWizardModal"),false,"legacy file must not interrupt first login");
+  await page.click("#login");
+  await page.waitForSelector("#voiceWizardModal[open]");
+  assert.equal(await page.textContent("#vwHeading"),"录制个人声纹");
+  assert.match(await page.textContent("#vwIntro"),/替换/);
+  assert.equal(await page.isVisible("#vwSteps"),true);
+  assert.equal(await page.evaluate(()=>micRequests),0);
+  assert.equal(await page.evaluate(()=>prepares),0);
+  assert.equal(await page.isVisible("#vwModel"),false);
+  assert.match(await page.textContent("#vwStart"),/开始录制/);
+  await snap("voice-first-existing");
+  await page.evaluate(()=>window.islandActive=true);
+  await page.click("#vwStart");
+  await page.waitForSelector("#voiceWizardModal[data-stage=busy]");
+  assert.equal(await page.evaluate(()=>micRequests),0);
+  assert.doesNotMatch(await page.innerText("#vwBody"),/录制未完成/);
+  await page.evaluate(()=>{
+    window.islandActive=false;
+    navigator.mediaDevices.getUserMedia=async()=>{++micRequests;return {getTracks:()=>[{stop(){}}]};};
+    window.MediaRecorder=class{
+      start(){this.state="recording";}
+      stop(){this.state="inactive";queueMicrotask(()=>this.onstop());}
+    };
+  });
+  await page.click("#vwStart");
+  await page.waitForSelector("#voiceWizardModal[data-stage=recording]");
+  assert.equal(await page.evaluate(()=>micRequests),1);
+  await snap("voice-first-recording");
+  await page.click("#vwCancel");
+  await page.waitForSelector("#obSharing");
+  assert.equal(await page.evaluate(()=>owner.migrated&&!owner.enrolled),true);
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("loggedOut");
+    sessionStorage.removeItem("ownerFixture");
+    localStorage.prefs=JSON.stringify({provider:"raixis",speaker:"saved"});
+  });
+  await page.reload();
+  await page.waitForSelector("#voiceRecord:enabled",{state:"attached"});
+  assert.equal(await page.isVisible("#voiceWizardModal"),false,"preference alone is not an old template");
+  assert.equal(await page.isVisible("#voiceWarning"),false);
+  console.log("PASS first login with legacy template, stale busy flag, active call, retry and missing template");
+  await page.evaluate(()=>{
+    localStorage.removeItem("edition");
+    localStorage.prefs=JSON.stringify({provider:"raixis",speaker:"saved",speech:"raixis-live"});
+    sessionStorage.ownerFixture=JSON.stringify({enrolled:false,enabled:false,broken:false,migrated:true});
+  });
+  await page.reload();
+  await page.waitForSelector("#voiceWizardModal[open]");
+  assert.match(await page.textContent("#vwHeading"),/当前声纹不可用，请重新录制/);
+  await snap("voice-upgrade");
+  await page.click("#vwCancel");
+  assert.equal(await page.evaluate(()=>micRequests),0);
+  assert.equal(await page.isVisible("#voiceWarning"),true);
+  await snap("voice-reminder");
+  await page.click("#repairVoice");
+  await page.click("#vwStart");
+  await page.waitForSelector("#voiceWizardModal[data-stage=error]");
+  await snap("voice-failed");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speaker),"saved");
+  await page.evaluate(()=>sessionStorage.ownerFixture=JSON.stringify({enrolled:false,enabled:false,broken:true,migrated:false}));
+  await page.reload();
+  await page.waitForSelector("#voiceWizardModal[open]");
+  await page.evaluate(()=>{
+    navigator.mediaDevices.getUserMedia=async()=>({getTracks:()=>[{stop(){}}]});
+    window.MediaRecorder=class{
+      start(){this.state="recording";window.take=this;}
+      stop(){this.state="inactive";queueMicrotask(()=>this.onstop());}
+    };
+    window.OfflineAudioContext=class{async decodeAudioData(){return {getChannelData:()=>new Float32Array(240000)};}};
+  });
+  await page.click("#vwStart");
+  await page.waitForFunction(()=>!!window.take);
+  await page.evaluate(()=>take.stop());
+  await page.waitForSelector("#voiceWizardModal[data-stage=done]");
+  await page.click("#vwStart");
+  assert.equal(await page.isVisible("#voiceWarning"),false);
+  await page.evaluate(()=>sessionStorage.ownerFixture=JSON.stringify(owner));
+  await page.reload();
+  await page.waitForSelector("#voiceRecord:enabled",{state:"attached"});
+  assert.equal(await page.isVisible("#voiceWizardModal"),false);
+  assert.equal(await page.isVisible("#voiceWarning"),false);
+  assert.deepEqual(errors,[]);
+  console.log("PASS first-login opt-in, migration, broken profiles, skip, retry, replacement and valid profile");
+  await page.evaluate(()=>{window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true,qwenRealtime:true};});
+  await page.click('[data-page="1"]');
+  await page.click("#whoami");
+  await page.waitForFunction(()=>document.querySelector("#speechHint").textContent.includes("千问"));
+  for(const [group,tab,name] of [[0,0,"general"],[0,1,"shortcuts"],[1,0,"models"],[1,1,"voice"],[2,0,"privacy"],[2,1,"safety"],[3,0,"about"],[4,0,"history"]]){
+    await page.click('[data-page="'+group+'"]');
+    if(tab)await page.click("#tabs button:last-child");
+    if(group===2&&!tab)await page.waitForSelector("#memoryOn:enabled");
+    if(group===3)await page.waitForSelector("#feedbackQrStatus:not(:empty)");
+    if(group===4)await page.waitForSelector(".historyItem");
+    await page.evaluate(()=>document.querySelector("article").scrollTop=0);
+    await snap("page-"+name);
+    const extra=await page.evaluate(()=>{const a=document.querySelector("article");return a.scrollHeight-a.clientHeight;});
+    if(extra>0){
+      await page.setViewportSize({width:900,height:650+extra+12});
+      await snap("full-"+name);
+      await page.setViewportSize({width:900,height:650});
+    }
+  }
+  assert.deepEqual(errors,[]);
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
