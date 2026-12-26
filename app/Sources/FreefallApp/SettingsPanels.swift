@@ -470,7 +470,8 @@ extension SettingsView {
             memoryDraftError = nil
             memoryContents = state.memory.load()
         } else {
-            memoryDraftError = tr("包含疑似密钥或密码，未保存。", "Looks like a secret or password; not saved.")
+            memoryDraftError = tr("偏好未保存。请检查内容和本机存储，或重新打开设置。",
+                                  "Could not save this preference. Check the text and local storage, or reopen Settings.")
         }
     }
 
