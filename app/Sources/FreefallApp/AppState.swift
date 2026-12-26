@@ -743,8 +743,12 @@ final class AppState: ObservableObject {
         }
     }
     @Published var listening = false
+    private var answerOwnedQuestion = false
     @Published var turnProgress: TurnProgress = .idle {
-        didSet { refreshIdleSilenceTimer() }
+        didSet {
+            if turnProgress != .question { answerOwnedQuestion = false }
+            refreshIdleSilenceTimer()
+        }
     }
     var progressTimer: DispatchWorkItem?
     static let liveConfirmationSeconds = 30
@@ -3747,13 +3751,20 @@ final class AppState: ObservableObject {
         let cleanedOptions: [String] = question
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
+        let wasAnswerQuestion = answerOwnedQuestion || !questionOptions.isEmpty
         inputProblem = nil
         problemPane = nil
         answer = t
         answerNote = nil
         answerIsProblem = false
         questionOptions = cleanedOptions
-        if question { progress(.question) }
+        if question {
+            progress(.question)
+            answerOwnedQuestion = true
+        } else if wasAnswerQuestion && turnProgress == .question {
+            answerOwnedQuestion = false
+            progress(.idle)
+        }
     }
 
     /// Clickable disambiguation option selected on the island (voice-first fallback).

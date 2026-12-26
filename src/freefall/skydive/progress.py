@@ -38,7 +38,7 @@ _PURE_OBSERVE_VERBS = frozenset({"inspect", "load_history"})
 
 DEFAULT_STALL_LIMIT = 5.0
 DEFAULT_WATCHDOG_THRESHOLD = 3.0
-DEFAULT_MAX_PRODUCTIVE_SCROLLS = 6
+DEFAULT_MAX_PRODUCTIVE_SCROLLS = 12
 DEFAULT_MAX_CONSECUTIVE_OBS = 2
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 
@@ -238,6 +238,11 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
             "[Watchdog] 检测到当前页面在无新产出的情况下已重复访问多次。"
             "请不要继续原地兜圈：换新关键词/新来源，或汇总已有笔记直接交付。"
         )
+    if reason == "scroll_no_displacement":
+        return (
+            "[Watchdog] 连续滚轮滚动但画面未产生位移（可能已触底或当前控件不响应滚轮）。"
+            "请停止机械滚动：核对滚动条或改用点击内容区聚焦 + key pagedown / key down / 页内搜索。"
+        )
     if reason == "scroll_no_progress":
         return (
             f"[Watchdog] 已同向连续滚动 {scrolls} 次仍未产生点击、打开或新调研产出。"
@@ -262,10 +267,7 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
             "如无加载迹象，请换一条操作路径、检查是否被弹窗阻挡，或向用户说明现状。"
         )
     if reason == "action_failed":
-        return (
-            "[Watchdog] 连续操作未生效或被拒。"
-            "请重新核对当前高清画面、焦点或权限状态，切勿重复同一失败动作。"
-        )
+        return "[Watchdog] 连续操作未生效或被拒。请重新核对当前高清画面、焦点或权限状态，切勿重复同一失败动作。"
     return (
         "[Watchdog] 连续多步未见实质进展。"
         "请停下来对照原目标核对当前画面，换一条有依据的路径，或整理已完成内容后询问用户。"
@@ -456,9 +458,7 @@ class TaskProgress:
                 self.stall_score = 0.0
                 self._last_watchdog_score = 0.0
                 self.stall_reason = ""
-                return self._finalize_verdict(
-                    progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False
-                )
+                return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             self.consecutive_internal += 1
             stall_delta = 1.5
             self.stall_score += stall_delta
@@ -495,9 +495,7 @@ class TaskProgress:
                 self.had_external_since_note = True
                 if pkey[0]:
                     self._last_page_key = pkey
-                return self._finalize_verdict(
-                    progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False
-                )
+                return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             stall_delta = 1.0
             self.stall_score += stall_delta
             self.stall_reason = "wait_no_change"
@@ -521,11 +519,6 @@ class TaskProgress:
             self._last_watchdog_score = 0.0
             self.stall_reason = ""
             progressed = True
-        elif self.scrolls > self.max_productive_scrolls and not novel_note_written:
-            # Anti-pseudo-progress Defense A: monotonic infinite scroll decay.
-            stall_delta = 1.0
-            self.stall_score += stall_delta
-            self.stall_reason = "scroll_no_progress"
         else:
             changed = _screen_changed(
                 before_jpeg,
@@ -536,12 +529,21 @@ class TaskProgress:
                 after_rgb=after_rgb,
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
-            if not changed and not page_changed and not novel_note_written:
+            if norm_verbs == ("scroll",) and not changed and not page_changed and not novel_note_written:
+                # Zero-displacement scrolling (bottom of page or wheel-ignoring control):
+                # fail fast instead of burning full scroll budget.
+                stall_delta = 1.5
+                self.stall_score += stall_delta
+                self.stall_reason = "scroll_no_displacement"
+            elif self.scrolls > self.max_productive_scrolls and not novel_note_written:
+                # Anti-pseudo-progress Defense A: bounded cap on monotonic infinite scrolling.
                 stall_delta = 1.0
                 self.stall_score += stall_delta
-                self.stall_reason = (
-                    "same_zone_click" if any(v in _CLICK_VERBS for v in norm_verbs) else "no_progress"
-                )
+                self.stall_reason = "scroll_no_progress"
+            elif not changed and not page_changed and not novel_note_written:
+                stall_delta = 1.0
+                self.stall_score += stall_delta
+                self.stall_reason = "same_zone_click" if any(v in _CLICK_VERBS for v in norm_verbs) else "no_progress"
             else:
                 if self._matches_earlier_cycle(resolved_after_luma, pkey):
                     stall_delta = 2.0
@@ -843,6 +845,7 @@ class TaskProgress:
             cause_map = {
                 "oscillation": "界面在历史状态间来回循环且无新产出",
                 "page_revisit": "重复访问同一页面且无新产出",
+                "scroll_no_displacement": "连续滚动但画面未产生位移（可能已触底或当前控件不响应滚轮）",
                 "scroll_no_progress": f"连续同向滚动 {self.scrolls} 次未产生新进展",
                 "wait_no_change": "连续等待画面仍无变化",
                 "internal_loop": "连续仅记录笔记未推进外部操作",

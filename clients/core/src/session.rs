@@ -1396,6 +1396,8 @@ impl<T: Transport> Client<T> {
             || c.element.is_some()
             || c.target.is_some()
             || c.open_folder.is_some()
+            || c.confirm_handoff.is_some()
+            || c.confirm_token.is_some()
             || self.guard.tripped().is_some()
             || !self.b.input.held().is_empty()
             || !self.unreported_buttons.is_empty()
@@ -1502,6 +1504,8 @@ impl<T: Transport> Client<T> {
             || c.target.is_some()
             || c.open_folder.is_some()
             || c.after_click.is_some()
+            || c.confirm_handoff.is_some()
+            || c.confirm_token.is_some()
             || !self.private_click_active()
             || c.mode != Some(Mode::Background)
             || self.guard.tripped().is_some()
@@ -1656,6 +1660,8 @@ impl<T: Transport> Client<T> {
                     || c.target.is_some()
                     || c.element.is_some()
                     || c.after_click.is_some()
+                    || c.confirm_handoff.is_some()
+                    || c.confirm_token.is_some()
                     || !self.b.input.held().is_empty()))
         {
             self.lose_bound_text();
@@ -3004,6 +3010,8 @@ mod tests {
             json!({"cmd_id":"m3","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","target":{"x":640,"y":400,"display":1}}),
             json!({"cmd_id":"m4","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","open_folder":{"table":"t1","n":1}}),
             json!({"cmd_id":"m5","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","after_click":"c0"}),
+            json!({"cmd_id":"m6","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_handoff":true}),
+            json!({"cmd_id":"m7","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_token":"cfm_test"}),
             json!({"cmd_id":"s1","line":"click 640 400","frame_seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"s2","line":"click 640 400","seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"s3","line":"click 640 400","seq":0,"frame_seq":0,"private_click_seq":3,"mode":"background"}),
@@ -4216,5 +4224,80 @@ mod tests {
         assert_eq!(frames[2]["type"], ev::INPUT_TEXT_APPEND);
         assert_eq!(frames[2]["data"]["text"], "blank spec");
         assert!(frames[2]["data"].get("live_provider").is_none());
+    }
+
+    #[test]
+    fn single_window_rejects_confirm_handoff_and_confirm_token() {
+        struct GuardedArrowInput(Box<dyn crate::backend::Input>, std::rc::Rc<std::cell::Cell<usize>>);
+        impl crate::backend::Input for GuardedArrowInput {
+            fn supports_guarded_keys(&self) -> bool {
+                true
+            }
+            fn guarded_arrow(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _target: TargetBinding,
+            ) -> Result<&'static str, String> {
+                self.1.set(self.1.get() + 1);
+                Ok("guarded-arrow")
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[plan::PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+        }
+
+        let (mut backends, handles) = fakes::backends(Some(APP));
+        handles.tree.borrow_mut().push(save(Some(0xA0)));
+        let arrows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        backends.input = Box::new(GuardedArrowInput(backends.input, arrows.clone()));
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Positive control: plain single_window arrow succeeds
+        let ok = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{"cmd_id":"sw_ok","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true}]),
+        );
+        assert_eq!(ok[0]["ok"], true);
+        assert_eq!(arrows.get(), 1);
+
+        // With confirm_handoff or confirm_token, single_window must reject with stale_target and post 0 events
+        let bad = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([
+                {"cmd_id":"sw_h","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_handoff":true},
+                {"cmd_id":"sw_t","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_token":"cfm_test"}
+            ]),
+        );
+        assert_eq!(bad[0]["ok"], false);
+        assert_eq!(bad[0]["error"], "stale_target");
+        assert_eq!(bad[1]["ok"], false);
+        assert_eq!(bad[1]["error"], "stale_target");
+        assert_eq!(arrows.get(), 1);
     }
 }

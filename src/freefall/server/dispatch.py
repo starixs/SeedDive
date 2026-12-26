@@ -216,11 +216,22 @@ _COPY_MAPPING = ("display", "scale", "region")
 
 
 def _copy_view_changed(frame, latest):
-    return (
-        latest is None
-        or (frame.width, frame.height) != (latest.width, latest.height)
-        or any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
-    )
+    if latest is None or any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING):
+        return True
+    if (frame.width, frame.height) == (latest.width, latest.height):
+        return False
+    # Same shared surface across inspect (2048px) and cruise (1280px) heartbeats:
+    # permit cropping the source inspect frame when scene luma stayed static.
+    if not _same_scaled_surface(frame, latest):
+        return True
+    from ..skydive.progress import _frame_stalled
+    from ..skydive.vision import frame_tile_grid_luma
+
+    fl = frame_tile_grid_luma(frame)
+    ll = frame_tile_grid_luma(latest)
+    if fl is None or ll is None:
+        return True
+    return not _frame_stalled(frame.jpeg, latest.jpeg, before_luma=fl, after_luma=ll)
 
 
 _STALE_CHANNEL_THRESHOLD = 16
@@ -372,7 +383,17 @@ def _bind_windows_field(cmd, table, previous):
     return (table, n) if cmd.verb == "el_focus" else None
 
 
-def _approval_mismatch(frame, latest, now):
+def _same_scaled_surface(frame, latest) -> bool:
+    """True when two frames cover the same shared surface at different capture resolutions
+    (e.g. cruise 1280px vs inspect 2048px), within 1-pixel integer rounding tolerance."""
+    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
+        return False
+    return abs(frame.width * latest.height - latest.width * frame.height) <= max(
+        frame.width, latest.width, frame.height, latest.height
+    )
+
+
+def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
         or latest is None
@@ -381,9 +402,13 @@ def _approval_mismatch(frame, latest, now):
         or "display" not in latest.meta
     ):
         return "age"
-    if (frame.width, frame.height) != (latest.width, latest.height) or any(
+    if any(
         frame.meta.get(k) != latest.meta.get(k) for k in ("display", "region", "scale", "windows", "hold_generation")
     ):
+        return "geometry"
+    if (frame.width, frame.height) != (latest.width, latest.height):
+        if allow_scaled_surface and _same_scaled_surface(frame, latest):
+            return "pixels"
         return "geometry"
     if latest.jpeg != frame.jpeg:
         return "pixels"
@@ -984,8 +1009,12 @@ class LiveStep:
     elapsed_credit_ms: float | None = None
     readonly_mode: bool | None = None
     sensitive_intent: bool | None = None
+    confirm_handoff: bool | None = None
+    confirm_token: str | None = None
+    confirm_pending: tuple[str, str] | None = None
     text_target: str | WindowsField | None = None
     text_verified: bool = False
+    clipboard_verified: bool = False
     sent: bool = False
     not_executed: bool = False
     acknowledged_at: float | None = None
@@ -1003,6 +1032,16 @@ class LiveStep:
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
+        if (
+            reply
+            and reply.get("ok") is False
+            and error_code(reply.get("error")) == "local_ax_guard_confirm"
+            and isinstance(observed, dict)
+        ):
+            token = observed.get("confirm_token")
+            summary = observed.get("confirm_summary")
+            if isinstance(token, str) and token and isinstance(summary, str) and summary:
+                self.confirm_pending = (token, summary)
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
@@ -1030,7 +1069,12 @@ class LiveStep:
         # A caret blink elsewhere need not invalidate a click. The native
         # client checks the target region and process just before posting.
         latest = session.ring.newest()
-        mismatch = _approval_mismatch(self.source, latest, session.clock.now())
+        mismatch = _approval_mismatch(
+            self.source,
+            latest,
+            session.clock.now(),
+            allow_scaled_surface=session.direct_live_client,
+        )
         if self.after_click is not None and session.platform == "windows":
             return (
                 typing
@@ -1122,6 +1166,13 @@ class WireSink(Executor):
                 self.held.keys.append(key)
 
     async def execute(self, cmd, frame):
+        result = await self._execute(cmd, frame)
+        step = self.live_step
+        if step is not None and not step.sent and result.error and step.error == "not_dispatched":
+            step.error = error_code(result.error)
+        return result
+
+    async def _execute(self, cmd, frame):
         s = self.s
         # Only a Background field write can use the proof. Even a refused line expires it.
         check_field = cmd.verb == "el_type" and s.mode == "background" and bool(s.target_app)
@@ -1261,7 +1312,15 @@ class WireSink(Executor):
         else:
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
-            outdated = not check_approval and await self._stale_target(cmd, frame)
+            # A direct live client (macOS Skydive) performs native sub-millisecond
+            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll;
+            # skip redundant server-side Pillow JPEG decoding only for those natively guarded verbs.
+            skip_server_pixel_stale = bool(
+                self.live_step is not None
+                and s.direct_live_client
+                and cmd.verb in ("click", "double", "drag", "scroll")
+            )
+            outdated = not check_approval and not skip_server_pixel_stale and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
             if resolve_platform(s.platform) != "macos":
                 return ExecResult(cmd, error="focus_unverified")
@@ -1574,6 +1633,10 @@ class WireSink(Executor):
                     item["readonly_mode"] = step.readonly_mode
                 if step.sensitive_intent is not None:
                     item["sensitive_intent"] = step.sensitive_intent
+                if step.confirm_handoff is not None:
+                    item["confirm_handoff"] = step.confirm_handoff
+                if step.confirm_token is not None:
+                    item["confirm_token"] = step.confirm_token
             step.sent = True
             step.error = "no_ack"
             if self.gate is not None:
@@ -1801,6 +1864,13 @@ class WireSink(Executor):
             elif step.after_click and s.direct_live_client and resolve_platform(s.platform) == "macos":
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
+            elif (
+                cmd.verb == "copy"
+                and isinstance(observed, dict)
+                and observed.get("via") == "clipboard"
+                and observed.get("copied") == "picture"
+            ):
+                step.clipboard_verified = True
             step.acknowledged_at = s.clock.now()
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
@@ -1824,7 +1894,7 @@ class WireSink(Executor):
                 delay = {"0": 0.65, "1": 0.2}.get(os.getenv("STARDIVE_PACE"), 0)
                 if delay:
                     await asyncio.sleep(delay)
-        if cmd.verb == "copy" and not self.clipboard_said:
+        if cmd.verb == "copy" and not self.clipboard_said and step is None:
             # The picture replaced whatever the user had copied: say so, once per task.
             self.clipboard_said = True
             await s.emit("say", text=CLIPBOARD_NOTICE)
@@ -2189,9 +2259,7 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.trace_receipt = self._progress
-            self.executor.folder_context = lambda: (
-                (self.task, self.table) if self._navigation else (None, None)
-            )
+            self.executor.folder_context = lambda: (self.task, self.table) if self._navigation else (None, None)
             self.executor.releasing = lambda: self._releasing
 
     @contextmanager

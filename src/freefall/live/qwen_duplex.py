@@ -56,6 +56,7 @@ class Speech:
     metrics: dict = field(default_factory=dict)
     close_reason: str = "semantic"
     evaluated: bool = False
+    created_mono: float = field(default_factory=time.monotonic)
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -346,6 +347,20 @@ class QwenDuplex:
         if not self.holds:
             self.agent._speech_ready.set()
 
+    async def clear_active_audio(self):
+        """Clear pre-streamed uncommitted audio on the active turn without tearing down the warm WS."""
+        epoch = self.wire_epoch
+        self.wire_epoch += 1
+        c = self.active
+        self.owner = None
+        self.agent.context.previewing = False
+        await self.transport.clear_uncommitted_audio(epoch)
+        if c is not None:
+            if c.preview:
+                await asyncio.gather(c.preview, return_exceptions=True)
+                c.preview = None
+            c.sent = 0
+
     def retire(self, reason, *, preserve_goal: bool = True):
         _log.info("duplex_retire reason=%s epoch=%s wire_epoch=%s", reason, self.epoch, self.wire_epoch)
         epoch = self.wire_epoch
@@ -629,7 +644,13 @@ class QwenDuplex:
     def preview(self, c):
         a = self.agent
         frame = a.s.ring.newest()
-        if not frame or a.s.frame_hold(frame) or a._unconfirmed or a._inspect_next_turn:
+        if (
+            not frame
+            or a.s.frame_hold(frame)
+            or a._unconfirmed
+            or a._inspect_next_turn
+            or a._pending_confirm is not None
+        ):
             return
         c.frame = frame
         scaled = scale_frame(
@@ -662,7 +683,9 @@ class QwenDuplex:
             c.released = c.eou.commit().released_actions
         pcm = bytes(c.eou.pcm_buf)
         self.record_voice(c, pcm)
-        paused_resume_eligible = bool(a._checkpoint_paused or a._takeover_paused)
+        paused_resume_eligible = bool(
+            a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
+        )
         if c.probe:
             wait_s = (
                 ARBITER_PROBE_WAIT_S
@@ -713,11 +736,14 @@ class QwenDuplex:
             frame_ts=self.frame_ts(),
         )
         if fast or decision.clear_mailbox:
+            had_pending_confirm = a._pending_confirm is not None
             a._skip_speech(c.replay_id, "cancelled")
             self.current = None
             self.epoch += 1
             self.mailbox.clear_stale(self.epoch)
             a._interrupt_for_voice(stop=True)
+            if had_pending_confirm:
+                await a._emit_reply("已取消该操作。", text_input=False)
             await a.s.label("Listening")
             await self.retire("abort", preserve_goal=False)
         elif c.transcript is not None and decision.branch == "absorb":
@@ -803,6 +829,7 @@ class QwenDuplex:
                 audio_seq=c.seq,
                 speech_cursor=a._cursor_from_pointer(),
                 prestreamed_audio=bool(c.sent),
+                utterance_started_at=c.created_mono,
             )
         finally:
             a.context.steering = False

@@ -215,10 +215,11 @@ public enum DiagnosticReport {
     ]
 
     private static let agentTraceReceipts: Set<String> = [
-        "ok", "dispatched", "verified", "waited", "scheduled_inspect", "recalled",
+        "ok", "dispatched", "dispatched_no_visual_change", "verified", "waited", "scheduled_inspect", "recalled",
         "history_unavailable", "note_saved", "done", "asked", "answer", "no_command",
         "no_command_retry", "loop_blocked_same_zone", "skipped_roi_mutated",
-        "skipped_stale_context", "stale_target", "stale_view", "no_ack", "effect_unknown",
+        "skipped_stale_context", "stale_target", "stale_view", "not_dispatched", "no_ack", "effect_unknown",
+        "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
         "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
         "no_frame", "cancelled", "authority_blocked", "denied", "error", "none", "other",
@@ -231,7 +232,8 @@ public enum DiagnosticReport {
     private static let agentTraceErrors: Set<String> = [
         "realtime_timeout", "response_cancelled", "response_incomplete", "response_failed",
         "provider_error", "frame_held", "no_frame", "cancelled", "stale_target", "stale_view",
-        "no_ack", "effect_unknown", "loop_blocked_same_zone", "skipped_roi_mutated",
+        "not_dispatched", "no_ack", "effect_unknown", "local_ax_guard_confirm",
+        "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed", "loop_blocked_same_zone", "skipped_roi_mutated",
         "open_not_found", "open_unavailable", "open_needs_location", "draw_failed",
         "authority_blocked", "start_failed", "scope_changed", "sharing_disabled",
         "window_lost", "app_not_in_front", "off_target_app", "off_target_window",

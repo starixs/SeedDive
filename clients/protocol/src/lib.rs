@@ -453,6 +453,10 @@ pub struct WireCommand {
     pub readonly_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitive_intent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_handoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_token: Option<String>,
     #[serde(default)]
     pub mode: Option<Mode>,
     #[serde(default)]
