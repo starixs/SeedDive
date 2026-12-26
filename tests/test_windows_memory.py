@@ -294,7 +294,9 @@ def test_failed_stopped_and_asked_tasks_never_pollute_windows_memory(store, monk
         monkeypatch.setattr(ui, "_previous", None)
         monkeypatch.setattr(ui, "send", lambda *a, **kw: None)
         monkeypatch.setenv("STARDIVE_MEMORY_PROVIDER", "ark")
-        monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script='say "要发给谁？"\n'))
+        monkeypatch.setattr(
+            "freefall.server.session.get_provider", lambda *_: FakeProvider(script='say "要发给谁？"\n')
+        )
         async with client(platform="windows") as (cws, cs):
             cs.cfg.provider = ARK_SEED
             assert ui.attach(cs)

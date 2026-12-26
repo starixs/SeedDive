@@ -187,7 +187,7 @@ def test_native_wake_tray_bound_never_steals_focus_in_background_mode():
         "time": __import__("time"),
         "sp": mock.MagicMock(),
         "Path": Path,
-        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: (lambda fn: fn)),
+        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: lambda fn: fn),
         "w": types.SimpleNamespace(BOOL=int, HWND=lambda x: x, LPARAM=int),
         "u": mock.MagicMock(),
         "_SW_SHOWNOACTIVATE": 4,
@@ -331,7 +331,9 @@ def test_breakaway_spawn_and_fallback_in_bridge_and_native():
     with (
         mock.patch.object(bridge.sys, "platform", "win32"),
         mock.patch.object(bridge.sp, "CREATE_NO_WINDOW", create_no_window, create=True),
-        mock.patch.object(bridge.sp, "Popen", side_effect=lambda args, **kw: captured.append((args, kw["creationflags"]))),
+        mock.patch.object(
+            bridge.sp, "Popen", side_effect=lambda args, **kw: captured.append((args, kw["creationflags"]))
+        ),
     ):
         assert bridge._open_external_url("https://www.raixis.com/recharge?tab=credits") is True
     assert len(captured) == 1
@@ -356,7 +358,7 @@ def test_breakaway_spawn_and_fallback_in_bridge_and_native():
         "time": __import__("time"),
         "sp": types.SimpleNamespace(CREATE_NO_WINDOW=create_no_window, DEVNULL=-3, Popen=native_popen),
         "Path": mock.MagicMock(),
-        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: (lambda fn: fn)),
+        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: lambda fn: fn),
         "w": types.SimpleNamespace(BOOL=int, HWND=lambda x: x, LPARAM=int),
         "u": mock.MagicMock(),
         "_SW_SHOWNOACTIVATE": 4,

@@ -1352,8 +1352,7 @@ class Session:
                             validated_tiles == []
                             and f.meta.get("diff_tile_overflow") is False
                             and not (
-                                f.meta.get("tile_diff_ratio", 0.0) > 0.0
-                                or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
+                                f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
                             )
                         ):
                             # Client explicitly confirmed lossless zero change and adjacent

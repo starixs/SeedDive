@@ -247,7 +247,6 @@ def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch
             "--provider",
             provider,
             "--yes-live",
-            "--no-tap",
             "--text",
             "click Apply",
         ]
@@ -282,7 +281,6 @@ def test_official_rejects_vercel_before_capture(official_build, offline, server,
             "vercel:openai/gpt-6-luna",
             "--decider",
             "local",
-            "--no-tap",
             "--text",
             "click Apply",
         ]
