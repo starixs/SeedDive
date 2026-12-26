@@ -366,6 +366,100 @@ def test_busy_stop_without_local_transcript(monkeypatch, failure):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("timing", ["before_wait", "during_wait", "stale_failure", "unchanged"])
+def test_preview_keeps_the_audio_prefix_when_the_view_changes_during_encoding(monkeypatch, timing):
+    async def run():
+        peer = _Peer([_Turn("done 已核对", "原指令")])
+        fallback = _Peer([_Turn("done 已核对", "原指令")])
+        async with live(monkeypatch, [peer, fallback]) as (agent, client, mic, dial):
+            duplex = agent.duplex
+            scaling = asyncio.Event()
+            waiting = asyncio.Event()
+            release = asyncio.Event()
+            run_vision = agent._run_vision
+            prepare = duplex.prepare_preview
+
+            async def pause_first_scale(fn, *args, **kwargs):
+                result = await run_vision(fn, *args, **kwargs)
+                if fn is scale_frame and not scaling.is_set():
+                    scaling.set()
+                    await release.wait()
+                    if timing == "stale_failure":
+                        raise OSError("stale encode")
+                return result
+
+            async def wait_for_preview():
+                waiting.set()
+                await prepare()
+
+            monkeypatch.setattr(agent, "_run_vision", pause_first_scale)
+            monkeypatch.setattr(duplex, "prepare_preview", wait_for_preview)
+            mic.text = "原指令"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            current = duplex.current
+            assert current is not None
+            await until(lambda: current.preview is not None and scaling.is_set())
+            sent = current.sent
+            assert sent and not any(e["type"] == "response.create" for e in peer.sent)
+            try:
+                if timing == "before_wait":
+                    client.frame(2)
+                await mic.feed(15, SILENCE)
+                await until(waiting.is_set)
+                if timing in {"during_wait", "stale_failure"}:
+                    client.frame(2)
+            finally:
+                release.set()
+            await until(lambda: agent.turn and agent.turn.done())
+            frame = client.session.ring.newest()
+            expected = scale_frame(
+                frame.jpeg, frame_ts=frame.t, seq=frame.seq, tier="cruise", budget_tokens=agent.cruise_budget
+            )
+            assert dial.call_count == 1 and not client.commands
+            assert client.answers == ["已核对"]
+            assert [e["image"] for e in peer.sent if "image" in e] == [expected.b64()]
+            assert sum(e["type"] == "response.create" for e in peer.sent) == 1
+            expected_pcm = bytes(current.eou.pcm_buf)
+            assert uploaded(peer) == (expected_pcm[:sent] if timing == "unchanged" else expected_pcm)
+
+    asyncio.run(run())
+
+
+def test_preview_encoding_failure_releases_the_turn_for_the_next_utterance(monkeypatch):
+    async def run():
+        peer = _Peer()
+        following = _Peer([_Turn("done 已恢复", "下一句")])
+        async with live(monkeypatch, [peer, following]) as (agent, client, mic, dial):
+            run_vision = agent._run_vision
+
+            async def fail_preview(fn, *args, **kwargs):
+                if fn is scale_frame:
+                    raise OSError("preview encode")
+                return await run_vision(fn, *args, **kwargs)
+
+            monkeypatch.setattr(agent, "_run_vision", fail_preview)
+            mic.text = "原指令"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            speech = agent.duplex.current
+            await until(lambda: speech.preview and speech.preview.done())
+            monkeypatch.setattr(agent, "_run_vision", run_vision)
+            await mic.feed(15, SILENCE)
+            await until(lambda: agent.turn and agent.turn.done())
+            first = agent.turn
+            assert agent.stats["last_error"] == "OSError" and not client.commands
+            assert agent.duplex.transport._turn is None
+            assert not any(e["type"] == "response.create" for e in peer.sent)
+
+            await mic.say("下一句")
+            await until(lambda: agent.turn and agent.turn is not first and agent.turn.done())
+            assert client.answers[-1:] == ["已恢复"]
+            assert uploaded(following) and not client.commands
+
+    asyncio.run(run())
+
+
 def test_preview_frame_change_recommits_latest(monkeypatch):
     async def run():
         old = _Peer([_Turn("click 500 500", "原指令")])
