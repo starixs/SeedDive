@@ -194,13 +194,20 @@ _BETWEEN = (
     rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
     r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
 )
+# A second fetch begins with c/w. A pipe or process substitution begins
+# with |/>. Runs between those candidates cannot contain a boundary, so
+# consume them together without backtracking through every character.
+_FETCH_BODY = rf"(?:[^\r\ncw|>]++|(?!{_FETCH})[cw|>])*?"
 _REMOTE_SCRIPT = (
-    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
+    rf"{_FETCH}{_FETCH_BODY}(?:{_PIPE}|>\()\s*+{_TARGET}"
     rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
-    rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
+    rf"|{_FETCH}\s++[^|\s]{_FETCH_BODY}(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
 DENY_TEXT = re.compile(
+    # All alternatives start at a command letter, a source dot or a colon.
+    # Use the same Unicode case folding as the complete expressions.
+    r"(?=[a-z.:])"
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
     rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
@@ -294,11 +301,15 @@ _INVISIBLE_MARKS = (
     r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
 )
 _MARKS = re.compile(f"[{_INVISIBLE_MARKS}]")
+# After a path separator the command starts with a letter or the
+# ScriptBlock type's opening bracket. Do not try the entire command
+# alternation at every separator of a long path.
+_WIN_PATH = r"""@?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?"""
+_WIN_COMMAND_HEAD = _WIN_PATH + r"(?=[a-z\[])"
 WINDOWS_DENY_TEXT = re.compile(
     rf"""(?:(?:^|[;&|({{'\r\n"]|{_WIN_SHELL})(?:\s|[{_INVISIBLE_MARKS}])*+{_WIN_START}"""
-    rf"""|{_START_AFTER}{_WIN_START_WORD})"""
+    rf"""|{_START_AFTER}{_WIN_START_WORD}){_WIN_COMMAND_HEAD}"""
     r"""
-        @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
@@ -420,7 +431,9 @@ def _windows_search(rx: re.Pattern, text: str) -> bool:
 _DEFENDER_ARM_V1 = "\n          | (?:set|add)-mppreference\\b[^;&|\\r\\n]*?\\s[-–—―](?:d\\w*+|exclusion\\w*+)"
 if WINDOWS_DENY_TEXT_V1.pattern.count(_DEFENDER_ARM_V1) != 1:
     raise RuntimeError("WINDOWS_DENY_TEXT_V1 lost its Defender arm")
-WINDOWS_DENY_TEXT_ANYWHERE = re.compile(WINDOWS_DENY_TEXT_V1.pattern.replace(_DEFENDER_ARM_V1, ""), re.I | re.X)
+WINDOWS_DENY_TEXT_ANYWHERE = re.compile(
+    WINDOWS_DENY_TEXT_V1.pattern.replace(_DEFENDER_ARM_V1, "").replace(_WIN_PATH, _WIN_COMMAND_HEAD), re.I | re.X
+)
 # Characters prose may hold besides letters, digits and whitespace.
 _PROSE_CHARS = frozenset(".,!?'-:\\/")
 # Words after which start is a command, not prose: start itself, saps,
