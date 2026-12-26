@@ -1865,6 +1865,10 @@ def build_parser() -> argparse.ArgumentParser:
     nrl.add_argument("index", type=int)
     nr = nsub.add_parser("remove", help="forget every note for an app")
     nr.add_argument("app")
+    for command in (nu, nrl, nr):
+        command.add_argument(
+            "--if-version", metavar="HEX", help="only change the displayed version of this app's notes"
+        )
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
 
@@ -1943,13 +1947,13 @@ def cmd_notes(args) -> int:
                         file=sys.stderr,
                     )
             case "update":
-                app, lines = store.update_line(args.app, args.index, args.text)
+                app, lines = store.update_line(args.app, args.index, args.text, if_version=args.if_version)
                 print(f"{app}: updated note #{args.index + 1} ({len(lines)} of {MAX_LINES})")
             case "remove-line":
-                app, lines = store.remove_line(args.app, args.index)
+                app, lines = store.remove_line(args.app, args.index, if_version=args.if_version)
                 print(f"{app}: {len(lines)} of {MAX_LINES} notes remaining")
             case "remove":
-                app = store.remove(args.app)
+                app = store.remove(args.app, if_version=args.if_version)
                 if app is None:
                     print(f"no notes for {args.app.strip()}")
                     return 1
@@ -1993,11 +1997,11 @@ def _notes_json(args, cfg, store) -> int:
             case "add":
                 out["app"], _ = store.add(args.app, args.text)
             case "update":
-                out["app"], _ = store.update_line(args.app, args.index, args.text)
+                out["app"], _ = store.update_line(args.app, args.index, args.text, if_version=args.if_version)
             case "remove-line":
-                out["app"], _ = store.remove_line(args.app, args.index)
+                out["app"], _ = store.remove_line(args.app, args.index, if_version=args.if_version)
             case "remove":
-                out["app"] = store.remove(args.app)
+                out["app"] = store.remove(args.app, if_version=args.if_version)
                 if out["app"] is None:
                     out.update(ok=False, error=f"no notes for {args.app.strip()}")
             case "clear":
