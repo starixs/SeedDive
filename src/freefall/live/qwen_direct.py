@@ -2082,6 +2082,10 @@ class QwenDirectLiveAgent:
 
     def _forget_fast_scroll(self) -> None:
         scroll, self._last_fast_lane_scroll = self._last_fast_lane_scroll, None
+        self._clear_scroll_receipt(scroll)
+
+    def _clear_scroll_receipt(self, scroll: tuple[float, int, int] | None) -> None:
+        # A concurrent input may have installed a different, equal-valued receipt.
         if scroll is not None and scroll is getattr(self.s, "last_scroll", None):
             self.s.last_scroll = None
 
@@ -2169,14 +2173,18 @@ class QwenDirectLiveAgent:
                     self.stats["roi_blocks"] += 1
                     return False
 
-        # A refused or interrupted attempt must not revive an older direction.
-        self._last_fast_lane_scroll = None
         # Retire pre-streamed audio via LazyTransport ONLY after fast-lane has confirmed takeover.
-        if prestreamed_audio:
-            await self._retire_prestreamed_audio("local_fast_lane")
-
-        self._pending_ask_options.clear()
-        await self.s.label("Working")
+        self._last_fast_lane_scroll = None
+        try:
+            if prestreamed_audio:
+                await self._retire_prestreamed_audio("local_fast_lane")
+            self._pending_ask_options.clear()
+            await self.s.label("Working")
+        except (asyncio.CancelledError, Exception):
+            # Dispatch and its cleanup have not started. A subsequent planner
+            # request must not repeat the scroll that this turn superseded.
+            self._clear_scroll_receipt(scroll)
+            raise
         frame_ts = time.monotonic()
         wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
         from ..server.dispatch import LiveStep
@@ -2209,8 +2217,7 @@ class QwenDirectLiveAgent:
             results = await self.s.live_act(planned.lines, step=step) or []
             busy_rejected = any(isinstance(r, str) and r.startswith("busy:") for r in results)
         finally:
-            if scroll is not None and getattr(self.s, "last_scroll", None) is scroll:
-                self.s.last_scroll = None
+            self._clear_scroll_receipt(scroll)
             self.stats["commands_dispatched"] += int(step.sent)
             actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
             for cmd in began_ai_cmds:

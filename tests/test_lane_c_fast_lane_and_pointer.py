@@ -411,6 +411,61 @@ def test_fast_lane_click_never_uses_ai_contaminated_pointer(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("at", ["audio", "label"])
+@pytest.mark.parametrize("next_turn", ["往上滑", "再滑一下"])
+@pytest.mark.parametrize("newer", [False, True])
+def test_interrupted_fast_lane_does_not_leave_a_scroll_for_the_planner(monkeypatch, at, next_turn, newer):
+    import brain_host
+
+    from freefall import instant
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _AckWS()
+        s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner, s.mode, s.platform = True, "drive", "macos"
+        s.modes.add("drive")
+        s.ring.push(_frame())
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_CountingAdapter())
+        entered = asyncio.Event()
+
+        async def block(*args, **kwargs):
+            if entered.is_set():
+                return
+            entered.set()
+            await asyncio.Event().wait()
+
+        try:
+            await agent.run_text_once("往下滑")
+            first = s.last_scroll
+            assert first is not None
+            before = len(ws.messages)
+            if at == "audio":
+                monkeypatch.setattr(agent, "_retire_prestreamed_audio", block)
+            else:
+                monkeypatch.setattr(s, "label", block)
+            task = asyncio.create_task(agent._try_local_fast_lane(next_turn, prestreamed_audio=at == "audio"))
+            try:
+                async with asyncio.timeout(2):
+                    await entered.wait()
+                replacement = tuple(list(first)) if newer else None
+                if newer:
+                    s.last_scroll = replacement
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert not any(m.get("type") == "computer.commands" for m in ws.messages[before:])
+            assert agent._last_fast_lane_scroll is None
+            assert s.last_scroll is replacement
+            assert bool(instant.match("again", last_scroll=s.last_scroll, now=s.clock.now())) == newer
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     ("error", "observed", "expected", "unknown"),
     [
