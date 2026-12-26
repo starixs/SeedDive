@@ -118,6 +118,7 @@ def count_model_frames():
 FIELD = (40, 120, 652, 168)
 BUTTON = (668, 120, 800, 168)
 LEFT_BUTTON = (48, 120, 180, 168)
+FIND_FIELD = (546, 40, 800, 88)
 
 
 def pct(xs: list[float], q: float) -> float | None:
@@ -221,6 +222,9 @@ class BenchFixture:
         d.rectangle(pixels(self.button), fill=(60, 120, 255))
         d.text((self.button[0] + 40, self.button[1] + 16), "Search", fill=(255, 255, 255))
         d.text((40, 220), self.result, fill=(0, 0, 0))
+        if self.find_open:
+            d.rectangle(pixels(FIND_FIELD), fill="white", outline=(60, 120, 255), width=2)
+            d.text((FIND_FIELD[0] + 8, FIND_FIELD[1] + 16), "Find", fill=(80, 80, 80))
         if self.scrolled:  # the page moved: the brain checks a scroll on the next frame
             d.text((40, 260), f"Scrolled {self.scrolled}", fill=(0, 0, 0))
         if self.busy:  # a live banner (a video, a ticker): pixels change, the accessibility table does not
@@ -237,7 +241,7 @@ class BenchFixture:
         def box(r):
             return dict(x=r[0], y=r[1], w=r[2] - r[0], h=r[3] - r[1])
 
-        return [
+        elements = [
             dict(
                 n=1,
                 role="AXTextField",
@@ -249,6 +253,9 @@ class BenchFixture:
             dict(n=2, role="AXButton", title="Search", id="search-button", **box(self.button)),
             dict(n=3, role="AXStaticText", value=self.result, id="result-label", **box((40, 220, 400, 236))),
         ]
+        if self.find_open:
+            elements.append(dict(n=4, role="AXTextField", placeholder="Find", id="find-field", **box(FIND_FIELD)))
+        return elements
 
     def search(self) -> None:
         self.result = f"Results for {self.query}" if self.query else "Type something first"
@@ -479,9 +486,9 @@ async def one_run(
 
         last_table: list = [None, None]
 
-        async def send_table(frame_seq):
+        async def send_table(frame_seq, snapshot):
             await asyncio.sleep(args.ax_ms / 1000)
-            els = fx.elements()
+            els = fx.elements() if snapshot is None else snapshot
             if els == last_table[1]:
                 await event("ax.elements", table=last_table[0], frame_seq=frame_seq, frame=[W, H], unchanged=True)
                 return
@@ -491,9 +498,16 @@ async def one_run(
         async def frame(changed):
             nonlocal seq
             seq += 1
-            await ws.send(HEADER.pack(1, time.monotonic() - t0, seq) + fx.render())
-            await event("media.frame.meta", seq=seq, width=W, height=H, display=1, scale=2.0, changed_rect=changed)
-            spawn(send_table(seq))
+            frame_seq = seq
+            # Pair Find's delayed AX reply with the pixels captured for this frame.
+            snapshot = fx.elements() if sc.expect == "find" else None
+            await ws.send(HEADER.pack(1, time.monotonic() - t0, frame_seq) + fx.render())
+            if snapshot and not done.is_set() and any(el.get("id") == "find-field" for el in snapshot):
+                mark("find_painted")
+            await event(
+                "media.frame.meta", seq=frame_seq, width=W, height=H, display=1, scale=2.0, changed_rect=changed
+            )
+            spawn(send_table(frame_seq, snapshot))
 
         background: set[asyncio.Task] = set()
 
@@ -520,8 +534,16 @@ async def one_run(
                 fx.tick += 1
                 await frame([BANNER[0], BANNER[1], BANNER[2] - BANNER[0], BANNER[3] - BANNER[1]])
 
-        async def later_frame():
-            await asyncio.sleep(args.render_ms / 1000)
+        async def later_frame(deferred: str | None):
+            if deferred is None:
+                await asyncio.sleep(args.render_ms / 1000)
+            else:
+                # Neither a heartbeat nor the moving banner may reveal Find before paint.
+                deadline = time.monotonic() + args.render_ms / 1000
+                while (remaining := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(remaining)
+                if not fx.apply(deferred):
+                    return
             await frame([0, 0, W, H // 2])
 
         async def speak():
@@ -613,6 +635,7 @@ async def one_run(
                             verb = VERB_ALIASES.get(verb, verb)
                             if verb in ACTS:
                                 attempts += 1
+                            deferred = c["line"] if sc.expect == "find" and verb == "press" else None
                             if verb == "open":
                                 # The simulated Mac has no app or folder by any name, as
                                 # the real client answers for one it cannot find.
@@ -620,13 +643,13 @@ async def one_run(
                                 changed = False
                             else:
                                 result = dict(cmd_id=c["cmd_id"], ok=True, at=time.monotonic() - t0)
-                                changed = fx.apply(c["line"])
+                                changed = deferred is not None or fx.apply(c["line"])
                             await event("computer.command.results", results=[result])
                             if verb in ACTS and result["ok"]:
                                 mark("action")
                                 acted.append(c["line"])
                             if changed:
-                                spawn(later_frame())
+                                spawn(later_frame(deferred))
                     if kind == "confirm.request":
                         await event("confirm.reply", confirm_id=data["confirm_id"], approved=True)
                     elif kind == "task.updated" and data.get("state") in ("done", "stopped"):
@@ -651,7 +674,7 @@ async def one_run(
             "search": fx.result == "Results for Jev",
             "answer": any("No search yet" in s for s in said),
             "scroll": fx.scrolled > 0,
-            "find": fx.find_open,
+            "find": "find_painted" in marks,
             "click": attempts == len(acted) == 1 and fx.clicked_search and fx.result == "Type something first",
         }[sc.expect]
     )
@@ -914,6 +937,8 @@ def main() -> int:
         return 0
     # bench_compare includes this in its conditions, keeping old clocks separate.
     saved["audio_clock"] = "pcm-end-v2"
+    if args.scenario in ("all", "find"):
+        saved["find_fixture"] = "painted-v1"
     results = asyncio.run(main_async(args))
     summary = (
         f"{args.label}: {args.runs} runs per scenario, seed {args.seed}, endpoint {args.endpoint}, "
