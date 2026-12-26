@@ -260,9 +260,10 @@ _WIN_SHELL = (
 # as a command, so "please start rm work" in prose is not one.
 # A command position may also hold invisible marks before the command
 # (_INVISIBLE_MARKS), as in "\u200bdel C:\x".
+_WIN_START_NAME = re.compile(r"(?:start-process|saps|start)\b", re.I)
 _WIN_START_WORD = (
-    r"""(?:start-process|saps|start)\b"""
-    r"""(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)"""
+    _WIN_START_NAME.pattern
+    + r"""(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)"""
     r"""|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?"""
 )
 _WIN_START = rf"(?:{_WIN_START_WORD})?"
@@ -270,7 +271,9 @@ _WIN_START = rf"(?:{_WIN_START_WORD})?"
 # an assignment ($p = Start-Process ...) and the cmd keywords do, call, else
 # and if ... (for /l %i in (1,1,1) do start shutdown /s, if exist x start
 # taskkill ...): there the start word itself is required.
-_START_AFTER = r"(?:@|=\s*+|\b(?:do|call|else)\s++|\bif\s[^;&|\r\n]{0,256}?\s)"
+_IF_WORD = re.compile(r"\bif\s", re.I)
+_IF_START = rf"|{_IF_WORD.pattern}[^;&|\r\n]{{0,256}}?\s"
+_START_AFTER = rf"(?:@|=\s*+|\b(?:do|call|else)\s++{_IF_START})"
 # PowerShell with an encoded command, which nobody can read before it runs:
 # -EncodedCommand in any shortened form (-e, -ec, -en ... -EncodedC), also
 # quoted (-"enc") or with its value after a colon (-enc:x), after other
@@ -413,12 +416,26 @@ WINDOWS_ASK_TEXT = re.compile(
 DEFENDER_REASON = "changes Microsoft Defender's protection"
 
 
+# The conditional arm scans up to 256 characters after each "if".
+# Its mandatory launcher is cheaper to locate once per reading. Leave
+# every other alternative and the full pattern used for parity intact.
+_WINDOWS_WITHOUT_IF = re.compile(WINDOWS_DENY_TEXT.pattern.replace(_IF_START, ""), WINDOWS_DENY_TEXT.flags)
+
+
+def _windows_match(rx: re.Pattern, reading: str) -> bool:
+    if rx is WINDOWS_DENY_TEXT:
+        first = _IF_WORD.search(reading)
+        if first is None or _WIN_START_NAME.search(reading, first.end()) is None:
+            rx = _WINDOWS_WITHOUT_IF
+    return rx.search(reading) is not None
+
+
 def _windows_search(rx: re.Pattern, text: str) -> bool:
     """rx on the raw text and again without cmd.exe's ^ escapes; then the
     same without invisible marks (_INVISIBLE_MARKS), which can sit inside a
     word: "c\u00adall start diskpart" reads as call start diskpart."""
     for t in (text, _MARKS.sub("", text)) if _MARKS.search(text) else (text,):
-        if rx.search(t) or ("^" in t and rx.search(_CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", t)))):
+        if _windows_match(rx, t) or ("^" in t and _windows_match(rx, _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", t)))):
             return True
     return False
 
@@ -781,7 +798,7 @@ def windows_deny(text: str) -> bool:
     if any(ch in text for ch in "^`'\""):
         caret = _windows_caret_reading(text)
         read = (text, _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", text)))
-        if caret not in read and WINDOWS_DENY_TEXT.search(caret):
+        if caret not in read and _windows_match(WINDOWS_DENY_TEXT, caret):
             return True
     return any(
         _has_windows_command_word(t)

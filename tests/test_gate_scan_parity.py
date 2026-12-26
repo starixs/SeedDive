@@ -32,3 +32,34 @@ def test_command_boundary_does_not_skip_the_name_after_path_separators(pattern):
             for prefix in ("", "$'", "start ", "cmd /c "):
                 text = prefix + "C:" + part * 100 + end
                 assert _span(pattern, text) == _span(reference, text)
+
+
+def test_windows_conditionals_do_not_rescan_a_missing_start_command(monkeypatch):
+    original = gate.WINDOWS_DENY_TEXT
+    inspected = []
+
+    class Tracked:
+        @staticmethod
+        def search(text):
+            inspected.append(text)
+            return original.search(text)
+
+    monkeypatch.setattr(gate, "WINDOWS_DENY_TEXT", Tracked())
+    for prefix in ("$'", "cmd /c ", "start before-condition "):
+        for copies in (40, 80, 320):
+            assert not gate.windows_deny(prefix + "if x " * copies)
+    assert not inspected
+    # The conditional alternative must remain active on every normalized
+    # reading that has a launcher, including after removing an invisible mark.
+    for name in ("start", "saps", "Start-Process", "ſtart", "s^tart", "st\u200bart"):
+        inspected.clear()
+        assert gate.windows_deny("if exist data " + name + " shutdown /s")
+        assert inspected
+
+
+def test_optimized_conditional_readings_match_the_full_expression():
+    for lead in ("", "prefix ", "$'", "if x " * 40, "if x " * 80):
+        for name in ("saps", "Start-Process", "ſTART", "start", "starter", "other"):
+            for spaces in (0, 1, 255, 256, 257):
+                text = lead + "If " + "x" * spaces + " " + name + " del x"
+                assert gate._windows_search(gate.WINDOWS_DENY_TEXT, text) == bool(gate.WINDOWS_DENY_TEXT.search(text))
