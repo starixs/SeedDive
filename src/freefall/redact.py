@@ -83,7 +83,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # api-key: ..., x-api-key=..., "api_key": "...", Authorization: <raw token>
     (
         re.compile(
-            r"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)\"?\s*[:=]\s*\"?)"
+            r"((?:x-(?:goog-)?api-key|a(?:pi[_-]?key|ccess[_-]?token|uthorization))\"?\s*[:=]\s*\"?)"
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
         ),
@@ -95,7 +95,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # "=", so the value runs to the next separator, not the next non-word.
     (
         re.compile(
-            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)\"?\s*=\s*\"?)[^\s\"',;&}]{6,}",
+            r"(\b(?:signature|accountkey|sharedaccess(?:key|signature))\"?\s*=\s*\"?)[^\s\"',;&}]{6,}",
             re.I,
         ),
         r"\1" + MARK,

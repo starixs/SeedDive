@@ -229,3 +229,26 @@ def test_batch_redaction_uses_one_snapshot_per_turn_and_refreshes(monkeypatch):
         assert scrub(f"say {value}") == f"say {MARK}"
         assert scrub(f"result {proxy}") == f"result {MARK}"
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "x-goog-api-key",
+        "X-Api-Key",
+        "apikey",
+        "api_key",
+        "api-key",
+        "accessToken",
+        "ACCESS_TOKEN",
+        "access-token",
+        "Authorization",
+        "Signature",
+        "AccountKey",
+        "SharedAccessKey",
+        "SharedAccessSignature",
+    ],
+)
+def test_redaction_preserves_labels_and_neighboring_text(label):
+    value = "sample" + "_payload"
+    assert redact(f'{label}="{value}"; next') == f'{label}="{MARK}"; next'
