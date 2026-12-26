@@ -43,6 +43,7 @@ from ..commands import (
     quote,
 )
 from ..elements import MAX_TEXT, ElementTable, _clean_text
+from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
 from ..skydive import vision
@@ -1104,7 +1105,7 @@ class LiveStep:
             and (
                 session.direct_live_client
                 or (windows_click and _windows_desktop(session) and session.click_history is not None)
-                or (windows_open and _windows_desktop(session) and not session.private_capture)
+                or (windows_open and windows_desktop_open(session))
                 or (
                     windows_drive_input
                     and _windows_desktop(session)
@@ -1217,6 +1218,9 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
+        native_open = cmd.verb == "open" and s.platform == "windows"
+        if native_open and (not windows_desktop_open(s) or not windows_app_name(cmd.args["text"])):
+            return ExecResult(cmd, error="unsupported_app")
         if self.locate_open and cmd.verb in MUTATING and cmd.verb != "click":
             return ExecResult(cmd, error="off_target_window")
         approval = getattr(s, "desktop_approval", None) if _windows_desktop(s) else None
@@ -1604,7 +1608,7 @@ class WireSink(Executor):
             elif step.sent or not step.valid(
                 s,
                 windows_click=verify_live,
-                windows_open=_windows_desktop(s) and cmd.verb == "open",
+                windows_open=native_open,
                 windows_drive_input=_windows_desktop(s) and cmd.verb in ("type", "press", "hotkey", "scroll"),
             ):
                 step.error = "stale_target"
@@ -1792,17 +1796,16 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="display_answer_changed")
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
-        if (
-            _windows_desktop(s)
-            and cmd.verb == "open"
-            and not (
+        if native_open:
+            if not (
                 isinstance(observed, dict)
                 and observed.get("via") == "windows-app"
                 and observed.get("open") == "app"
                 and observed.get("opened_app") == cmd.args["text"]
-            )
-        ):
-            return ExecResult(cmd, error="focus_unverified")
+            ):
+                return ExecResult(cmd, error="focus_unverified")
+            self.open_receipt = item["cmd_id"]
+            self.last_input_seq = s.ring.seq
         if (
             goal
             and selecting
@@ -1830,8 +1833,6 @@ class WireSink(Executor):
             s.desktop.send("ack", cmd_id=item["cmd_id"], verb=cmd.verb, **({"channel": channel} if channel else {}))
             if cmd.verb in MUTATING:
                 self.last_input_seq = s.ring.seq
-                if cmd.verb == "open" and via == "windows-app":
-                    self.open_receipt = item["cmd_id"]
             if cmd.verb == "click" and self.caption_points and self.caption_points[0] == frame.seq:
                 hit = next(
                     (
@@ -1923,7 +1924,7 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
-        if cmd.verb in MUTATING and _windows_readback(s):
+        if native_open or (cmd.verb in MUTATING and _windows_readback(s)):
             self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
@@ -3048,9 +3049,7 @@ class SessionBrain(Brain):
         self._activation_sent = self._blocked_goal = self._goal_retry = False
         self._workflow_open = None
         self._check_workflow = (
-            _windows_desktop(s)
-            and not s.private_capture
-            and not s.target_app
+            windows_desktop_open(s)
             and isinstance(self.executor, WireSink)
             and not self.executor.scripted
             and self.executor.live_action is None

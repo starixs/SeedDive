@@ -457,7 +457,7 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
-    backends_with_overlay(target, background, None)
+    backends_with_overlay(target, background, None, None)
 }
 
 /// Like [`backends`], optionally sharing an existing process-wide
@@ -466,14 +466,19 @@ pub fn backends_with_overlay(
     target: Option<TargetBinding>,
     background: bool,
     shared_overlay: Option<overlay::NativeOverlayService>,
+    display_key: Option<&str>,
 ) -> Result<Backends, String> {
+    let mut capture = capture::WinCapture::new(target)?;
+    if let Some(key) = display_key {
+        capture.bind_display(key)?;
+    }
     let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
     let win_overlay = match shared_overlay {
         Some(service) => overlay::WinOverlay::from_service(service),
         None => overlay::WinOverlay::new(exclude_capture),
     };
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::new(target)?),
+        capture: Box::new(capture),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),

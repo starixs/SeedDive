@@ -288,6 +288,9 @@ impl WsTransport {
         let addrs = loopback_addrs(url)?;
         let stream = connect_loopback(&addrs, timeout, TcpStream::connect_timeout)?;
         stream.set_nodelay(true).ok();
+        // Bound loopback socket writes so a stalled peer can never wedge the
+        // prioritized I/O thread (or its shutdown join) indefinitely.
+        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
         let mut pipe = Pipe::new(stream, wake).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;

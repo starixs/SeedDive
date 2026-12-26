@@ -25,6 +25,48 @@ def listing(key, title, *rows):
     return ElementTable(key, 1, 300, 200, elements)
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["ready", "missing_cap", "missing_owner", "missing_proof", "background", "private", "app_only", "target_only"],
+)
+def test_native_open_requires_verified_full_screen_drive(monkeypatch, change):
+    from freefall.commands import Command, quote
+
+    async def run():
+        s = session(monkeypatch)
+        s.owner = change != "missing_owner"
+        s.owner_proof = None if change == "missing_proof" else "verified"
+        if change != "missing_cap":
+            s.capabilities.add("input.open_app")
+        if change == "background":
+            s.mode = "background"
+        s.modes = {s.mode}
+        if change in ("private", "app_only"):
+            s.capture_mode = "app"
+        if change in ("private", "target_only"):
+            s.target_app = "Fixture"
+        s.request = AsyncMock()
+        s._require_key_async = AsyncMock(side_effect=ValueError("planner"))
+        s.start_instant = Mock(return_value="instant")
+        b = s.brain(planning=True, model=FakeProvider())
+        assert any('open "Exact display name"' in hint for hint in b.hints) == (change == "ready")
+        if change == "ready":
+            assert await s.start("打开计算器", user=True) == "instant"
+            assert s.start_instant.call_args.args[1].kind == "open"
+            names = [r"C:\Tools\App.exe", "https://example.org", "App --flag"]
+        else:
+            names = ["计算器"]
+        for name in names:
+            with pytest.raises(ValueError, match="planner"):
+                await s.start("open " + name, user=True)
+            cmd = Command("open", {"text": name}, "open " + quote(name))
+            result = await b.executor.execute(cmd, s.ring.newest())
+            assert result.error == "unsupported_app"
+        s.request.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_explorer_verified_by_directory_and_row():
     parent, child, other = "a" * 16, "b" * 16, "c" * 16
     source = listing(parent, "Parent", (child, "测试"))
