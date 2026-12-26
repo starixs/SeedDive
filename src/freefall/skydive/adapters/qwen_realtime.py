@@ -44,6 +44,7 @@ _log = logging.getLogger(__name__)
 MAX_PRESTREAMED_BYTES = 32 * 1024 * 1024  # 32 MiB hard OOM safety cap (~16.6 min @ 16kHz PCM16)
 
 
+_AUTHORIZATION_TTL_S = 300
 hosted_connect = ws_connect
 WireObserver = Callable[[int, str, str | bytes], None]
 _MAX_GOAL_PCM = 16000 * 2 * 20  # 20 s of mono PCM16
@@ -276,6 +277,35 @@ def _authorize(base: str, model: str, token: str) -> None:
         raise HostedError("当前锐识账号未开通千问实时语音。")
 
 
+def _session_update(prompt: str) -> str:
+    return json.dumps(
+        {
+            "type": "session.update",
+            "session": {
+                "modalities": ["text"],
+                "instructions": prompt,
+                "input_audio_format": "pcm16",
+                "turn_detection": None,
+            },
+        }
+    )
+
+
+@dataclass(frozen=True)
+class _AuthorizationKey:
+    base: str
+    model: str
+    token_digest: bytes
+    authorize: Callable
+    fetch_account: Callable
+
+
+@dataclass(frozen=True)
+class _Authorization:
+    key: _AuthorizationKey
+    expires_at: float
+
+
 class _ObservedSocket:
     def __init__(self, ws: ClientConnection, ordinal: int, observer: WireObserver) -> None:
         self._ws = ws
@@ -324,6 +354,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         close_timeout_s: float = WS_CLOSE_TIMEOUT_S,
     ) -> None:
         self.hosted_session = hosted_session
+        self._authorization: _Authorization | None = None
         self.api_key = api_key.strip()
         self.model = model
         self.host = host
@@ -341,6 +372,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # Set before open. The callback must hand off raw data without blocking.
         self.wire_observer: WireObserver | None = None
         self._socket_ordinal = 0
+        self._session_lock = asyncio.Lock()
+        self._handshake_ws: ClientConnection | _ObservedSocket | None = None
         self._ws: ClientConnection | _ObservedSocket | None = None
         self._system_prompt = ""
         self._sent_any_audio = False
@@ -397,9 +430,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._clear_voice_goal()
 
     async def open(self, system_prompt: str) -> None:
-        if self._ws is not None:
-            return
-        self._system_prompt = system_prompt
+        async with self._session_lock:
+            if self._ws is None:
+                await self._open_session(system_prompt)
+
+    async def _open_session(self, system_prompt: str) -> None:
         self._reset_socket_state(preserve_goal=True)
         try:
             await self._connect(system_prompt)
@@ -411,6 +446,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             status = exc.response.status_code if isinstance(exc, InvalidStatus) else getattr(exc, "status_code", None)
             if isinstance(exc, ConnectionClosed) and exc.rcvd:
                 status = exc.rcvd.code - 4000
+            if status in (401, 403):
+                self._authorization = None
             if status not in (402, 429, 500, 502, 503, 504):
                 self._clear_voice_goal()
                 self._recovery_allowed = False
@@ -427,29 +464,38 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
     async def update_system_prompt(self, system_prompt: str) -> None:
         """Refresh instructions on an idle warm socket when session mode/capabilities change."""
-        if system_prompt == self._system_prompt:
+        if self._ws is None:
+            # During dial and handshake only _connect may read acknowledgements.
+            self._system_prompt = system_prompt
             return
-        self._system_prompt = system_prompt
-        if self._ws is None or self._prestreamed:
+        async with self._session_lock:
+            ws = self._ws
+            if ws is None or system_prompt == self._system_prompt:
+                return
+            self._system_prompt = system_prompt
+            if self._prestreamed:
+                return
+            try:
+                await self._ws_send(ws, _session_update(system_prompt))
+                await wait_for_qwen_session(ws, "session.updated", 5)
+            except (Exception, asyncio.CancelledError) as exc:
+                if self._ws is ws:
+                    await self.close(abort=True)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+
+    async def _ensure_authorized(self, base: str, model: str, token: str) -> None:
+        key = _AuthorizationKey(
+            base, model, hashlib.sha256(token.encode()).digest(), _authorize, raixis_auth.fetch_account
+        )
+        cached = self._authorization
+        if cached and cached.key == key and time.monotonic() < cached.expires_at:
             return
-        try:
-            await self._ws_send(
-                self._ws,
-                json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {
-                            "modalities": ["text"],
-                            "instructions": system_prompt,
-                            "input_audio_format": "pcm16",
-                            "turn_detection": None,
-                        },
-                    }
-                ),
-            )
-            await wait_for_qwen_session(self._ws, "session.updated", 5)
-        except Exception:
-            await self.close(abort=True)
+        # Drop the previous identity before I/O. A cancelled lookup cannot publish a late result.
+        self._authorization = None
+        # Only the standard None-on-success contract grants a reusable check.
+        if await asyncio.to_thread(key.authorize, base, model, token) is None:
+            self._authorization = _Authorization(key, time.monotonic() + _AUTHORIZATION_TTL_S)
 
     async def _dial(self):
         if self.hosted_session is None:
@@ -458,16 +504,21 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         base = raixis_auth.api_base()
         url = base.replace("http", "ws", 1) + f"/api/seeddive/v1/realtime?model={self.model}"
         env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip()
-        token = env_token or await asyncio.to_thread(
-            raixis_auth.get_access_token, api_base_url=base, use_env_token=False
-        )
+        try:
+            token = env_token or await asyncio.to_thread(
+                raixis_auth.get_access_token, api_base_url=base, use_env_token=False
+            )
+        except raixis_auth.RaixisAuthError:
+            self._authorization = None
+            raise
         if not token:
+            self._authorization = None
             raise HostedError("请先登录锐识账号。")
         can_refresh = not env_token
         while True:
             stage = "account"
             try:
-                await asyncio.to_thread(_authorize, base, self.model, token)
+                await self._ensure_authorized(base, self.model, token)
                 stage = "upgrade"
                 return await self._upgrade(
                     hosted_connect,
@@ -483,6 +534,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if refusal:
                     raise refusal from None
                 status = exc.response.status_code if isinstance(exc, InvalidStatus) else exc.status_code
+                if status in (401, 403):
+                    self._authorization = None
                 if status != 401 or not can_refresh:
                     raise
                 can_refresh = False
@@ -503,6 +556,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         )
 
     async def _connect(self, system_prompt: str) -> None:
+        self._system_prompt = system_prompt
         raw = await self._dial()
 
         def check(error):
@@ -514,37 +568,33 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             ws: ClientConnection | _ObservedSocket = _ObservedSocket(raw, self._socket_ordinal, self.wire_observer)
         else:
             ws = raw
-        self._ws = ws
+        self._handshake_ws = ws
         try:
             task = asyncio.current_task()
             if task and task.cancelling():
                 raise asyncio.CancelledError
             await wait_for_qwen_session(ws, "session.created", 10, on_error=check)
-            await self._ws_send(
-                ws,
-                json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {
-                            "modalities": ["text"],
-                            "instructions": system_prompt,
-                            "input_audio_format": "pcm16",
-                            "turn_detection": None,
-                        },
-                    }
-                ),
-            )
-            await wait_for_qwen_session(ws, "session.updated", on_error=check)
+            # Publish only after the latest instructions have been acknowledged.
+            while self._handshake_ws is ws:
+                prompt = self._system_prompt
+                await self._ws_send(ws, _session_update(prompt))
+                await wait_for_qwen_session(ws, "session.updated", on_error=check)
+                if self._handshake_ws is ws and prompt == self._system_prompt:
+                    self._ws, self._handshake_ws = ws, None
+                    return
+            raise asyncio.CancelledError
         except BaseException:
-            if self._ws is ws:
-                await self.retire_socket(abort=True)
+            if self._handshake_ws is ws:
+                self._handshake_ws = None
+                if self._ws is None:
+                    self._recovery_allowed = True
+                    self._reset_socket_state(preserve_goal=True)
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                with suppress(Exception):
+                    transport.abort()
             else:
-                transport = getattr(ws, "transport", None)
-                if transport is not None:
-                    with suppress(Exception):
-                        transport.abort()
-                else:
-                    await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
+                await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
             raise
 
     async def close(self, *, abort: bool = False) -> None:
@@ -564,7 +614,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     def detach_socket(self, *, abort: bool = False, preserve_goal: bool = False):
         """Detach and reset the current socket synchronously so a late close cannot hit a newer one."""
         self._recovery_allowed = preserve_goal
-        ws, self._ws = self._ws, None
+        ws = self._ws if self._ws is not None else self._handshake_ws
+        self._ws = self._handshake_ws = None
         self._reset_socket_state(preserve_goal=preserve_goal)
         if ws is not None and abort:
             transport = getattr(ws, "transport", None)
