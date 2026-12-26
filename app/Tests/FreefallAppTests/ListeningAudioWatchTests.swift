@@ -1202,6 +1202,47 @@ func skydiveAccessibilityNoticeFollowsCurrentCapture(provider: String) throws {
     #expect(state.answer == "another problem" && state.problemSettingsPane == .voice)
 }
 
+@MainActor @Test func accessibilityRecoveryDismissesLocalizedOverlayErrorPillWithoutClearingOtherErrors() throws {
+    let state = watchState(FakeMic())
+    state.applyBrainSettings = {}
+    let client = ClientSession(config: SessionConfig())
+    state.session = client
+    state.wire(client)
+
+    let blocked = ErrorEvent(code: "accessibility", message: ScreenCapturer.needsAccessibility)
+    let holdShort = CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short
+
+    // Mirror Capture.swift + ClientSession.heldFrames(.noAccess): error event + localized red error pill.
+    client.events.error(blocked)
+    state.overlay.model.showError(holdShort)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == CompanionNotice.fit(holdShort))
+
+    // Real recovered frame dismisses the localized accessibility error pill.
+    client.noteScreenFrame()
+    deliverWakeFrame(client)
+    #expect(!state.answerIsProblem && state.answer == nil)
+    #expect(state.overlay.model.state == .idle)
+
+    // While live is active, recovery returns the pill to .listening rather than staying .error.
+    state.live = true
+    client.events.error(blocked)
+    state.overlay.model.showError(holdShort)
+    #expect(state.overlay.model.state == .error)
+    client.noteScreenFrame()
+    deliverWakeFrame(client)
+    #expect(state.overlay.model.state == .listening)
+    state.live = false
+
+    // An unrelated error pill (e.g. microphone error) must NOT be cleared by accessibility frame recovery.
+    client.events.error(blocked)
+    state.overlay.model.showError("麦克风不可用")
+    client.noteScreenFrame()
+    deliverWakeFrame(client)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == CompanionNotice.fit("麦克风不可用"))
+}
+
 @MainActor @Test(arguments: [false, true])
 func changingDesktopProviderCannotTransferSkydiveMic(fromArk: Bool) throws {
     let mic = FakeMic()

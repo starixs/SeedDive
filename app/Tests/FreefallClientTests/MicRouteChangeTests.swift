@@ -18,7 +18,10 @@ private final class FakeAudioBackend: AudioInputBackend {
     var tapHandler: ((AVAudioPCMBuffer) -> Void)?
     var onConfigurationChange: (() -> Void)?
     var onGuardedConfigurationChange: ((@escaping () -> Bool) -> Void)?
+    var onRecoverableRenderFailure: ((Error, @escaping () -> Bool) -> Void)?
     var onRuntimeFailure: ((Error, @escaping () -> Bool) -> Void)?
+    var resolvedDeviceIDOverride: UInt32?
+    var onBeforeStart: (() -> Void)?
 
     init(rate: Double = 48_000) {
         self.currentFormat = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
@@ -26,12 +29,14 @@ private final class FakeAudioBackend: AudioInputBackend {
 
     func requestAccess() {}
     func hasInputDevice(_ deviceID: UInt32?) -> Bool { hasDevice }
+    func resolvedInputDeviceID(for deviceID: UInt32?) -> UInt32? { resolvedDeviceIDOverride ?? deviceID }
     func selectDevice(_ deviceID: UInt32?) { selectedDevices.append(deviceID) }
     func tapFormat() -> AVAudioFormat { currentFormat }
     func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
         tapHandler = handler
     }
     func start() throws {
+        onBeforeStart?()
         startCount += 1
         if let startError { throw startError }
     }
@@ -421,5 +426,297 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
             context.stopAndDrain()
         }
         #expect(delivered == 1)
+    }
+
+    @Test func coreAudioBackendTapFormatReflectsLiveSampleRateAndAliveChanges() throws {
+        let stateLock = NSLock()
+        var alive: [UInt32: Bool] = [49: true, 88: true]
+        var channels: [UInt32: Int] = [49: 1, 88: 1]
+        var rates: [UInt32: Double] = [49: 48_000, 88: 48_000]
+        var defaultDev: UInt32? = 49
+
+        let backend = CoreAudioInputBackend(
+            inputChannels: { id in stateLock.withLock { channels[id] ?? 0 } },
+            defaultDeviceID: { stateLock.withLock { defaultDev } },
+            isDeviceAlive: { id in stateLock.withLock { alive[id] ?? false } },
+            nominalSampleRate: { id in stateLock.withLock { rates[id] } },
+            addPropertyListener: { _, _, _, _ in noErr },
+            removePropertyListener: { _, _, _, _ in noErr }
+        )
+
+        let fmt48 = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        backend.seedStagedRouteForTesting(
+            deviceID: 49,
+            preferredDeviceID: nil,
+            followingDefault: true,
+            format: fmt48,
+            inputChannels: 1
+        )
+        #expect(backend.tapFormat().sampleRate == 48_000)
+
+        // Bluetooth switches sample rate from 48 kHz -> 16 kHz before selectDevice runs again.
+        stateLock.withLock { rates[49] = 16_000 }
+        #expect(backend.tapFormat().sampleRate == 16_000)
+
+        // Secondary Bluetooth switch 16 kHz -> 8 kHz is also reflected live.
+        stateLock.withLock { rates[49] = 8_000 }
+        #expect(backend.tapFormat().sampleRate == 8_000)
+
+        // Device unplugged (dead) must report invalid 0 Hz format rather than frozen staged format.
+        stateLock.withLock {
+            alive[49] = false
+            channels[49] = 0
+            defaultDev = nil
+        }
+        #expect(backend.tapFormat().sampleRate == 0)
+    }
+
+    @Test func coreAudioRenderFailureTriggersRouteRecoveryInsteadOfImmediatelyKillingSession() throws {
+        let stateLock = NSLock()
+        let channels: [UInt32: Int] = [49: 1]
+        let rates: [UInt32: Double] = [49: 48_000]
+        let queue = DispatchQueue(label: "test.coreaudio.render.recovery")
+        let backend = CoreAudioInputBackend(
+            inputChannels: { id in stateLock.withLock { channels[id] ?? 0 } },
+            defaultDeviceID: { 49 },
+            isDeviceAlive: { _ in true },
+            nominalSampleRate: { id in stateLock.withLock { rates[id] } },
+            addPropertyListener: { _, _, _, _ in noErr },
+            removePropertyListener: { _, _, _, _ in noErr },
+            listenerQueue: queue
+        )
+        let fmt48 = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let token = backend.seedStagedRouteForTesting(
+            deviceID: 49,
+            preferredDeviceID: nil,
+            followingDefault: true,
+            format: fmt48,
+            inputChannels: 1
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        var runtimeFailures = 0
+        var routeRecoveries = 0
+        backend.onRuntimeFailure = { _, _ in
+            stateLock.withLock { runtimeFailures += 1 }
+            done.signal()
+        }
+        backend.onGuardedConfigurationChange = { isValid in
+            if isValid() {
+                stateLock.withLock { routeRecoveries += 1 }
+            }
+            done.signal()
+        }
+
+        // Simulate 10 AudioUnitRender errors arriving ~30ms after USB unplug / Bluetooth HFP switch.
+        backend.handleRenderFailure(status: kAudioHardwareBadDeviceError, token: token)
+        #expect(done.wait(timeout: .now() + 2) == .success)
+
+        // A render error burst must route through guarded recovery, NOT immediately kill the session via onRuntimeFailure.
+        let (failures, recoveries) = stateLock.withLock { (runtimeFailures, routeRecoveries) }
+        #expect(failures == 0)
+        #expect(recoveries == 1)
+    }
+
+    @Test func micStreamerQuietWindowAndPendingRebuildCatchSameRateDefaultSwapAndSecondBluetoothSwitch() throws {
+        let backend = FakeAudioBackend(rate: 48_000)
+        backend.resolvedDeviceIDOverride = 49
+        let mic = MicStreamer(backend: backend)
+        var now: TimeInterval = 100.0
+        mic.clockNow = { now }
+        mic.selfNotificationQuietWindow = 0.25
+
+        var scheduled: [DispatchWorkItem] = []
+        let schedLock = NSLock()
+        mic.scheduleRecovery = { _, work in
+            schedLock.withLock { scheduled.append(work) }
+        }
+
+        try mic.start()
+        #expect(mic.running)
+
+        // Rebuild once (e.g. initial Bluetooth switch to 16 kHz) to enter the 250ms quiet window.
+        backend.currentFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        mic.handleConfigurationChange()
+        #expect(backend.startCount == 2)
+
+        // Inside the 250ms quiet window, an unchanged self-notification is suppressed.
+        now += 0.05
+        backend.onConfigurationChange?()
+        #expect(schedLock.withLock { scheduled.isEmpty })
+
+        // Still inside the quiet window, system default switches to a different physical mic (49 -> 88)
+        // that happens to share the same 16 kHz / 1ch format -> MUST NOT be swallowed.
+        backend.resolvedDeviceIDOverride = 88
+        backend.onConfigurationChange?()
+        let swapWork = try #require(schedLock.withLock { scheduled.popLast() })
+        swapWork.perform()
+        #expect(backend.startCount == 3)
+
+        // During rebuild (isRebuilding == true), a secondary Bluetooth sample-rate switch (16 kHz -> 8 kHz)
+        // sets pendingConfigChange -> rebuild must notice the live drift and schedule a follow-up rebuild.
+        var injectedPending = false
+        backend.onBeforeStart = { [weak backend] in
+            guard !injectedPending, let backend else { return }
+            injectedPending = true
+            backend.currentFormat = AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1)!
+            backend.onConfigurationChange?()
+        }
+        now += 1.0
+        mic.handleConfigurationChange()
+        let followUp = try #require(schedLock.withLock { scheduled.popLast() })
+        backend.onBeforeStart = nil
+        followUp.perform()
+        #expect(backend.startCount == 5)
+        mic.stop()
+    }
+
+    @Test func coreAudioBackendConcurrentCallbacksDeviceIDAndTapFormatStressTest() throws {
+        let stateLock = NSLock()
+        var rate: Double = 48_000
+        var defaultDev: UInt32? = 49
+        let queue = DispatchQueue(label: "test.coreaudio.stress")
+        let backend = CoreAudioInputBackend(
+            inputChannels: { id in (id == 49 || id == 88) ? 1 : 0 },
+            defaultDeviceID: { stateLock.withLock { defaultDev } },
+            isDeviceAlive: { _ in true },
+            nominalSampleRate: { _ in stateLock.withLock { rate } },
+            addPropertyListener: { _, _, _, _ in noErr },
+            removePropertyListener: { _, _, _, _ in noErr },
+            listenerQueue: queue
+        )
+        let fmt48 = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let fmt16 = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        var token = backend.seedStagedRouteForTesting(deviceID: 49, format: fmt48, inputChannels: 1)
+
+        let group = DispatchGroup()
+        let tokenLock = NSLock()
+        let q1 = DispatchQueue(label: "test.coreaudio.stress.t1")
+        let q2 = DispatchQueue(label: "test.coreaudio.stress.t2")
+        let q3 = DispatchQueue(label: "test.coreaudio.stress.t3")
+
+        // Thread 1: mutates callbacks & preferred device / staged route concurrently
+        group.enter()
+        q1.async {
+            for i in 0..<250 {
+                backend.onConfigurationChange = (i % 2 == 0) ? {} : nil
+                backend.onGuardedConfigurationChange = (i % 2 == 0) ? { _ = $0() } : nil
+                backend.onRecoverableRenderFailure = (i % 2 == 0) ? { _, valid in _ = valid() } : nil
+                backend.onRuntimeFailure = (i % 2 == 0) ? { _, valid in _ = valid() } : nil
+                let nextToken = backend.seedStagedRouteForTesting(
+                    deviceID: (i % 2 == 0) ? 49 : 88,
+                    preferredDeviceID: (i % 3 == 0) ? 49 : nil,
+                    followingDefault: i % 3 != 0,
+                    format: (i % 2 == 0) ? fmt48 : fmt16,
+                    inputChannels: 1
+                )
+                tokenLock.withLock { token = nextToken }
+            }
+            group.leave()
+        }
+
+        // Thread 2: reads tapFormat(), lastSelectionError, resolvedInputDeviceID concurrently
+        group.enter()
+        q2.async {
+            for i in 0..<250 {
+                stateLock.withLock {
+                    rate = (i % 2 == 0) ? 48_000 : 16_000
+                    defaultDev = (i % 2 == 0) ? 49 : 88
+                }
+                _ = backend.tapFormat()
+                _ = backend.lastSelectionError
+                _ = backend.resolvedInputDeviceID(for: nil)
+            }
+            group.leave()
+        }
+
+        // Thread 3: triggers HAL route notifications and render failures concurrently
+        group.enter()
+        q3.async {
+            for i in 0..<250 {
+                let currentToken = tokenLock.withLock { token }
+                backend.handleHALNotification(
+                    change: (i % 2 == 0) ? .sampleRateChanged : .defaultInputChanged,
+                    token: currentToken
+                )
+                backend.handleRenderFailure(status: kAudioHardwareBadDeviceError, token: currentToken)
+            }
+            group.leave()
+        }
+
+        #expect(group.wait(timeout: .now() + 10) == .success)
+        backend.removeRouteListeners()
+        queue.sync {}
+        backend.onConfigurationChange = nil
+        backend.onGuardedConfigurationChange = nil
+        backend.onRecoverableRenderFailure = nil
+        backend.onRuntimeFailure = nil
+    }
+
+    @Test func micStreamerRenderErrorBurstRecoversSessionAndPersistentFailuresTripCircuitBreaker() throws {
+        let backend = FakeAudioBackend(rate: 48_000)
+        let mic = MicStreamer(backend: backend)
+        mic.routeChangeDebounceDelay = 0.18
+        mic.maxRouteChangeRetries = 2
+        mic.maxConsecutiveRenderFailureRecoveries = 2
+
+        var scheduled: [(TimeInterval, DispatchWorkItem)] = []
+        let schedLock = NSLock()
+        mic.scheduleRecovery = { delay, work in
+            schedLock.withLock { scheduled.append((delay, work)) }
+        }
+
+        var chunks: [Data] = []
+        var failures: [MicStreamer.StartError] = []
+        let cbLock = NSLock()
+        mic.onChunk = { d in cbLock.withLock { chunks.append(d) } }
+        mic.onFailure = { err in
+            if let e = err as? MicStreamer.StartError {
+                cbLock.withLock { failures.append(e) }
+            }
+        }
+
+        try mic.start()
+        // Deliver valid audio on healthy stream before USB unplug / Bluetooth HFP switch.
+        backend.tapHandler?(try toneBuffer(format: backend.currentFormat))
+        #expect(mic.running && mic.wantRunning)
+
+        // 10 AudioUnitRender errors arrive (~30ms) BEFORE the 260ms HAL debounce:
+        // must schedule debounced recovery and keep session alive (no terminal failure!).
+        backend.currentFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        backend.onRecoverableRenderFailure?(MicStreamer.StartError.unavailable, { true })
+        #expect(mic.wantRunning)
+        #expect(cbLock.withLock { failures.isEmpty })
+        let recovery1 = try #require(schedLock.withLock { scheduled.popLast() })
+        #expect(abs(recovery1.0 - 0.18) < 0.001)
+
+        // A second render failure while recovery1 is already pending does not double-schedule or kill.
+        backend.onRecoverableRenderFailure?(MicStreamer.StartError.unavailable, { true })
+        #expect(schedLock.withLock { scheduled.isEmpty })
+        #expect(cbLock.withLock { failures.isEmpty })
+
+        // Route recovery executes -> rebuilds cleanly at 16 kHz and streams fresh audio.
+        recovery1.1.perform()
+        #expect(mic.running && mic.wantRunning && backend.startCount == 2)
+        let chunksBefore = cbLock.withLock { chunks.count }
+        backend.tapHandler?(try toneBuffer(format: backend.currentFormat))
+        mic.discardPendingAudio()
+        #expect(cbLock.withLock { chunks.count } > chunksBefore)
+
+        // Now simulate a permanently broken device: rebuilds succeed but produce ZERO valid frames
+        // and immediately hit render error bursts -> trips circuit breaker after maxConsecutiveRenderFailureRecoveries.
+        backend.onRecoverableRenderFailure?(MicStreamer.StartError.unavailable, { true }) // consecutive = 1 (had audio)
+        try #require(schedLock.withLock { scheduled.popLast() }).1.perform()
+        #expect(mic.wantRunning && cbLock.withLock { failures.isEmpty })
+
+        // Rebuild produced 0 audio frames -> consecutive = 2 (still within limit 2)
+        backend.onRecoverableRenderFailure?(MicStreamer.StartError.unavailable, { true })
+        try #require(schedLock.withLock { scheduled.popLast() }).1.perform()
+        #expect(mic.wantRunning && cbLock.withLock { failures.isEmpty })
+
+        // Still 0 audio frames -> consecutive = 3 > 2 -> circuit breaker escalates to terminal failure!
+        backend.onRecoverableRenderFailure?(MicStreamer.StartError.unavailable, { true })
+        #expect(!mic.running && !mic.wantRunning)
+        #expect(cbLock.withLock { failures } == [.unavailable])
     }
 }

@@ -2500,8 +2500,12 @@ final class AppState: ObservableObject {
                 self.problemPane = nil
                 if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
                 let model = self.overlay.model
+                let holdLabels: Set<String> = [
+                    CompanionNotice.fit(CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short),
+                    CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText),
+                ]
                 if model.state == .error, model.confirm == nil,
-                   model.labelText == CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText) {
+                   holdLabels.contains(model.labelText) {
                     model.set(state: self.live ? .listening : .idle)
                 }
             }
