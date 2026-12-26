@@ -2096,7 +2096,7 @@ fn drain_live_stop_ack<T: freefall_client_core::transport::Transport>(
             return false;
         }
         match client.pump(left.min(Duration::from_millis(50))) {
-            Ok(Some(BrainEvent::LiveState(st))) if !st.on => return true,
+            Ok(Some(BrainEvent::LiveState(st))) if !st.on && st.task_active != Some(true) => return true,
             Ok(_) => {}
             Err(_) => return false,
         }
@@ -2925,6 +2925,27 @@ mod tests {
             "qwen3-asr:1.7b"
         );
         assert!(resolve_windows_asr_model(&json!({"asrModel": "evil:model"})).is_err());
+    }
+
+    #[test]
+    fn an_audio_pause_does_not_finish_the_previous_live_session() {
+        use freefall_client_core::fakes;
+        use freefall_client_core::transport::{Transport, mem_pair};
+
+        let (backends, _) = fakes::backends(None);
+        let (end, mut peer) = mem_pair();
+        let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
+
+        // A mute response can arrive after the host requested a full stop.
+        let paused = r#"{"type":"live.state","data":{"on":false,"audio_on":false,"task_active":true}}"#;
+        peer.send_text(paused.into()).unwrap();
+        assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
+
+        peer.send_text(paused.into()).unwrap();
+        peer.send_text(r#"{"type":"live.state","data":{"on":false,"audio_on":false,"task_active":false}}"#.into())
+            .unwrap();
+        assert!(drain_live_stop_ack(&mut client, Duration::from_millis(200)));
+        assert!(client.transport_mut().recv(Duration::ZERO).unwrap().is_none());
     }
 
     #[test]

@@ -192,6 +192,39 @@ fn local_gate_only_releases_the_exact_approved_action_once() {
 }
 
 #[test]
+fn a_cancelled_live_turn_retires_its_card_before_the_next_poll() {
+    for (activity, keep) in [
+        (json!({"who":"agent","active":false,"cancel_actions":true}), false),
+        (json!({"who":"agent","active":false,"interrupted":true}), false),
+        (
+            json!({"who":"agent","active":false,"interrupted":true,"cancel_actions":false}),
+            true,
+        ),
+    ] {
+        let (mut c, _peer, _, h) = fixture();
+        let mut offer = cmd("click 10 20");
+        offer.confirm_handoff = Some(true);
+        offer.sensitive_intent = Some(true);
+        assert_eq!(c.execute(&offer).error.as_deref(), Some("local_ax_guard_confirm"));
+        let id = "local-c1";
+        let summary = c.review.as_ref().unwrap().summary.to_owned();
+        c.handle(&BrainEvent::ConfirmRequest(ConfirmRequest {
+            confirm_id: id.into(),
+            cmd_id: Some("c1".into()),
+            summary,
+            countdown_s: 30.,
+        }))
+        .unwrap();
+        assert!(c.review_active(id));
+
+        let event = BrainEvent::parse(&json!({"type":"live.activity","data":activity}).to_string()).unwrap();
+        c.handle(&event).unwrap();
+        assert_eq!(c.review_active(id), keep);
+        assert!(h.posted.borrow().is_empty());
+    }
+}
+
+#[test]
 fn command_stream_draws_copies_and_clears_without_injecting_input() {
     let (mut c, mut peer, d, h) = fixture();
     for line in [

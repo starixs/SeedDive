@@ -2277,3 +2277,152 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     c.pump(std::time::Duration::from_millis(50)).unwrap();
     assert_eq!(*drawn.borrow(), vec!["rect".to_string()]);
 }
+
+#[test]
+fn epoch_zero_can_be_replaced_but_a_late_release_cannot_drop_the_new_hold() {
+    let (mut c, mut brain, h) = platform_session(Mode::Drive, false, Some("windows"));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.say(ev::COMMANDS, json!({"epoch":0, "cmds":[cmd("old","hold shift")]}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], true);
+    brain.say(
+        ev::COMMANDS,
+        json!({"epoch":1, "cmds":[cmd("next","press a"),cmd("new","hold shift")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][1]["ok"], true);
+    brain.say(ev::COMMANDS, json!({"epoch":0, "cmds":[cmd("late","release shift")]}));
+    c.pump(T).unwrap();
+    let late = brain.expect(ev::COMMAND_RESULTS);
+    assert_eq!(late["results"][0]["error"], "stale_context");
+    assert_eq!(late["results"][0]["observed"]["posted"], "0");
+    let posted: Vec<_> = h.posted.borrow().iter().map(|(_, event)| event.to_string()).collect();
+    assert_eq!(
+        posted,
+        [
+            "key_down shift",
+            "key_up shift",
+            "key_down a",
+            "key_up a",
+            "key_down shift"
+        ]
+    );
+    assert_eq!(h.held.borrow().names(), ["shift"]);
+}
+
+#[test]
+fn a_windows_live_pause_keeps_input_but_an_explicit_stop_retires_it() {
+    let (mut c, mut brain, h) = platform_session(Mode::Drive, false, Some("windows"));
+    let provider = "raixis-realtime:qwen3.8-omni-flash-realtime";
+    c.start_live(Some(provider), false).unwrap();
+    brain.expect(ev::LIVE_START);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.say(
+        ev::COMMANDS,
+        json!({"epoch":2,"cmds":[cmd("hold","hold shift"),cmd("pause","wait 5000"),cmd("next","press a")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], true);
+    c.stop_live(true).unwrap();
+    assert_eq!(brain.expect(ev::LIVE_STOP)["keep_task"], true);
+    assert_eq!(h.held.borrow().names(), ["shift"]);
+
+    c.stop_live(false).unwrap();
+    assert!(h.held.borrow().is_empty());
+    let cancelled = brain.expect(ev::COMMAND_RESULTS);
+    for (i, id) in ["pause", "next"].iter().enumerate() {
+        assert_eq!(cancelled["results"][i]["cmd_id"], *id);
+        assert_eq!(cancelled["results"][i]["error"], "stale_context");
+    }
+    brain.expect(ev::LIVE_STOP);
+    assert!(c.final_gate().last_interrupt_ts() > 0.0);
+    assert_eq!(h.posted.borrow().len(), 2);
+
+    c.start_live(Some(provider), false).unwrap();
+    brain.expect(ev::LIVE_START);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let mut fresh = cmd("fresh", "press b");
+    fresh["seq"] = json!(2);
+    fresh["frame_seq"] = json!(2);
+    brain.say(ev::COMMANDS, json!({"epoch":0,"cmds":[fresh]}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], true);
+    assert_eq!(h.posted.borrow().len(), 4);
+}
+
+#[test]
+fn windows_interrupt_retires_actions_unless_it_only_stops_playback() {
+    for interrupt in [
+        json!({"who":"agent","active":true,"cancel_actions":true}),
+        json!({"who":"agent","active":false,"interrupted":true}),
+        json!({"who":"agent","active":false,"interrupted":true,"cancel_actions":true,"epoch":4}),
+    ] {
+        let (mut c, mut brain, h) = platform_session(Mode::Drive, false, Some("windows"));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+        brain.say(
+            ev::COMMANDS,
+            json!({"cmds":[cmd("hold","hold shift"),cmd("delay","wait 5000"),cmd("up","release shift")]}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], true);
+        brain.say(
+            ev::LIVE_ACTIVITY,
+            json!({"who":"agent","active":false,"interrupted":true,"cancel_actions":false}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(h.held.borrow().names(), ["shift"]);
+        brain.say(
+            ev::LIVE_ACTIVITY,
+            json!({"who":"user","active":true,"manual_input":true,"cancel_actions":true}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(h.held.borrow().names(), ["shift"]);
+        let advances = interrupt["epoch"] == 4;
+        brain.say(ev::LIVE_ACTIVITY, interrupt);
+        c.pump(T).unwrap();
+        assert!(h.held.borrow().is_empty());
+        if advances {
+            assert_eq!(c.final_gate().min_accepted_epoch(), 4);
+        }
+        let reply = brain.expect(ev::COMMAND_RESULTS);
+        assert_eq!(reply["results"].as_array().unwrap().len(), 2);
+        for (i, id) in ["delay", "up"].iter().enumerate() {
+            assert_eq!(reply["results"][i]["cmd_id"], *id);
+            assert_eq!(reply["results"][i]["error"], "stale_context");
+            assert_eq!(reply["results"][i]["observed"]["via"], "none");
+        }
+        let late = command(&mut brain, &mut c, json!([cmd("late", "release shift")]));
+        assert_eq!(late[0]["error"], "stale_context");
+        assert_eq!(h.posted.borrow().len(), 2);
+    }
+}
+
+#[test]
+fn a_hook_fence_unwinds_the_old_hold_even_before_the_monitor_is_polled() {
+    for tagged in [true, false] {
+        let (mut c, mut b, h) = platform_session(Mode::Drive, false, Some("windows"));
+        assert!(c.capture_once().unwrap());
+        let ts = b.expect("media")["ts"].as_f64().unwrap();
+        b.expect(ev::FRAME_META);
+        let mut batch =
+            json!({"frame_ts":ts,"cmds":[cmd("down","hold shift"),cmd("delay","wait 5000"),cmd("up","release shift")]});
+        if tagged {
+            batch["epoch"] = json!(2);
+        }
+        b.say(ev::COMMANDS, batch);
+        c.pump(T).unwrap();
+        assert_eq!(b.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], true);
+        c.final_gate().record_interrupt(ts + 5.0, tagged);
+        c.pump(Duration::ZERO).unwrap();
+        assert!(h.held.borrow().is_empty());
+        assert_eq!(b.expect(ev::COMMAND_RESULTS)["results"][1]["error"], "stale_context");
+    }
+}

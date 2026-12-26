@@ -636,6 +636,88 @@ def test_windows_ui_live_audio_toggles_pause_without_dropping_live_state(monkeyp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("route", ["voice", "text", "retiring", "nack"])
+def test_windows_mic_resume_supersedes_retired_qwen_input(monkeypatch, route):
+    import brain_host
+
+    from freefall import raixis_auth
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.delenv("STARDIVE_FILTER_MIC", raising=False)
+    monkeypatch.setattr(windows_ui, "send", lambda event, **data: None)
+    monkeypatch.setattr(windows_ui, "_paused_live_spec", None)
+    monkeypatch.setattr(windows_ui, "_paused_live_speak", False)
+    monkeypatch.setattr(windows_ui, "_windows_muted_with_task", False)
+
+    async def run():
+        def adapter():
+            return _MultiStepQwenAdapter(asyncio.Event(), asyncio.Event())
+
+        s, ws, old = _make_qwen_session(adapter())
+        s.desktop = windows_ui
+        s.platform = "windows"
+        original = QwenDirectLiveAgent.__init__
+
+        def init(self, session, spec, **kwargs):
+            original(self, session, spec, adapter=adapter(), **kwargs)
+
+        async def no_start(self):
+            pass
+
+        async def pending(self, text, **kwargs):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(QwenDirectLiveAgent, "__init__", init)
+        monkeypatch.setattr(QwenDirectLiveAgent, "start", no_start)
+        monkeypatch.setattr(QwenDirectLiveAgent, "run_text_once", pending)
+        try:
+            old.cancel_tools()
+            old.cancel_tools()
+            old_epoch = old._interrupt_seq
+            assert old_epoch == 2
+            old._active_turn = asyncio.create_task(asyncio.sleep(0))
+            await windows_ui._set_live_audio(s, False)
+            assert old.audio_paused
+            await old._active_turn
+            old._pending_ask_options = ["continue"]
+            if route == "retiring":
+                # A typed reply may beat the scheduled retirement callback.
+                old._retiring = True
+                await windows_ui._submit_live_text(s, "continue")
+            await s.retire_paused_live(old)
+            assert s.live is None
+            assert windows_ui._paused_live_spec == old.spec
+            last = old_epoch
+            if route != "voice":
+                if route != "retiring":
+                    await windows_ui._submit_live_text(s, "continue")
+                typed = s._qwen_text_agent
+                assert typed is not None
+                last = typed._interrupt_seq
+                assert last > old_epoch
+                if route == "nack":
+                    stop = typed.stop_stream
+
+                    async def stop_after_takeover(*args):
+                        assert s.live is None and s._qwen_text_agent is None
+                        data = {"scope": "user-input", "cmd_ids": ["wait", "up"], "released": ["shift"]}
+                        await s.receive(json.dumps({"type": "computer.input.nack", "data": data}))
+                        await stop(*args)
+
+                    monkeypatch.setattr(typed, "stop_stream", stop_after_takeover)
+            await windows_ui._set_live_audio(s, True)
+            assert s.live is not None and s.live is not old
+            # The desktop reuses the wire. A queued wait or hold from the
+            # previous agent must not belong to the new agent's epoch.
+            assert s.live._interrupt_seq == last + 1
+            assert any(e["type"] == "live.state" and e["data"]["on"] for e in ws.events)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_windows_ui_idle_mute_ends_cleanly_and_failed_resume_keeps_task(monkeypatch, capsys):
     def read_sdui() -> list[dict]:
         out = capsys.readouterr().out

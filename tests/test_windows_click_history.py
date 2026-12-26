@@ -153,7 +153,7 @@ def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agen
 
     monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 200, 0, 0, 640, 360))
 
-    def run_text_frame(spec):
+    def run_text_frame(spec, *, desktop=True):
         frame = Frame(jpeg(None), 640, 360, 1.0, seq=1, meta={"client_ts": 1.0})
         recorded_meta = []
         text_agent = NS(
@@ -171,7 +171,7 @@ def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agen
         s.cfg = NS(ring_size=8, provider="raixis:doubao-seed")
         s.ring = ring
         s.display_inbox = None
-        s.desktop = Mock()
+        s.desktop = Mock() if desktop else None
         s.platform = "windows"
         s.owner = "owner"
         s.mode = "drive"
@@ -211,7 +211,15 @@ def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agen
     asyncio.run(session_mod.Session._close_qwen_text_agent(s_hosted))
     assert s_hosted.click_history is None
     assert s_hosted._qwen_text_agent is None
-    assert s_hosted._skydive_text_epoch == 3
+    # The desktop bridge shares its input queue with the next agent.
+    assert s_hosted._skydive_text_epoch == 4
+
+    # The native WebSocket client resets its epoch on a fresh live run.
+    s_wire, meta_wire = run_text_frame(RAIXIS_SKYDIVE, desktop=False)
+    assert s_wire.click_history is None and len(meta_wire) == 1
+    asyncio.run(session_mod.Session._close_qwen_text_agent(s_wire))
+    assert s_wire._qwen_text_agent is None
+    assert s_wire._skydive_text_epoch == 3
 
     s_direct, meta_direct = run_text_frame("qwen-direct:qwen3.8-omni-flash-realtime")
     assert s_direct.click_history is None
