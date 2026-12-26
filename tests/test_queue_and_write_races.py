@@ -373,8 +373,10 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
                 old_ws.finish.set()
                 assert agent._revoke_close_task is not None
                 await agent._revoke_close_task
-                # Waiting must not itself cancel a still-active turn.
-                await asyncio.wait((active,))
+                # Do not schedule another loop turn for an already completed
+                # task. Waiting must not itself cancel a still-active turn.
+                if not active.done():
+                    await asyncio.wait((active,))
 
             assert active.done() and adapter._ws is new_ws
             assert old_ws.closed is True

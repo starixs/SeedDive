@@ -591,12 +591,23 @@ def _show_2048(app_client: App, cells, score: int, *, captured: float = 1.0, won
     s.elements.put(t)
 
 
+def _route_with_board_heartbeat(app: App) -> AsyncMock:
+    # The fake capture source sends no frames during Live startup. Publish a
+    # fresh matching frame and accessibility table when routing completes,
+    # before the single-window strategy performs its own freshness checks.
+    def select(*_):
+        _show_2048(app, START_2048, 0, captured=0.4)
+        return MERGE.name
+
+    return AsyncMock(side_effect=select)
+
+
 def test_fastbrain_typed_text_hands_off_2048_to_local_strategy_with_zero_vision_calls(tmp_path, monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
     app = App(tmp_path)
     s = app.session
     raixis = RaixisProvider("doubao-seed-2-2-turbo", s.cfg)
-    route = AsyncMock(return_value=MERGE.name)
+    route = _route_with_board_heartbeat(app)
     monkeypatch.setattr(raixis, "select_strategy", route)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: raixis)
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
@@ -614,7 +625,7 @@ def test_fastbrain_typed_text_hands_off_2048_to_local_strategy_with_zero_vision_
                 capabilities=["routines", "input.single_window"],
             )
         )
-        _show_2048(app, START_2048, 0)
+        _show_2048(app, START_2048, 0, captured=0.1)
         app.after = lambda c: _show_2048(c, END_2048, 2048, won=True)
 
         adapter = _ScriptedAdapter(["key up\n"])
@@ -640,7 +651,7 @@ def test_fastbrain_live_voice_hands_off_2048_without_upstream_asr_or_vision_key(
     app = App(tmp_path)
     s = app.session
     raixis = RaixisProvider("doubao-seed-2-2-turbo", s.cfg)
-    route = AsyncMock(return_value=MERGE.name)
+    route = _route_with_board_heartbeat(app)
     monkeypatch.setattr(raixis, "select_strategy", route)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: raixis)
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
@@ -662,7 +673,7 @@ def test_fastbrain_live_voice_hands_off_2048_without_upstream_asr_or_vision_key(
                 capabilities=["routines", "input.single_window"],
             )
         )
-        _show_2048(app, START_2048, 0)
+        _show_2048(app, START_2048, 0, captured=0.1)
         app.after = lambda c: _show_2048(c, END_2048, 2048, won=True)
 
         adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
