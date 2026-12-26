@@ -273,7 +273,7 @@ StarDive additions and modifications by Starixs are licensed under the [PolyForm
 
 <blockquote>
 
-- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.25; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
+- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.26; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
 - **[base](https://github.com/starixs/StarDive/tree/base)** preserves the pre-redesign `0.6.0` baseline; see the [integration ledger](docs/base/upstream.md) and [original benchmarks](BENCHMARKS.md) for historical records.
 - Initiated by [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) and independently maintained by Starixs and the community. Brand names indicate compatibility only.
 

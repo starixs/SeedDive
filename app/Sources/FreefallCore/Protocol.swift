@@ -1001,7 +1001,7 @@ public struct UISurfaceClose: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.25"
+    public static let version = "0.0.26"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
