@@ -496,26 +496,27 @@ def test_fast_lane_denial_feedback_context_sync_roi_guard_and_zero_double_dial(m
             # Recorded into ContextManager so subsequent cloud turns remain coherent!
             assert any("open" in a for a in agent.context._live_actions)
 
-            # 3. Pre-click ROI guard aborts fast-lane click when popup mutated target pixels!
-            s.pointer_trail.record_pointer(640.0, 400.0, ts=time.monotonic(), from_client_state=True)
+            # Prepare both grids before taking a fresh pointer sample. Pixel
+            # generation under coverage can outlive the human pointer window.
             popup_img = base_img.copy()
             ImageDraw.Draw(popup_img).rectangle((600, 360, 680, 440), fill=(230, 40, 40))
-            s.ring.push(_frame_with_grid(base_img, seq=2, t=11.0))
-            s.ring.push(_frame_with_grid(popup_img, seq=3, t=11.1))
-            # Force raw_frame=seq 2 via newest check? Wait: ring.newest() is seq 3; simulate raw_frame=seq 2 via _try_local_fast_lane ROI test:
-            # Even when seq 2 is raw_frame and seq 3 mutated, `_newest_roi_frame` catches it!
-            agent._latest_frame = s.ring.latest(2)[0]
-            orig_newest = s.ring.newest
-            # First two `ring.newest()` calls (cursor capture + raw_frame) grab seq 2; `_newest_roi_frame` sees seq 3!
-            calls = {"n": 0}
+            planned = _frame_with_grid(base_img, seq=2, t=11.0)
+            popup = _frame_with_grid(popup_img, seq=3, t=11.1)
+            s.ring.push(planned)
+            newest_roi = agent._newest_roi_frame
 
-            def _raced_newest():
-                calls["n"] += 1
-                return s.ring.latest(2)[0] if calls["n"] <= 2 else orig_newest()
+            def show_popup(raw_frame):
+                # Change the view after planning, at the real pre-dispatch check.
+                assert raw_frame is planned
+                s.ring.push(popup)
+                return newest_roi(raw_frame)
 
-            monkeypatch.setattr(s.ring, "newest", _raced_newest)
+            monkeypatch.setattr(agent, "_newest_roi_frame", show_popup)
+            dispatched = agent.stats["commands_dispatched"]
+            assert s.pointer_trail.record_pointer(640.0, 400.0, ts=time.monotonic(), from_client_state=True)
             await agent.run_text_once("点一下")
-            assert agent.stats["roi_blocks"] >= 1
+            assert agent.stats["roi_blocks"] == 1
+            assert agent.stats["commands_dispatched"] == dispatched
             assert adapter.stream_calls == 1  # fell back cleanly to cloud on fresh frame!
         finally:
             await agent.close()

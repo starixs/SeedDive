@@ -54,7 +54,7 @@ def _frame(seq: int = 1, t: float = 10.0, w: int = 1280, h: int = 800, display: 
         jpeg=_jpeg(w, h),
         width=w,
         height=h,
-        meta={"display": display, "scale": 1, "meta_received": True, "client_ts": seq / 10},
+        meta={"display": display, "scale": 1, "meta_received": True, "client_ts": seq / 10, "captured": seq / 10},
     )
 
 
@@ -93,16 +93,25 @@ class _AckWS:
         self.messages.append(msg)
         if msg.get("type") == "computer.commands" and self.session is not None:
             for item in (msg.get("data") or {}).get("cmds") or []:
-                now = self.session.clock.now()
-                self.session.resolve(item["cmd_id"], {"ok": True, "at": now})
+                # In the simulated client clock each input falls between
+                # two captures. Server receipt can lag behind either one.
                 seq = self.session.ring.seq + 1
+                posted = (seq - 0.5) / 10
+                self.session.resolve(item["cmd_id"], {"ok": True, "at": posted})
+                pixels = _jpeg(*self._size, color=((seq * 41) % 255, 110, 170))
                 next_frame = Frame(
                     seq=seq,
-                    t=now + 0.05,
-                    jpeg=_jpeg(*self._size, color=((seq * 41) % 255, 110, 170)),
+                    t=self.session.clock.now(),
+                    jpeg=pixels,
                     width=self._size[0],
                     height=self._size[1],
-                    meta={"display": self._display, "scale": 1, "meta_received": True, "client_ts": seq / 10},
+                    meta={
+                        "display": self._display,
+                        "scale": 1,
+                        "meta_received": True,
+                        "client_ts": seq / 10,
+                        "captured": seq / 10,
+                    },
                 )
                 self.session.ring.push(next_frame)
 
@@ -212,6 +221,8 @@ def test_qwen_direct_foreground_click_isolates_ai_cursor_from_next_disambiguatio
             )
             assert "cursor=(200,500)" in adapter.seen_user_texts[0]
             assert agent.stats["commands_dispatched"] == 1
+
+            assert len(adapter.seen_user_texts) == 2  # click and its verified follow-up
 
             # Client reports OS cursor where AI clicked (drive) or where human remained (background).
             if mode == "drive":

@@ -5,6 +5,7 @@ non-guide annotation grammar and frame-hold invariants stay covered.
 """
 
 import asyncio
+from functools import partial
 from io import BytesIO
 from unittest.mock import AsyncMock
 
@@ -192,7 +193,10 @@ def test_reply_on_an_invalidated_frame_does_not_complete(monkeypatch, edge):
             s.label = label
             model.stream = stream
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: model)
-            monkeypatch.setattr("freefall.brain.loop.BrainConfig.frames_held_max_s", 0.05)
+            # Patch the constructor used by Session. A dataclass initializer
+            # already captured its defaults, so changing the class attribute
+            # leaves the full 30-second hold in every scenario.
+            monkeypatch.setattr("freefall.server.session.BrainConfig", partial(BrainConfig, frames_held_max_s=0.05))
             task = await s.start("Read the heading", user=True)
             await s.job
             status = await s.call("task_status", id=task["task_id"])

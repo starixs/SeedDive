@@ -84,6 +84,39 @@ def _make_qwen_session(adapter: ModelSessionAdapter) -> tuple[Session, _Capturin
     return s, ws, agent
 
 
+def test_close_does_not_spin_on_a_finished_writer_with_its_discard_callback_pending(monkeypatch):
+    async def run():
+        s = Session(Config(provider="fake:demo", decider="fake", stt="off"), _CapturingWS())
+        finished = asyncio.Event()
+
+        async def write():
+            finished.set()
+
+        writer = asyncio.create_task(write())
+        s._live_writes.add(writer)
+        writer.add_done_callback(s._live_writes.discard)
+        await finished.wait()
+        assert writer.done() and writer in s._live_writes
+
+        # A timeout on this loop cannot interrupt a spin. Fail on the second
+        # attempt to drain the same finished task instead.
+        shield = asyncio.shield
+        seen = False
+
+        def once(task):
+            nonlocal seen
+            if task is writer:
+                assert not seen, "session close revisited a completed write"
+                seen = True
+            return shield(task)
+
+        monkeypatch.setattr(asyncio, "shield", once)
+        await s.close()
+        assert not s._live_writes
+
+    asyncio.run(run())
+
+
 def test_qwen_keep_task_pause_audio_keeps_multistep_turn_and_retires_after_completion():
     async def run():
         gate = asyncio.Event()

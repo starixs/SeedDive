@@ -66,21 +66,27 @@ def test_again_in_a_live_delegate(planner, tab):
 
 
 @pytest.mark.parametrize("tab", [True, False], ids=["tab", "reply"])
-def test_again_in_a_local_mcp_run(planner, tab):
+def test_again_in_a_local_mcp_run(planner, tab, monkeypatch):
     async def run():
         s = local_session(Config(provider="fake", decider="fake"))
         s.cfg.app_response_timeout_s = 0.01
+        wait_for_change = s.ring.wait_change_after
+
+        async def after_input(*args, **kwargs):
+            from freefall.types import Frame
+
+            # Deliver the synthetic frame once dispatch has completed. The MCP
+            # request can return before or after the input has been posted.
+            s.ring.push(Frame(f"changed-{s.ring.seq + 1}".encode(), 64, 40, s.clock.now()))
+            return await wait_for_change(*args, **kwargs)
+
+        monkeypatch.setattr(s.ring, "wait_change_after", after_input)
         async with asyncio.timeout(10), create_connected_server_and_client_session(build(s)) as mcp:
 
             async def task(text):
                 started = await mcp.call_tool("freefall_run_task", {"text": text, "mode": "drive"})
                 assert not started.isError
                 task_id = json.loads(started.content[0].text)["task_id"]
-                if text in ("scroll down", "again"):
-                    from freefall.types import Frame
-
-                    await asyncio.sleep(0.005)
-                    s.ring.push(Frame(b"changed-" + str(s.ring.seq + 1).encode(), 64, 40, s.clock.now()))
                 await s.job
                 result = await mcp.call_tool("freefall_task_status", {"id": task_id})
                 assert not result.isError

@@ -356,12 +356,19 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
             assert agent.submit_text("进行中的长任务")
             await asyncio.wait_for(in_stream.wait(), timeout=2.0)
 
+            active = agent._active_turn
+            assert active is not None and not active.done()
             s.set_memory("")
+            assert active.cancelling() and adapter._ws is None
+            closing = agent._revoke_close_task
+            assert closing is not None
             # Immediately attach a brand-new WS as if a fresh turn opened one.
             new_ws = FakeWS("new")
             adapter._ws = new_ws
-            await asyncio.sleep(0.06)
-
+            # Wait for both real tasks. asyncio.wait never cancels them on timeout.
+            _, pending = await asyncio.wait((active, closing), timeout=2.0)
+            assert not pending
+            assert adapter._ws is new_ws
             assert old_ws.closed is True
             assert new_ws.closed is False, "stale revoke close task must not close replacement socket"
             assert agent._active_turn is None or agent._active_turn.done()
