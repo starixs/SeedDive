@@ -215,8 +215,6 @@ READS_ITS_FRAME = frozenset({"inspect"})
 
 
 _COPY_MAPPING = ("display", "scale", "region")
-_same_scaled_surface = vision.same_scaled_surface
-_same_tiled_surface = vision.same_tiled_surface
 
 
 def _copy_view_changed(frame, latest):
@@ -272,7 +270,7 @@ def _stale_needs_decode(cmd, frame, latest, now) -> bool:
             latest is not None
             and not any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
             and (frame.width, frame.height) != (latest.width, latest.height)
-            and _same_scaled_surface(frame, latest)
+            and vision.matches_capture_sizes(frame, latest)
         )
     if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in READS_ITS_FRAME:
         return False

@@ -286,7 +286,7 @@ def matches_capture_sizes(frame: Frame, latest: Frame) -> bool:
 
 
 def _valid_scale(scale: object) -> bool:
-    return type(scale) in (int, float) and 0 < scale < 1e8
+    return isinstance(scale, (int, float)) and not isinstance(scale, bool) and 0 < scale < 1e8
 
 
 def physical_region_size(region: object, scale: Any) -> tuple[float, float] | None:
@@ -304,6 +304,8 @@ def physical_region_size(region: object, scale: Any) -> tuple[float, float] | No
 
 def same_tiled_surface(frame: Frame, latest: Frame) -> bool:
     """Match both capture sizes after the shared geometry has been checked."""
+    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
+        return False
     if not (frame.meta.get("meta_received") and latest.meta.get("meta_received")):
         return False
     first = (frame.width, frame.height)

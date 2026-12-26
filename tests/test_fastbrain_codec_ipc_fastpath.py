@@ -378,10 +378,10 @@ def _preview_agent(mac, case):
     return agent
 
 
-@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap", "no_executor"])
+@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap"])
 def test_duplex_preview_reuses_jpeg_or_decodes_off_loop(mac, monkeypatch, case):
     async def run():
-        agent = _preview_agent(mac, "legacy" if case == "no_executor" else case)
+        agent = _preview_agent(mac, case)
         duplex = agent.duplex
         speech = duplex.current
         frame = mac.ring.newest()
@@ -393,8 +393,6 @@ def test_duplex_preview_reuses_jpeg_or_decodes_off_loop(mac, monkeypatch, case):
             return image_open(*args, **kwargs)
 
         try:
-            if case == "no_executor":
-                monkeypatch.delattr(type(agent), "_run_vision")
             monkeypatch.setattr(Image, "open", record_open)
             duplex.preview(speech)
             await speech.preview
@@ -449,6 +447,35 @@ def test_duplex_preview_rechecks_speech_after_scaling(mac, monkeypatch, transiti
             else:
                 duplex.transport.commit.assert_not_awaited()
                 assert speech.preview is None
+                assert not agent.context.previewing
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["cancel_tools", "voice_stop", "revoke_memory"])
+def test_duplex_preview_commits_new_speech_after_prior_cancel(mac, action):
+    async def run():
+        agent = _preview_agent(mac, "aligned")
+        await agent.start()
+        try:
+            if action == "cancel_tools":
+                agent.cancel_tools()
+            elif action == "voice_stop":
+                agent._interrupt_for_voice(stop=True)
+            else:
+                agent.revoke_memory()
+            await asyncio.sleep(0)
+            duplex = agent.duplex
+            duplex.transport.commit = AsyncMock()
+            speech = Speech(agent._capture_authority(), (duplex.epoch, "100"), 10.0, False)
+            speech.eou.pcm_buf.extend(bytes(640))
+            duplex.current = duplex.owner = speech
+            duplex.wire_epoch += 1
+            duplex.preview(speech)
+            await speech.preview
+            duplex.transport.commit.assert_awaited_once()
         finally:
             await agent.close()
 

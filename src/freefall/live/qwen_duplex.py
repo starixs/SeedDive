@@ -898,6 +898,8 @@ class QwenDuplex:
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
+        interrupt_seq = getattr(a, "_interrupt_seq", 0)
+        was_cancelled = a._cancel_event.is_set()
         # Custom adapters can request a standalone preview outside the live audio lane.
         standalone = not self.native_stream and self.current is None
 
@@ -915,16 +917,23 @@ class QwenDuplex:
             )
             scaled = passthrough_jpeg(frame.jpeg, frame.width, frame.height, **options)
             if scaled is None:
-                run_vision = getattr(a, "_run_vision", asyncio.to_thread)
-                scaled = await run_vision(scale_frame, frame.jpeg, **options)
+                scaled = await a._run_vision(scale_frame, frame.jpeg, **options)
             # finish() clears current while the same committed speech still owns
             # the prestreamed audio. Keep that prefix instead of appending the quiet tail.
             finalized = self.owner is c and c.eou.state == EOUState.COMMITTED
             stale = self.current is not c and not (self.current is None and (standalone or finalized))
-            if stale or epoch != self.wire_epoch or a._cancel_event.is_set():
+            cancelled_since = (
+                a._closed
+                or getattr(a, "_interrupt_seq", interrupt_seq) != interrupt_seq
+                or (not was_cancelled and a._cancel_event.is_set())
+            )
+            if stale or epoch != self.wire_epoch or cancelled_since:
                 # A finalized utterance must still be able to stream without a prediction.
                 if c.preview is asyncio.current_task():
                     c.preview = None
+                active_preview = self.current.preview if self.current is not None else None
+                if active_preview is None or active_preview.done():
+                    a.context.previewing = False
                 return outputs
             await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
             return outputs
