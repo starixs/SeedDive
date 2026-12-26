@@ -471,6 +471,33 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         #expect(backend.tapFormat().sampleRate == 0)
     }
 
+    @Test func coreAudioBackendInstallTapRejectsDriftedFormatBetweenSelectAndInstall() throws {
+        let backend = CoreAudioInputBackend(
+            inputChannels: { $0 == 49 ? 1 : 0 },
+            defaultDeviceID: { 49 },
+            isDeviceAlive: { _ in true },
+            nominalSampleRate: { _ in 16_000 },
+            addPropertyListener: { _, _, _, _ in noErr },
+            removePropertyListener: { _, _, _, _ in noErr }
+        )
+        let fmt48 = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let fmt16 = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        backend.seedStagedRouteForTesting(
+            deviceID: 49,
+            preferredDeviceID: nil,
+            followingDefault: true,
+            format: fmt48,
+            inputChannels: 1
+        )
+        // Hardware switched to 16 kHz between selectDevice (staged 48 kHz) and installTap:
+        // installTap must refuse mismatched format and tear down staged unit so MicStreamer retries cleanly.
+        #expect(backend.tapFormat().sampleRate == 16_000)
+        #expect(throws: MicStreamer.StartError.unavailable) {
+            try backend.installTap(format: fmt16) { _ in }
+        }
+        #expect(backend.tapFormat().sampleRate == 0)
+    }
+
     @Test func coreAudioRenderFailureTriggersRouteRecoveryInsteadOfImmediatelyKillingSession() throws {
         let stateLock = NSLock()
         let channels: [UInt32: Int] = [49: 1]

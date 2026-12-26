@@ -916,7 +916,16 @@ final class CoreAudioInputBackend: AudioInputBackend {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw selectionErr ?? MicStreamer.StartError.noInputDevice
         }
-        guard let staged = currentStaged, let unit = staged.unit else {
+        guard let staged = currentStaged else {
+            throw selectionErr ?? (hasInputDevice(preferredDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice)
+        }
+        guard abs(format.sampleRate - staged.format.sampleRate) <= 1.0,
+              format.channelCount == staged.format.channelCount else {
+            Self.log.warning("AUHAL staged format (\(staged.format.sampleRate, format: .fixed(precision: 0))Hz/\(staged.format.channelCount)ch) drifted from requested tap format (\(format.sampleRate, format: .fixed(precision: 0))Hz/\(format.channelCount)ch); aborting tap install for retry")
+            teardownUnit()
+            throw MicStreamer.StartError.unavailable
+        }
+        guard let unit = staged.unit else {
             throw selectionErr ?? (hasInputDevice(preferredDeviceID) ? MicStreamer.StartError.unavailable : MicStreamer.StartError.noInputDevice)
         }
         let token: UInt64 = listenerLock.withLock {
