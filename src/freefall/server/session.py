@@ -4127,6 +4127,8 @@ class Session:
                 # Cancel all before waiting so the planner cannot send another
                 # command while the speech recognizer closes, and a Live batch
                 # has let go of the turn before the next request is accepted.
+                live, starts = self.live, self.live_starts
+                deferred_cancel = None
                 waits = []
                 if cancelled:
 
@@ -4161,14 +4163,18 @@ class Session:
                     if waits:
                         # Both waits are bounded. Cancelling this caller must not report
                         # the task settled while the planner still owns its turn.
+                        started = asyncio.get_running_loop().time()
                         drain = asyncio.gather(*waits)
                         try:
                             await asyncio.shield(drain)
-                        except asyncio.CancelledError:
+                        except asyncio.CancelledError as exc:
                             while not drain.done():
                                 with suppress(asyncio.CancelledError):
                                     await asyncio.shield(drain)
-                            raise
+                            # Timed-out workers may still own the turn. Never join them again.
+                            if any(not t.done() for t in (*cancelled, *tools)):
+                                raise
+                            deferred_cancel = exc
                 finally:
                     # _cancelled_job defers to stop() while stopping is set.
                     # The caller may itself have been cancelled during the drain.
@@ -4182,24 +4188,40 @@ class Session:
                 if self._detached_voice_job is not None:
                     detached_provider = self._detached_voice_job.provider
                     self._detached_voice_job = None
-                if self.live is not None and getattr(self.live, "audio_paused", False):
-                    detached_provider = self.live.backend.name
-                    await self.live_stop(notify=False)
+                if self.live is live and self.live_starts == starts and getattr(live, "audio_paused", False):
+                    detached_provider = live.backend.name
+                    if deferred_cancel is None:
+                        await self.live_stop(notify=False)
+                    else:
+                        # Stay on the event pump and use only its remaining drain budget.
+                        budget = max(
+                            STOP_CANCEL_WAIT_TIMEOUT_S if cancelled else 0,
+                            LIVE_TOOL_STOP_WAIT_S if tools else 0,
+                        )
+                        # An additional cancellation can interrupt close after detachment.
+                        # The original cancellation is still re-raised after the off notice.
+                        with suppress(Exception, asyncio.CancelledError):
+                            async with asyncio.timeout_at(started + budget):
+                                await self.live_stop(notify=False)
                 if (
                     notify
                     and self.desktop is None
                     and detached_provider is not None
                     and not self._closed
                     and self.live is None
+                    and self.live_starts == starts
                 ):
                     with suppress(Exception):
-                        await self.emit(
-                            "live.state",
-                            on=False,
-                            audio_on=False,
-                            task_active=False,
-                            provider=detached_provider,
-                        )
+                        async with asyncio.timeout(CANCELLED_STOP_NOTICE_S if deferred_cancel else None):
+                            await self.emit(
+                                "live.state",
+                                on=False,
+                                audio_on=False,
+                                task_active=False,
+                                provider=detached_provider,
+                            )
+                if deferred_cancel is not None:
+                    raise deferred_cancel
             except asyncio.CancelledError:
                 if notify:
                     await self._publish_stop(nack_id, cancelled=True)
