@@ -15,9 +15,9 @@ from freefall.skydive.adapters import qwen_realtime as wire
 from freefall.skydive.context import ContextManager
 from freefall.skydive.dsl import ActionCommand
 from freefall.skydive.lazy_transport import LazyTransport
-from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, until, uploaded
+from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, tone, until, uploaded
 from test_lazy_transport import run_virtual
-from test_mac_speaker_lock import SECOND
+from test_mac_speaker_lock import SECOND, embedding_at
 from test_skydive_hosted import MODEL, Socket
 from test_skydive_ws_window import _Peer, _Turn
 
@@ -200,7 +200,7 @@ def test_short_noise_never_starts_unavailable_probe(monkeypatch, trailing_silenc
             monkeypatch.setattr(duplex, "has_bundled_speech", lambda: False)
             transcribe = AsyncMock(return_value=None)
             monkeypatch.setattr(duplex, "transcribe", transcribe)
-            await mic.feed(22)
+            await mic.feed(14)
             if trailing_silence:
                 await mic.feed(30, SILENCE)
             else:
@@ -209,6 +209,41 @@ def test_short_noise_never_starts_unavailable_probe(monkeypatch, trailing_silenc
             assert lock.state.reason == "too_short"
             assert not transcribe.called
             dial.assert_not_called()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("score", [0.33, 0.42])
+def test_short_command_with_soft_onset_uploads_only_after_verification(monkeypatch, score):
+    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+
+    async def run():
+        seen = []
+
+        def extract(samples):
+            seen.append(len(samples))
+            return embedding_at(score)
+
+        peer = _Peer([_Turn("done ok")])
+        lock = make_lock(extract)
+        async with live(monkeypatch, [peer], lock) as (agent, _, mic, dial):
+            soft = tone(160)
+            await mic.feed(8, soft)
+            await mic.feed(17)
+            assert agent.duplex.current.eou.voiced_ms == 340
+            dial.assert_not_called()
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            # The 150 ms before confirmed onset reaches the encoder, minus edge trimming.
+            assert len(seen) == 1 and 16 * 480 < seen[0] <= 16 * 490
+            if score == 0.33:
+                assert lock.state.reason == "mismatch" and not uploaded(peer)
+                dial.assert_not_called()
+            else:
+                assert lock.state.verified
+                await until(lambda: agent.turn and agent.turn.done())
+                prefix = (resample_pcm16(soft, 24000, 16000) * 8)[-4800:]
+                assert uploaded(peer) == prefix + resample_pcm16(VOICE, 24000, 16000) * 17
 
     asyncio.run(run())
 

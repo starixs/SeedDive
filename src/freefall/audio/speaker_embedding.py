@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 RATE = 16000
 DIM = 192
-THRESHOLD = 0.50
+THRESHOLD = 0.45
 SPEAKER = "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
 
 
@@ -281,15 +281,26 @@ class SpeakerEncoder:
             vad.pop()
         return count
 
-    def extract_16k(self, pcm16: bytes | np.ndarray, *, minimum_s: float = 0.85) -> np.ndarray | None:
+    def extract_16k(
+        self, pcm16: bytes | np.ndarray, *, minimum_s: float = 0.85, allow_untrimmed_short: bool = False
+    ) -> np.ndarray | None:
         np = _numpy()
         samples = _samples(pcm16)
-        active = np.flatnonzero(np.abs(samples) > 0.006)
+        minimum = minimum_s * RATE
+        if not 0 < minimum <= len(samples):
+            return None
+        active = np.flatnonzero(np.abs(samples) > 0.003)
         if not active.size:
             return None
         speech = samples[active[0] : active[-1] + 1]
-        if not 0 < minimum_s * RATE <= len(speech):
-            return None
+        if len(speech) < minimum:
+            # Keep quiet consonants in short VAD-gated segments without allowing zero-padded noise.
+            if not allow_untrimmed_short:
+                return None
+            nz = np.flatnonzero(samples)
+            if not nz.size or (nz[-1] - nz[0] + 1) < minimum:
+                return None
+            speech = samples[nz[0] : nz[-1] + 1]
         vector = self._extract(speech)
         if vector is None:
             return None
