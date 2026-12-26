@@ -327,6 +327,66 @@ def stale(cmd, frame, latest, now):
         return _patch_changed(im_a.crop(box), im_b.crop(box), single_point=single_point)
 
 
+def _local_review_enabled(s):
+    return (
+        getattr(s, "platform", None) == "windows"
+        and getattr(s, "owner", False)
+        and getattr(s, "owner_proof", False)
+        and "input.local_confirm" in s.capabilities
+        and s.mode == "drive"
+        and not s.target_app
+        and s.desktop is None
+    )
+
+
+async def _local_review(s, item, reply, frame, step, stopping):
+    """Keep the original dispatch suspended. Only a zero-delivery refusal may be retried."""
+    refused = {"ok": False, "error": "local_ax_guard_cancelled", "observed": {"via": "none", "posted": "0"}}
+    obs = reply.get("observed")
+    if not isinstance(obs, dict) or obs.get("via") != "none" or obs.get("posted") != "0":
+        return {"ok": False, "error": "bad_command: invalid confirmation receipt"}
+    token, summary = obs.get("confirm_token"), obs.get("confirm_summary")
+    if (
+        not isinstance(token, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", token)
+        or not isinstance(summary, str)
+        or not 0 < len(summary) <= 80
+        or not summary.isprintable()
+        or stopping()
+    ):
+        return refused
+    key = "local-" + item["cmd_id"]
+    await s.label("Waiting for you")
+    try:
+        approved = await s.request(
+            key, "confirm.request", 30, confirm_id=key, cmd_id=item["cmd_id"], summary=summary, countdown_s=30
+        )
+    finally:
+        await s.label("Working")
+    latest = s.ring.newest()
+    if (
+        approved is not True
+        or stopping()
+        or s.stopping
+        or s.guard_tripped()
+        or s.cmd_id != item["cmd_id"]
+        or not _local_review_enabled(s)
+        or _approval_mismatch(frame, latest, s.clock.now()) not in (None, "pixels")
+        or s.frame_hold(latest) is not None
+        or (step and step.target_valid and not step.target_valid())
+    ):
+        return refused
+    # Same line, epoch, mode and geometry. Windows checks the original physical ROI
+    # and focus again even when the original frame has rotated out of the ring.
+    retry = dict(item, seq=latest.seq, frame_seq=latest.seq, confirm_token=token)
+    retry.pop("confirm_handoff")
+    retry.pop("frame_ts", None)  # client uses its own monotonic captured time for this sequence
+    result = await s.request(s.cmd_id, "computer.commands", 30, cmds=[retry])
+    if result and result.get("ok") is False and result.get("error") == "local_ax_guard_confirm":
+        return refused
+    return result
+
+
 def _windows_desktop(s):
     return bool(getattr(s, "desktop", None) and s.platform == "windows" and s.owner and s.mode == "drive")
 
@@ -1689,7 +1749,18 @@ class WireSink(Executor):
             step.record_command(item, None)
         if getattr(s, "private_click_negotiated", False) and cmd.verb in MUTATING | {"release", "move"}:
             s.private_table_span = None
+        handoff = (
+            _local_review_enabled(s)
+            and cmd.verb in {"click", "double", "press", "hold", "type"}
+            and not item.get("readonly_mode")
+            and not item.keys() & {"element", "single_window", "after_click", "private_click_seq", "open_folder"}
+            and self.strategy_guard is None
+        )
+        if handoff:
+            item["confirm_handoff"] = True
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        if handoff and reply and reply.get("ok") is False and reply.get("error") == "local_ax_guard_confirm":
+            reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
             step.record_command(None, reply)
         if step and step.trace:

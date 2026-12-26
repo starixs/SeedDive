@@ -167,6 +167,16 @@ fn client_payloads_fit_the_spec() {
             pointer: Point { x: 1.0, y: 2.0 },
         },
     );
+    keys_fit(
+        &s,
+        "UIAction",
+        &UiAction {
+            surface_id: "countdown_1".into(),
+            action: "timer_done".into(),
+            epoch: Some(3),
+            context: Some(serde_json::Map::new()),
+        },
+    );
     let me = TargetBinding { pid: 1, start_time: 2 };
     let node = AxNode {
         role: "button".into(),

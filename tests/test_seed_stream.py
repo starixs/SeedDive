@@ -151,7 +151,10 @@ def test_native_live_loopback(desktop, monkeypatch):
                     await peers[0].send(json.dumps(event))
                 await until(
                     lambda: any(
-                        kind == "live.activity" and d.get("who") == "agent" and d.get("active") is False and not d.get("interrupted")
+                        kind == "live.activity"
+                        and d.get("who") == "agent"
+                        and d.get("active") is False
+                        and not d.get("interrupted")
                         for kind, d in messages
                     )
                 )

@@ -29,6 +29,12 @@ final class AppNotesModel: ObservableObject {
     func add(app: String, note: String, done: @escaping (Bool) -> Void = { _ in }) {
         run(AppNotes.addArguments(app: app, note: note), done: done)
     }
+    func update(app: String, index: Int, note: String, done: @escaping (Bool) -> Void = { _ in }) {
+        run(AppNotes.updateArguments(app: app, index: index, note: note), done: done)
+    }
+    func removeLine(app: String, index: Int, done: @escaping (Bool) -> Void = { _ in }) {
+        run(AppNotes.removeLineArguments(app: app, index: index), done: done)
+    }
     func remove(app: String) { run(AppNotes.removeArguments(app: app)) }
 
     private func run(_ arguments: [String], done: @escaping (Bool) -> Void = { _ in }) {

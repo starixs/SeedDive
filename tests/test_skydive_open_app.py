@@ -198,8 +198,9 @@ def test_open_wire(case, monkeypatch):
             if case in ("correct", "retry"):
                 peer.answers = iter(["open Other" if case == "correct" else "open QUARTZ FINCH", "done checked"])
                 await agent._run_utterance(_pcm24k_tone(), interrupted=True)
-                if case == "correct":
-                    expected.append('open "Other"')
+                expected.append('open "Other"' if case == "correct" else 'open "QUARTZ FINCH"')
+                if case == "retry":
+                    assert agent.stats["last_error"] == "effect_unknown"
                 assert commands == expected
                 assert sum(m["type"] == "response.create" for m in peer.sent) == (3 if case == "correct" else 2)
         finally:
@@ -381,7 +382,8 @@ def test_windows_desktop_open_wire(case, monkeypatch):
     "outcome",
     ["foreground", "lost", "background", "frozen", "older", "no_capture", "no_query", "interrupted", "readonly"],
 )
-def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome):
+@pytest.mark.parametrize("text_input", [False, True])
+def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome, text_input):
     from unittest.mock import AsyncMock, Mock
 
     from freefall.server import windows_click
@@ -396,7 +398,15 @@ def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome):
         foreground = [(100, 4242, 0, 0, 640, 400)]
         monkeypatch.setattr(windows_click, "foreground", lambda point=None: foreground[0])
         agent = QwenDirectLiveAgent(s, heartbeat_s=0.25)
-        recorded, reads = [], []
+        recorded, reads, query_labels = [], [], []
+        feedback_labels = []
+        reply = agent._emit_reply
+
+        async def send_reply(*args, **kwargs):
+            feedback_labels.append(s.status)
+            await reply(*args, **kwargs)
+
+        monkeypatch.setattr(agent, "_emit_reply", send_reply)
         retire = AsyncMock()
         remember = Mock()
         monkeypatch.setattr(agent, "_retire_prestreamed_audio", retire)
@@ -419,6 +429,7 @@ def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome):
             return ["ok"]
 
         async def read(key, kind, timeout, **data):
+            query_labels.append(s.status)
             reads.append((kind, data.get("open_cmd_id")))
             if outcome == "interrupted":
                 agent._cancel_event.set()
@@ -429,14 +440,21 @@ def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome):
         try:
             frame(1)
             readonly = outcome == "readonly"
-            handled = await agent._try_local_fast_lane("请打开飞书。", prestreamed_audio=True, readonly=readonly)
+            handled = await agent._try_local_fast_lane(
+                "请打开飞书。", prestreamed_audio=not text_input, readonly=readonly, text_input=text_input
+            )
             assert handled is not readonly
             assert recorded == ([] if readonly else ['open "飞书"'])
-            assert retire.await_count == int(not readonly)
+            assert retire.await_count == int(not readonly and not text_input)
             assert not peer.sent
             unverified = ("readonly", "frozen", "older", "no_query", "no_capture")
             queries = 0 if outcome in unverified else 2 if outcome == "background" else 1
             assert reads == [("ax.query", "c1")] * queries
+            if text_input and not readonly:
+                assert query_labels == ["Working"] * queries
+                if outcome not in ("foreground", "interrupted"):
+                    assert feedback_labels == ["Working"]
+                assert s.status == "Listening"
             if outcome == "foreground":
                 remember.assert_called_once_with('open "飞书"', "ok")
                 assert agent._target_valid()
@@ -604,7 +622,7 @@ def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
     asyncio.run(run())
 
 
-def test_windows_roi_mutation_reobserves_and_resets_counter_after_success(monkeypatch):
+def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
     import brain_host
     from freefall.server import windows_click, windows_ui
 
@@ -658,7 +676,7 @@ def test_windows_roi_mutation_reobserves_and_resets_counter_after_success(monkey
                 await agent.turn
             assert agent.stats["roi_blocks"] == 1
             assert commands == ["click 320 200"]
-            assert agent._stale_observe_count == 0
+            assert step_calls == 2
             replies = [
                 m["data"]["text"]
                 for m in app.messages

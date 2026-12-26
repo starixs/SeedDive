@@ -49,8 +49,12 @@ let package = Package(
     targets: [
         // Pure Foundation: protocol, parser, mapping, event planning, kill switch.
         .target(name: "FreefallCore", swiftSettings: v5),
-        // Tiny Objective-C bridge for catching NSExceptions thrown by AVFAudio.
-        .target(name: "FreefallObjCBridge"),
+        // Tiny Objective-C bridge for catching NSExceptions thrown by AVFAudio
+        // and preserving exact ObjC block identity for CoreAudio HAL listeners.
+        .target(
+            name: "FreefallObjCBridge",
+            linkerSettings: [.linkedFramework("CoreAudio")]
+        ),
         // macOS frameworks: capture, audio, executor, input tap, overlay, session.
         .target(
             name: "FreefallClient",

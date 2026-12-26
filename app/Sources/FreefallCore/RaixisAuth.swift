@@ -17,6 +17,51 @@ public enum RaixisAccount {
         edition == .official
     }
 
+    public struct OnboardingUnlock: Equatable, Sendable {
+        public let status: String
+        public let totalUnlockable: Int
+        public let unlockedCredits: Int
+        public let remainingCredits: Int
+        public let unlockedStage: Int
+        public let totalStages: Int
+        public let activeDays: Int
+        public let totalValidCalls: Int
+        public let nextStage: Int?
+        public let nextRewardCredits: Int
+        public let nextRequirement: String?
+        public let expiresAt: String?
+
+        public init(
+            status: String,
+            totalUnlockable: Int = 0,
+            unlockedCredits: Int = 0,
+            remainingCredits: Int = 0,
+            unlockedStage: Int = 0,
+            totalStages: Int = 4,
+            activeDays: Int = 0,
+            totalValidCalls: Int = 0,
+            nextStage: Int? = nil,
+            nextRewardCredits: Int = 0,
+            nextRequirement: String? = nil,
+            expiresAt: String? = nil
+        ) {
+            self.status = status
+            self.totalUnlockable = totalUnlockable
+            self.unlockedCredits = unlockedCredits
+            self.remainingCredits = remainingCredits
+            self.unlockedStage = unlockedStage
+            self.totalStages = totalStages
+            self.activeDays = activeDays
+            self.totalValidCalls = totalValidCalls
+            self.nextStage = nextStage
+            self.nextRewardCredits = nextRewardCredits
+            self.nextRequirement = nextRequirement
+            self.expiresAt = expiresAt
+        }
+
+        public var isActive: Bool { status == "active" && remainingCredits > 0 }
+    }
+
     public struct Profile: Equatable, Sendable {
         public let email: String
         public let displayName: String
@@ -26,10 +71,15 @@ public enum RaixisAccount {
         public let jevAvailable: Bool
         public let realtimeAvailable: Bool
         public let skydiveAvailable: Bool
+        public let timedCredits: Int
+        public let timedCreditsExpiresAt: String?
+        public let onboardingUnlock: OnboardingUnlock?
 
         public init(email: String, displayName: String, credits: Int, creditDebt: Int = 0,
                     rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false,
-                    realtimeAvailable: Bool = false, skydiveAvailable: Bool = false) {
+                    realtimeAvailable: Bool = false, skydiveAvailable: Bool = false,
+                    timedCredits: Int = 0, timedCreditsExpiresAt: String? = nil,
+                    onboardingUnlock: OnboardingUnlock? = nil) {
             self.email = email
             self.displayName = displayName
             self.credits = credits
@@ -38,6 +88,9 @@ public enum RaixisAccount {
             self.jevAvailable = jevAvailable
             self.realtimeAvailable = realtimeAvailable
             self.skydiveAvailable = skydiveAvailable
+            self.timedCredits = timedCredits
+            self.timedCreditsExpiresAt = timedCreditsExpiresAt
+            self.onboardingUnlock = onboardingUnlock
         }
 
         public var label: String {
@@ -69,6 +122,21 @@ public enum RaixisAccount {
             init(from decoder: Decoder) { value = try? T(from: decoder) }
         }
 
+        private struct RawOnboardingUnlock: Decodable {
+            let status: String?
+            let total_unlockable: IntLike?
+            let unlocked_credits: IntLike?
+            let remaining_credits: IntLike?
+            let unlocked_stage: IntLike?
+            let total_stages: IntLike?
+            let active_days: IntLike?
+            let total_valid_calls: IntLike?
+            let next_stage: IntLike?
+            let next_reward_credits: IntLike?
+            let next_requirement: String?
+            let expires_at: String?
+        }
+
         private struct RawProfile: Decodable {
             let ok: Bool?
             let authenticated: Bool?
@@ -81,6 +149,9 @@ public enum RaixisAccount {
             let jev_available: Bool?
             let realtime_available: Capability<Bool>?
             let realtime_models: Capability<[String]>?
+            let timed_credits: Capability<IntLike>?
+            let timed_credits_expires_at: Capability<String>?
+            let onboarding_unlock: Capability<RawOnboardingUnlock>?
         }
 
         /// Parse JSON printed by `stardive whoami --json` or `stardive login --json`.
@@ -96,9 +167,36 @@ public enum RaixisAccount {
             let credits = raw.credits?.value ?? 0
             let creditDebt = raw.credit_debt?.value ?? 0
             let url = RaixisAccount.validatedRechargeURL(raw.recharge_url)
+            let timedCredits = max(0, raw.timed_credits?.value?.value ?? 0)
+            let timedExpires = raw.timed_credits_expires_at?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let timedCreditsExpiresAt = (timedExpires?.isEmpty == false) ? timedExpires : nil
+            let onboardingUnlock: OnboardingUnlock? = {
+                guard let u = raw.onboarding_unlock?.value,
+                      let status = u.status?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !status.isEmpty
+                else { return nil }
+                let req = u.next_requirement?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let exp = u.expires_at?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return OnboardingUnlock(
+                    status: status,
+                    totalUnlockable: max(0, u.total_unlockable?.value ?? 0),
+                    unlockedCredits: max(0, u.unlocked_credits?.value ?? 0),
+                    remainingCredits: max(0, u.remaining_credits?.value ?? 0),
+                    unlockedStage: max(0, u.unlocked_stage?.value ?? 0),
+                    totalStages: max(1, u.total_stages?.value ?? 4),
+                    activeDays: max(0, u.active_days?.value ?? 0),
+                    totalValidCalls: max(0, u.total_valid_calls?.value ?? 0),
+                    nextStage: u.next_stage?.value,
+                    nextRewardCredits: max(0, u.next_reward_credits?.value ?? 0),
+                    nextRequirement: (req?.isEmpty == false) ? req : nil,
+                    expiresAt: (exp?.isEmpty == false) ? exp : nil
+                )
+            }()
             return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt, rechargeURL: url,
                            jevAvailable: raw.jev_available == true, realtimeAvailable: raw.realtime_available?.value == true,
-                           skydiveAvailable: raw.realtime_models?.value?.contains(LiveProviders.skydiveModel) == true)
+                           skydiveAvailable: raw.realtime_models?.value?.contains(LiveProviders.skydiveModel) == true,
+                           timedCredits: timedCredits, timedCreditsExpiresAt: timedCreditsExpiresAt,
+                           onboardingUnlock: onboardingUnlock)
         }
     }
 
