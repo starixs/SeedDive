@@ -2740,7 +2740,7 @@ public final class ClientSession {
     }
 
     private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
-                                             mapping: Mapping, history: FrameHistory) -> Bool {
+                                             mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
         var targets = [point]
         if case .drag(_, _, let x, let y) = command { targets.append((x, y)) }
@@ -2774,9 +2774,10 @@ public final class ClientSession {
                     let location = (target.x * grid.width / base.width, target.y * grid.height / base.height)
                     let scaledRadius = max(1, (radius * grid.width + base.width - 1) / base.width,
                                            (radius * grid.height + base.height - 1) / base.height)
+                    let scaled = grid.width != current.width || grid.height != current.height
                     if FinalReviewGate.isROIMutated(
                         source: grid, latest: current, around: location, patchRadius: scaledRadius,
-                        lumaThreshold: FrameGate().threshold, allowCaretBlink: false,
+                        lumaThreshold: scaled || afterMove ? 16 : FrameGate().threshold, allowCaretBlink: true,
                         allowScaledSameSurface: sameSurface && entries[ref].display == mapping.display
                     ) { return false }
                 }
@@ -3028,7 +3029,7 @@ public final class ClientSession {
         }
         let acting = directReview && (backend.mode == .drive || backend.mode == .background)
         let reviewAct = acting && config.confirmations
-        let checkPatch = acting && ["click", "double", "drag", "scroll"].contains(command.verb)
+        let checkPatch = acting && ["click", "double", "drag", "scroll", "move"].contains(command.verb)
         let clickTargetCommand = acting && (command.verb == "click" || command.verb == "double")
         let reviewClick = reviewAct && (command.verb == "click" || command.verb == "double")
         let keyChordRisk: String? = {
@@ -3191,13 +3192,14 @@ public final class ClientSession {
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
             let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
             var checkedSeq: UInt32?
-            func patchIsCurrent() -> Bool {
+            func patchIsCurrent(afterMove: Bool = false) -> Bool {
                 guard validatePatch else { return true }
                 guard let seq = cmd.frame_seq, let mapping else { return false }
                 let snapshot = self.history
                 guard let last = snapshot.latest?.seq else { return false }
                 if checkedSeq == last { return true }
-                guard Self.liveTargetsUnchanged(command, since: seq, mapping: mapping, history: snapshot) else {
+                guard Self.liveTargetsUnchanged(command, since: seq, mapping: mapping,
+                                                history: snapshot, afterMove: afterMove) else {
                     return false
                 }
                 checkedSeq = last
@@ -3354,7 +3356,8 @@ public final class ClientSession {
                     if backend.postedCount == postedBefore || (validatePatch && !buttonPressedOnce && backend.held.button == nil) {
                         // Discovery itself can outlive the original receiver.
                         if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
-                        if !patchIsCurrent() {
+                        let afterMove = clickTargetCommand && backend.postedCount == postedBefore + 1
+                        if !patchIsCurrent(afterMove: afterMove) {
                             self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                             return "stale_target"
                         }

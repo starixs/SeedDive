@@ -1,4 +1,5 @@
 import ApplicationServices
+import CoreVideo
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -195,7 +196,113 @@ import Testing
         #expect(poster.log.isEmpty)
     }
 
-    @Test func hoverMutationIsCheckedAgainBeforeButtonDown() async throws {
+    nonisolated private static func inspectFrames(_ change: String) async throws -> [CapturedFrame] {
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
+        var frames = [CapturedFrame]()
+        var options = CaptureOptions()
+        options.emitTileGrid = false
+        let capture = ScreenCapturer(options: options, clock: SessionClock()) { frames.append($0) }
+        defer { capture.stop() }
+        capture.display = area
+        capture.fullDisplay = area
+        capture.secureFields = { _ in .mask([]) }
+        capture.setSkydiveSampling(true)
+        #expect(!capture.configuration(for: area).showsCursor)
+        #expect(!capture.configuration(for: area, maxEdge: 2048).showsCursor)
+
+        func picture(_ width: Int, _ height: Int, _ content: String) throws -> CVPixelBuffer {
+            var buffer: CVPixelBuffer?
+            try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+            let pb = try #require(buffer)
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = try #require(CVPixelBufferGetBaseAddress(pb))
+            for y in 0..<height {
+                let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(pb)).assumingMemoryBound(to: UInt32.self)
+                row.update(repeating: content == "page" ? 0xff333333 : 0xffeeeeee, count: width)
+                let dy = abs(y - height / 2 - (content == "scroll" ? 18 : 0))
+                if content == "corners" && (y < 20 || y >= height - 20) {
+                    row.advanced(by: y < 20 ? 0 : width - 20).update(repeating: 0xff000000, count: 20)
+                }
+                if content == "popup", dy < width / 20 {
+                    row.advanced(by: width / 3).update(repeating: 0xff303030, count: width / 3)
+                } else if dy < width / 100 {
+                    // A subpixel edge crosses the two different point-sampling phases.
+                    let edge = width / 2 + (content == "button" ? width / 90 : width / 500)
+                    row.advanced(by: width / 2 - width / 50).update(
+                        repeating: 0xff222222, count: edge - (width / 2 - width / 50))
+                    if content != "button" { row[edge] = width == 1280 ? 0xff888888 : 0xffeeeeee }
+                    if content == "icon" && dy < 5 {
+                        row.advanced(by: width / 2 - 12).update(repeating: 0xffeeeeee, count: 8)
+                    }
+                }
+            }
+            return pb
+        }
+
+        let cruise = try picture(1280, 831, "static")
+        let inspect = try picture(2048, 1330, ["dismissed", "revert"].contains(change) ? "popup" : "static")
+        let after = try picture(1280, 831, change == "revert" ? "popup" : change)
+        capture.queue.sync {
+            capture.now = { 0 }
+            capture.process(cruise, status: .complete, displayTime: nil, captured: 0)
+            capture.now = { 0.1 }
+            capture.process(inspect, status: .complete, displayTime: nil, captured: 0.1, fromSnapshot: true, maxEdge: 2048)
+            capture.now = { 0.4 }
+            capture.process(after, status: .complete, displayTime: nil, captured: 0.4)
+        }
+        if change == "static" {
+            #expect(frames.count == 2)
+            capture.queue.sync {
+                capture.now = { 1.2 }
+                capture.process(after, status: .idle, displayTime: nil, captured: 1.2)
+            }
+            #expect(frames.last?.lumaGrid?.width == 1280)
+            // Two distant edits produce a real full-screen diff around an unchanged target.
+            let corners = try picture(1280, 831, "corners")
+            capture.queue.sync {
+                capture.now = { 1.5 }
+                capture.process(corners, status: .complete, displayTime: nil, captured: 1.5)
+            }
+            #expect(frames.last?.changedRect == [0, 0, 1280, 831])
+        } else if change == "revert" {
+            capture.queue.sync {
+                capture.now = { 0.7 }
+                capture.process(cruise, status: .complete, displayTime: nil, captured: 0.7)
+            }
+        }
+        try #require(frames.count == (["static", "revert"].contains(change) ? 4 : 3))
+        #expect(frames[1].width == 2048 && frames[1].height == 1330)
+        #expect(frames[2].width == 1280 && frames[2].height == 831)
+        return frames
+    }
+
+    @Test(.serialized, arguments: ["static", "button", "icon", "popup", "dismissed", "scroll", "page", "revert"])
+    func inspectToCruiseClick(_ change: String) async throws {
+        let frames = try await Self.inspectFrames(change)
+        let poster = RecordingPoster()
+        let s = session(poster)
+        s.history = FrameHistory()
+        for frame in frames { s.recordFrame(frame) }
+        let out = try await send("click 1024 665", to: s, seq: 2)
+        #expect(out.ok == (change == "static"))
+        #expect(out.error == (change == "static" ? nil : "stale_target"))
+        #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == (change == "static" ? 1 : 0))
+    }
+
+    @Test(arguments: [1, 4]) func distinguishCaretFromStatusLight(rows: Int) async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        var samples = grid().samples
+        for row in 78..<(78 + rows) { samples[row * FrameGate.cols + 128] = 255 }
+        let caret = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800, samples: samples)
+        s.history.record(seq: 2, ts: s.clock.now(), changedRect: [640, 390, 1, 20], grid: caret, display: display)
+        let result = try await send("click 640 400", to: s)
+        #expect(result.ok == (rows == 4))
+        #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == (rows == 4 ? 1 : 0))
+    }
+
+    @Test(arguments: [false, true]) func hoverMutationIsCheckedAgainBeforeButtonDown(weakHover: Bool) async throws {
         final class HoverPoster: EventPoster {
             var sent: [OSEvent.Kind] = []
             var onMove: () -> Void = {}
@@ -206,13 +313,19 @@ import Testing
         }
         let poster = HoverPoster()
         let s = session(poster)
-        let next = grid(640)
+        let next = weakHover ? FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                                             samples: grid(640).samples.map { $0 == 240 ? 52 : $0 }) : grid(640)
         let area = display
         poster.onMove = { [weak s] in
             guard let s else { return }
             s.history.record(seq: 2, ts: s.clock.now(), changedRect: [640, 400, 15, 5], grid: next, display: area)
         }
         let result = try await send("click 640 400", to: s)
+        if weakHover {
+            #expect(result.ok)
+            #expect(poster.sent == [.mouseMove, .mouseDown, .mouseUp])
+            return
+        }
         #expect(result.error == "stale_target")
         #expect(result.via == "hid-events" && result.observed["posted"] == "1")
         #expect(poster.sent == [.mouseMove])
@@ -243,7 +356,7 @@ import Testing
         #expect(poster.log.isEmpty)
     }
 
-    @Test(arguments: ["drag", "offset", "no-prompts", "late"])
+    @Test(arguments: ["drag", "move", "offset", "no-prompts", "late"])
     func rejectChangedPatchBeforeDispatch(_ kind: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, mode: kind == "late" ? .background : .drive,
@@ -266,7 +379,8 @@ import Testing
         } else {
             update()
         }
-        let result = try await send(kind == "drag" ? "drag 100 100 640 400" : "click 640 400",
+        let line = kind == "move" ? "move 640 400" : "click 640 400"
+        let result = try await send(kind == "drag" ? "drag 100 100 640 400" : line,
                                     to: s, epoch: kind == "drag" ? nil : 0)
         #expect(result.error == "stale_target")
         #expect(poster.log.isEmpty)

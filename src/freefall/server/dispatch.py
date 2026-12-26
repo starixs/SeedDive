@@ -1314,12 +1314,12 @@ class WireSink(Executor):
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
             # A direct live client (macOS Skydive) performs native sub-millisecond
-            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll;
+            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll/move;
             # skip redundant server-side Pillow JPEG decoding only for those natively guarded verbs.
             skip_server_pixel_stale = bool(
                 self.live_step is not None
                 and s.direct_live_client
-                and cmd.verb in ("click", "double", "drag", "scroll")
+                and cmd.verb in ("click", "double", "drag", "scroll", "move")
             )
             outdated = not check_approval and not skip_server_pixel_stale and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
