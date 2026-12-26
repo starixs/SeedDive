@@ -41,6 +41,26 @@ def test_regenerating_the_page_cannot_hide_a_whole_missing_group(tmp_path, run, 
     assert group in failed[0]["reason"]
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_a_current_page_cannot_hide_stale_or_missing_model_picks(tmp_path, monkeypatch, capsys, missing):
+    shutil.copytree(bench.ROOT / "benchmarks", tmp_path / "benchmarks")
+    shutil.copyfile(bench.ROOT / "BENCHMARKS.md", tmp_path / "BENCHMARKS.md")
+    picks = tmp_path / "src/freefall/model_picks.json"
+    if not missing:
+        picks.parent.mkdir(parents=True)
+        data = bench.read(bench.bench_report.PICKS)
+        data["providers"]["openai"]["best_overall"] = None
+        picks.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    monkeypatch.setattr(bench, "ROOT", tmp_path)
+    assert bench.main([]) == 1
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    assert [c["id"] for c in checks if not c["passed"]] == ["published-model-picks"]
+    if missing:
+        assert not picks.exists()
+    else:
+        assert bench.read(picks) == data
+
+
 def test_failed_trial_is_valid_data_but_a_missing_trial_is_not():
     data = sample()
     assert bench.raw(data) == dict(samples=2, recorded_failures=1)
