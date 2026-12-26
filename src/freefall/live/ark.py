@@ -342,6 +342,9 @@ class ArkConversation:
         if deadline.expired() or not self._waiting(key):
             return
         cleaned = clean_transcript(text)
+        if key.startswith("local-") and text.strip().rstrip("。.!！") == "取消":
+            self.s.resolve(key, False)
+            return
         if is_stop(cleaned) or re.sub(r"[\W_]+", "", cleaned.casefold()) in {
             "拒绝",
             "不允许",
@@ -356,6 +359,8 @@ class ArkConversation:
             return
         # Match before cleaning: dropping e.g. "(maybe)" would invent assent.
         match = _ALLOW_ONCE.fullmatch(text.strip().lower())
+        if not match and key.startswith("local-"):
+            match = re.fullmatch(r"(确认)[。.!！]?", text.strip())
         if not match or decision is None or decision is not self._decision:
             return
         seq, playback = decision

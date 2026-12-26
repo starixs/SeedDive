@@ -27,7 +27,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -653,7 +653,7 @@ Operating rules:
    - Count individual contacts only (ignore group chats/messages/files): 1 same-pinyin match -> select; 2 or more -> `ask QUESTION | Option 1 | Option 2` with differentiators; 1 near-homophone -> open/view ok (name actual contact in `done`), ask before sending; 0 -> `ask` to confirm spelling.
 5. Use one `click X Y` to click or select an item, including a file. Use `double_click X Y` only for an explicit double-click or to open a file in a list that requires it. Before `type`, click the target input unless visibly focused.
 6. Never emit `done` in the same response as an unverified UI action (`click`, `double_click`, `type`, `key`). Execute the action first, inspect the next frame to visually confirm every requested effect (opened content/viewer, dropdown selection, typed text, save confirmation), and only then output `done REASON`.
-7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If dense small text or small controls are hard to read or click in a cruise frame, output `inspect` (full high-res) or `inspect X Y` (zoom around X,Y) first.
+7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If the cruise preview is too small to read or click accurately, use `inspect` (full screen) or `inspect X Y` (local zoom) before clicking.
 8. When asked to point out a control, do not click. Use `draw_circle X Y R LABEL` with the same center X Y you would click, and a radius R that excludes adjacent controls. For an explicit box use `draw_box X Y W H LABEL` (top-left and size on the 0-1000 grid). Use `draw_label X Y TEXT` for text and `clear` to erase. End with `done`.
 """
 
@@ -902,20 +902,25 @@ class ColdMemoryStore:
                 except OSError:
                     pass
         self.db = sqlite3.connect(self.path, timeout=15.0 if self.path != ":memory:" else 5.0, check_same_thread=False)
-        if self.path == ":memory:":
-            self.db.execute("PRAGMA auto_vacuum=FULL;")
-            self.db.execute("PRAGMA cache_size=-4096;")
-            self.db.execute("PRAGMA journal_mode=WAL;")
-        else:
-            self.db.execute("PRAGMA busy_timeout=5000;")
-            self.db.execute("PRAGMA synchronous=NORMAL;")
-            cur_mode = self.db.execute("PRAGMA journal_mode;").fetchone()
-            if not cur_mode or str(cur_mode[0]).lower() != "wal":
+        try:
+            if self.path == ":memory:":
+                self.db.execute("PRAGMA auto_vacuum=FULL;")
+                self.db.execute("PRAGMA cache_size=-4096;")
                 self.db.execute("PRAGMA journal_mode=WAL;")
-            self.db.execute("PRAGMA journal_size_limit=16777216;")
+            else:
+                self.db.execute("PRAGMA busy_timeout=5000;")
+                self.db.execute("PRAGMA synchronous=NORMAL;")
+                cur_mode = self.db.execute("PRAGMA journal_mode;").fetchone()
+                if not cur_mode or str(cur_mode[0]).lower() != "wal":
+                    self.db.execute("PRAGMA journal_mode=WAL;")
+                self.db.execute("PRAGMA journal_size_limit=16777216;")
+                self._harden_db_files()
+            self._init_schema()
             self._harden_db_files()
-        self._init_schema()
-        self._harden_db_files()
+        except BaseException:
+            with suppress(Exception):
+                self.db.close()
+            raise
 
     def _harden_db_files(self) -> None:
         """Tighten POSIX file permissions on the SQLite DB and its WAL/SHM sidecars without TOCTOU."""

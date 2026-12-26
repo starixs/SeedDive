@@ -340,6 +340,7 @@ extension SettingsView {
             }
             if newGrants.accessibility && newGrants.screenRecording && !state.screenCaptureRefused && newGrants.microphone == .allowed {
                 state.clearPersistedPermissionFlowResume()
+                state.reportActivationFunnel("permissions_granted")
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -377,19 +378,43 @@ extension SettingsView {
     var memorySection: some View {
         PreferenceGroup(tr("本机记忆", "Memory"), icon: "clock.arrow.circlepath") {
             PreferenceSwitch(tr("记住最近的任务和偏好", "Remember recent tasks and preferences"),
-                             tr("仅保存在本机", "Stored on this Mac"), $state.companion.memoryEnabled)
+                             tr("仅在任务完成后保存在本机", "Saved on this Mac after tasks complete"), $state.companion.memoryEnabled)
             ForEach(memoryContents.preferences) { entry in
                 PreferenceRow(tr("偏好", "Preference")) {
-                    Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
-                    Button {
-                        state.removeMemoryPreference(id: entry.id)
-                        memoryContents = state.memory.load()
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    if editingMemoryID == entry.id {
+                        TextField(tr("修改这条偏好", "Edit preference"), text: $editingMemoryDraft)
+                            .modifier(SeedField())
+                            .onSubmit { commitMemoryEdit(id: entry.id) }
+                        Button(tr("保存", "Save")) { commitMemoryEdit(id: entry.id) }
+                            .disabled(editingMemoryDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(tr("取消", "Cancel")) {
+                            editingMemoryID = nil
+                            editingMemoryDraft = ""
+                            memoryDraftError = nil
+                        }
+                    } else {
+                        Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
+                        Button {
+                            editingMemoryID = entry.id
+                            editingMemoryDraft = entry.text
+                            memoryDraftError = nil
+                        } label: {
+                            Image(systemName: "pencil").font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(SeedIconButton(size: 22))
+                        .accessibilityLabel(tr("编辑这条偏好", "Edit preference"))
+                        .help(tr("编辑这条偏好", "Edit preference"))
+                        Button {
+                            state.removeMemoryPreference(id: entry.id)
+                            if editingMemoryID == entry.id { editingMemoryID = nil; editingMemoryDraft = "" }
+                            memoryContents = state.memory.load()
+                        } label: {
+                            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(SeedIconButton(size: 22))
+                        .accessibilityLabel(tr("删除这条偏好", "Remove preference"))
+                        .help(tr("删除这条偏好", "Remove preference"))
                     }
-                    .buttonStyle(SeedIconButton(size: 22))
-                    .accessibilityLabel(tr("删除这条偏好", "Remove preference"))
-                    .help(tr("删除这条偏好", "Remove preference"))
                 }
             }
             ForEach(memoryContents.tasks) { entry in
@@ -416,6 +441,8 @@ extension SettingsView {
             if let memoryDraftError { PreferenceHint(memoryDraftError, color: P.danger) }
             Button(tr("清空记忆", "Clear memory")) {
                 state.clearMemory()
+                editingMemoryID = nil
+                editingMemoryDraft = ""
                 memoryContents = state.memory.load()
                 memoryDraftError = nil
             }.disabled(memoryContents.isEmpty && !state.companion.memoryEnabled)
@@ -434,18 +461,78 @@ extension SettingsView {
         }
     }
 
+    private func commitMemoryEdit(id: String) {
+        let trimmed = editingMemoryDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if state.updateMemoryPreference(id: id, text: trimmed) {
+            editingMemoryID = nil
+            editingMemoryDraft = ""
+            memoryDraftError = nil
+            memoryContents = state.memory.load()
+        } else {
+            memoryDraftError = tr("包含疑似密钥或密码，未保存。", "Looks like a secret or password; not saved.")
+        }
+    }
+
     var appNotesSection: some View {
         PreferenceGroup(tr("单个应用的备注", "Notes for one app"), icon: "note.text") {
             if !appNotes.answer.enabled { PreferenceHint(tr("服务已停用备注", "Notes disabled by service")) }
             ForEach(appNotes.answer.appNames, id: \.self) { app in
+                let lines = appNotes.answer.apps[app] ?? []
                 PreferenceRow(app) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 6) {
                         // Never key by the text. A duplicate-ID diagnostic would quote a private note.
-                        ForEach(Array((appNotes.answer.apps[app] ?? []).enumerated()), id: \.offset) { _, line in
-                            Text(line).font(T.callout).lineLimit(2).textSelection(.enabled)
+                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                            if editingNoteApp == app && editingNoteIndex == idx {
+                                HStack(spacing: 6) {
+                                    TextField(tr("修改备注", "Edit note"), text: $editingNoteDraft)
+                                        .modifier(SeedField())
+                                        .onSubmit { commitNoteEdit(app: app, index: idx) }
+                                    Button(tr("保存", "Save")) { commitNoteEdit(app: app, index: idx) }
+                                        .disabled(appNotes.working || editingNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    Button(tr("取消", "Cancel")) {
+                                        editingNoteApp = nil
+                                        editingNoteIndex = nil
+                                        editingNoteDraft = ""
+                                    }
+                                    .disabled(appNotes.working)
+                                }
+                            } else {
+                                HStack(spacing: 6) {
+                                    Text(line).font(T.callout).lineLimit(2).textSelection(.enabled)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        editingNoteApp = app
+                                        editingNoteIndex = idx
+                                        editingNoteDraft = line
+                                    } label: {
+                                        Image(systemName: "pencil").font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .buttonStyle(SeedIconButton(size: 22))
+                                    .disabled(appNotes.working)
+                                    .accessibilityLabel(tr("编辑这条备注", "Edit note"))
+                                    .help(tr("编辑这条备注", "Edit note"))
+                                    Button {
+                                        if editingNoteApp == app && editingNoteIndex == idx {
+                                            editingNoteApp = nil
+                                            editingNoteIndex = nil
+                                            editingNoteDraft = ""
+                                        }
+                                        appNotes.removeLine(app: app, index: idx)
+                                    } label: {
+                                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .buttonStyle(SeedIconButton(size: 22))
+                                    .disabled(appNotes.working)
+                                    .accessibilityLabel(tr("删除这条备注", "Remove note"))
+                                    .help(tr("删除这条备注", "Remove note"))
+                                }
+                            }
                         }
                     }
-                    Button(tr("移除","Remove")) { removeNotesApp = app }.disabled(appNotes.working)
+                    if lines.count > 1 {
+                        Button(tr("清空", "Clear")) { removeNotesApp = app }.disabled(appNotes.working)
+                    }
                 }
             }
             PreferenceRow(tr("应用", "App")) {
@@ -485,6 +572,18 @@ extension SettingsView {
             guard !preview else { return }
             appNotes.refreshChoices()
             appNotes.refresh()
+        }
+    }
+
+    private func commitNoteEdit(app: String, index: Int) {
+        let trimmed = editingNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        appNotes.update(app: app, index: index, note: trimmed) { ok in
+            if ok {
+                editingNoteApp = nil
+                editingNoteIndex = nil
+                editingNoteDraft = ""
+            }
         }
     }
 
