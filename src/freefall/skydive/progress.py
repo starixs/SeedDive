@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 from .context import FailureRecord
 from .dsl import ActionCommand
-from .vision import TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
+from .vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
 
 AVOID_RADIUS_PX = 16
 AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
@@ -30,6 +30,7 @@ _STATE_RING_LIMIT = 16
 _NOTE_HISTORY_LIMIT = 24
 _NOTE_DUP_JACCARD = 0.75
 _PAGE_VISIT_LIMIT = 64
+_VISIT_QUANTIZATION = bytes(b >> 2 for b in range(256))
 
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
 _INTERNAL_VERBS = frozenset({"note", "task"})
@@ -216,7 +217,7 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
     if reason == "oscillation":
         return (
             "[Watchdog] 检测到界面在最近几步之间来回震荡且未产生新进展。"
-            "禁止重复刚才的来回操作；请切高清核对界面状态、换一条路径/关键词，或直接说明卡点。"
+            "禁止重复刚才的来回操作，请核对界面状态、换一条路径或关键词，或直接说明卡点。"
         )
     if reason == "page_revisit":
         return (
@@ -323,8 +324,15 @@ class TaskProgress:
             self._page_visits[sig] = [self.artifact_rev]
 
     def _visit_signature(self, grid: bytes | None, page_key: tuple[str, str]) -> str:
-        # A slow revisit needs an exact match. The short ring handles jitter.
-        fingerprint = hashlib.sha256(grid).hexdigest()[:16] if grid else ""
+        fingerprint = ""
+        if grid:
+            # Mask the clock corners but retain the rest of both edge rows:
+            # keyboard navigation can make progress entirely within one row.
+            stride = 3 if len(grid) == TILE_GRID_RGB_BYTES else 1
+            row = TILE_GRID_COLS * stride
+            corner = 4 * stride
+            body = grid[corner : row - corner] + grid[row:-row] + grid[-row + corner : -corner]
+            fingerprint = hashlib.sha256(body.translate(_VISIT_QUANTIZATION)).hexdigest()[:16]
         if page_key[0] or page_key[1]:
             return f"{page_key[0]}|{page_key[1]}|{fingerprint}"
         return fingerprint
@@ -585,6 +593,9 @@ class TaskProgress:
 
         if progressed:
             self._watchdog_fired = False
+        if is_cycle:
+            # A click can open a different page even if most tiles are unchanged.
+            self._pending_inspect = None
         if self.stall_limit > 0:
             if self.stall_score >= self.stall_limit:
                 should_halt = True
@@ -604,7 +615,8 @@ class TaskProgress:
                         self.watchdog_fires += 1
                         self._watchdog_fired = True
                         if self._pending_inspect is None:
-                            self._pending_inspect = ("watchdog", self._click_focus)
+                            focus = self._click_focus if self.stall_reason == "same_zone_click" else None
+                            self._pending_inspect = ("watchdog", focus)
                         self._pending_watchdog_hint = msg
                         watchdog_hint = msg
 
@@ -911,7 +923,8 @@ class TaskProgress:
                 continue
             if zone.hits >= 2 and not zone.prompted:
                 zone.prompted = True
-                self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
+                if self.stall_reason not in ("oscillation", "page_revisit"):
+                    self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
                 reason = f"（原因：{zone.last_reason}）" if zone.last_reason else ""
                 hints.append(
                     f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击无进展或失败{reason}。"

@@ -240,3 +240,45 @@ def test_watchdog_inspects_once_per_stall_and_still_halts():
         if screen == a:
             assert progress.evaluate_step(verbs=["key"], before_luma=a, after_luma=b).progressed
     assert progress.evaluate_step(verbs=["key"], before_luma=b, after_luma=b).should_halt
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+def test_page_revisit_beyond_short_ring_tolerates_low_bit_and_clock_noise(channels):
+    def grid(seed):
+        return bytes((seed * 37 + i * 13) % 256 for i in range(1024 * channels))
+
+    progress = TaskProgress(stall_limit=10, max_revisits_without_artifact=3)
+    hub = ("Chrome", "Hub")
+    before = grid(0)
+
+    click = ActionCommand("click", {"x": 200, "y": 200}, raw="click 200 200")
+    progress.seed_initial_state(
+        None, page_key=hub, frame_luma=before[::channels], frame_rgb=before if channels == 3 else None
+    )
+    for visit in range(2):
+        for k in range(1, 19):
+            if k < 18:
+                page = ("Chrome", f"Doc{visit}-{k}")
+                after = grid(18 * visit + k)
+            else:
+                page = hub
+                noisy = bytearray(grid(0))
+                noisy[0] ^= 1
+                if visit:
+                    noisy[500 * channels] ^= 1
+                    noisy[31 * channels] ^= 128
+                after = bytes(noisy)
+            progress.observe(click, b"", frame_luma=before[::channels])
+            verdict = progress.evaluate_step(
+                verbs=["click"],
+                before_luma=before[::channels],
+                after_luma=after[::channels],
+                before_rgb=before if channels == 3 else None,
+                after_rgb=after if channels == 3 else None,
+                page_key=page,
+            )
+            before = after
+            if visit == 0 or k < 18:
+                assert verdict.progressed and not verdict.is_cycle
+    assert verdict.is_cycle and verdict.stall_reason == "page_revisit"
+    assert progress.consume_inspect_flag() == ("watchdog", None)
