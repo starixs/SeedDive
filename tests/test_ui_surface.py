@@ -62,6 +62,55 @@ def test_validate_countdown_surface_and_preset_normalization():
     assert any(c["type"] == "Countdown" and c["duration_ms"] == 10_000 for c in validated.wire["components"])
 
 
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None])
+def test_checklist_preset_never_turns_a_non_boolean_into_a_completed_item(value):
+    with pytest.raises(SurfaceValidationError, match="checked"):
+        normalize_ui_tool_args({"preset": "checklist", "items": [{"text": "回邮件", "checked": value}]})
+
+
+def test_checklist_preset_keeps_item_order_and_requires_explicit_boolean_state():
+    _, card = normalize_ui_tool_args(
+        {
+            "preset": "checklist",
+            "items": ["发周报", {"text": "回邮件", "checked": False}, {"text": "归档", "checked": True}],
+        }
+    )
+    rows = next(c["items"] for c in card["components"] if c["type"] == "Checklist")
+    assert [row["id"] for row in rows] == ["todo_1", "todo_2", "todo_3"]
+    assert [row["checked"] for row in rows] == [False, False, True]
+
+
+@pytest.mark.parametrize("preset,limit", [("checklist", 12), ("choices", 8)])
+def test_list_presets_never_silently_drop_the_last_item(preset, limit):
+    items = [f"Item {i}" for i in range(limit)]
+    _, card = normalize_ui_tool_args({"preset": preset, "items": items})
+    assert len(next(c["items"] for c in card["components"] if "items" in c)) == limit
+    with pytest.raises(SurfaceValidationError):
+        normalize_ui_tool_args({"preset": preset, "items": [*items, "Important"]})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"preset": "countdown", "duration_s": 30, "sound_on_end": "false"},
+        {"preset": "stopwatch", "autostart": "false"},
+        {"preset": "checklist", "items": ["Item"], "pinned": "false"},
+        {"preset": "keyvalue", "items": [{"label": "L", "value": "V"}], "pinned": "true"},
+    ],
+)
+def test_presets_reject_non_boolean_settings(fields):
+    with pytest.raises(SurfaceValidationError, match="boolean"):
+        normalize_ui_tool_args(fields)
+
+
+def test_ephemeral_corner_surface_is_visible_without_becoming_persistent():
+    card = build_countdown_surface(5000, sound_on_end=False)
+    card["lifecycle"] = "ephemeral"
+    result = validate_surface_payload(card, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+    assert (result.placement, result.lifecycle) == ("island", "ephemeral")
+    assert (result.wire["placement"], result.wire["lifecycle"]) == ("island", "ephemeral")
+
+
 def test_downgrades_pinned_to_ephemeral_island_when_client_lacks_pinned_cap():
     payload = build_countdown_surface(10_000, label="倒计时", surface_id="cd_1")
     validated = validate_surface_payload(payload, capabilities={CAP_UI_SURFACE})
@@ -174,6 +223,39 @@ def test_session_emits_valid_ui_surface_and_falls_back_for_legacy_clients():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("state", ["idle", "live", "queued", "planner"])
+def test_countdown_finish_never_supersedes_work_in_progress(state):
+    from unittest.mock import AsyncMock, Mock
+
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+    async def run():
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), FakeWS())
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        pending = asyncio.get_running_loop().create_future()
+        live = Mock(spec=QwenDirectLiveAgent)
+        live._active_turn = pending if state == "live" else None
+        live._has_queued_task.return_value = state == "queued"
+        live.submit_text.return_value = True
+        s.live = live if state != "planner" else None
+        s.job = pending if state == "planner" else None
+        s.start = AsyncMock()
+        try:
+            await s.emit_surface(build_countdown_surface(5000, surface_id="tea", on_finish={"name": "tea_ready"}))
+            event = {"surface_id": "tea", "action": "tea_ready", "epoch": s.active_surfaces["tea"].epoch}
+            await s.handle_ui_action(event)
+            pending.set_result(None)
+            live._has_queued_task.return_value = False
+            await s.handle_ui_action(event)
+            assert live.submit_text.call_count == int(state == "idle")
+            s.start.assert_not_awaited()
+        finally:
+            s.live = s.job = None
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_pinned_surface_limit_evicts_oldest_fifo():
     async def run():
         ws = FakeWS()
@@ -188,6 +270,135 @@ def test_pinned_surface_limit_evicts_oldest_fifo():
         assert closes[0]["data"]["reason"] == "limit"
         _assert_valid_envelope(closes[0])
         await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("close_first", [False, True])
+def test_replacing_a_timer_rejects_late_events_from_its_previous_instance(close_first):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        s.start = AsyncMock()
+        try:
+            timer = build_countdown_surface(5000, surface_id="tea", on_finish={"name": "tea_ready"})
+            await s.emit_surface(timer)
+            old = ws.frames[-1]["data"]["epoch"]
+            if close_first:
+                await s.close_surface("tea")
+            await s.emit_surface(timer)
+            current = ws.frames[-1]["data"]["epoch"]
+            assert current > old
+            action = {"surface_id": "tea", "action": "tea_ready"}
+            await s.handle_ui_action(dict(action, epoch=old))
+            s.start.assert_not_awaited()
+            await s.handle_ui_action(dict(action, epoch=current))
+            await s.handle_ui_action(dict(action, epoch=current))
+            s.start.assert_awaited_once()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("overlap", ["insert", "escape", "clear"])
+def test_pinned_eviction_rechecks_the_registry_after_a_delayed_close(overlap):
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        sent, resume = asyncio.Event(), asyncio.Event()
+        emit = s.emit
+
+        async def delayed(kind, **data):
+            await emit(kind, **data)
+            if kind == "ui.surface.close" and data["surface_id"] == "a":
+                sent.set()
+                await resume.wait()
+
+        s.emit = delayed
+        try:
+            for name in ("a", "b", "c"):
+                await s.emit_surface(build_countdown_surface(5000, surface_id=name))
+            pending = asyncio.create_task(s.emit_surface(build_countdown_surface(5000, surface_id="d")))
+            async with asyncio.timeout(2):
+                await sent.wait()
+                if overlap == "insert":
+                    await s.emit_surface(build_countdown_surface(5000, surface_id="e"))
+                elif overlap == "escape":
+                    await s.invalidate_surfaces_on_interrupt()
+                else:
+                    await s.close_surface("*", include_pinned=True)
+                resume.set()
+                result = await pending
+            if overlap == "insert":
+                assert result["ok"] and list(s.active_surfaces) == ["c", "e", "d"]
+            else:
+                assert not result["ok"] and "d" not in s.active_surfaces
+                assert not any(f["type"] == "ui.surface" and f["data"]["surface_id"] == "d" for f in ws.frames)
+        finally:
+            resume.set()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_promoting_existing_card_to_pinned_uses_its_new_fifo_position():
+    async def run():
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), FakeWS())
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        try:
+            card = {"preset": "checklist", "items": ["确认会议时间"], "surface_id": "notes"}
+            await s.dispatch_ui_tool(dict(card, pinned=False))
+            for name in ("a", "b", "c"):
+                await s.emit_surface(build_countdown_surface(5000, surface_id=name))
+            await s.dispatch_ui_tool(dict(card, pinned=True))
+            await s.emit_surface(build_countdown_surface(5000, surface_id="d"))
+            assert list(s.active_surfaces) == ["c", "notes", "d"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("initial_pinned", [False, True])
+def test_surface_move_closes_old_window_and_patches_follow_current_location(initial_pinned):
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        card = {
+            "surface_id": "route",
+            "fallback_text": "Card",
+            "components": [{"id": "root", "type": "Text", "text": {"@path": "/label"}}],
+            "data": {"label": "Original"},
+        }
+        patch = {"surface_id": "route", "op": "patch_data", "fallback_text": "Changed", "data": {"label": "Changed"}}
+        try:
+            issued = []
+            for pinned in (initial_pinned, not initial_pinned):
+                placement = "corner_pill" if pinned else "island"
+                lifecycle = "pinned" if pinned else "ephemeral"
+                await s.emit_surface(dict(card, placement=placement, lifecycle=lifecycle))
+                issued.append(ws.frames[-1]["data"]["epoch"])
+                result = await s.dispatch_ui_tool(patch)
+                assert result["ok"] and (result["placement"], result["lifecycle"]) == (placement, lifecycle)
+                wire = ws.frames[-1]["data"]
+                assert (wire["placement"], wire["lifecycle"], wire["epoch"]) == (placement, lifecycle, issued[-1])
+            assert issued[0] < issued[1]
+            events = [f for f in ws.frames if f["type"].startswith("ui.surface")]
+            assert [f["type"] for f in events] == ["ui.surface"] * 2 + ["ui.surface.close"] + ["ui.surface"] * 2
+            assert events[2]["data"]["surface_id"] == "route"
+            count = len(ws.frames)
+            for field in ("placement", "lifecycle", "epoch"):
+                conflicting = dict(patch, **{field: events[0]["data"][field]})
+                assert not (await s.dispatch_ui_tool(conflicting))["ok"]
+            assert len(ws.frames) == count
+        finally:
+            await s.close()
 
     asyncio.run(run())
 

@@ -648,6 +648,7 @@ class Session:
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.active_surfaces: dict[str, ActiveSurfaceRecord] = {}
         self._surface_epoch = 0
+        self._next_surface_epoch = 0
         from ..skydive.pointer_trail import HumanPointerTrail
 
         self.pointer_trail = HumanPointerTrail()
@@ -1709,26 +1710,64 @@ class Session:
             return {"ok": True, "fallback": "say", "surface_id": validated.surface_id}
 
         if validated.op == "patch_data":
-            if validated.surface_id not in self.active_surfaces:
+            current = self.active_surfaces.get(validated.surface_id)
+            if current is None:
                 raise SurfaceValidationError(f"unknown surface_id {validated.surface_id!r} for patch_data")
+            if (
+                ("placement" in payload and validated.placement != current.placement)
+                or ("lifecycle" in payload and validated.lifecycle != current.lifecycle)
+                or ("epoch" in payload and validated.epoch != current.epoch)
+            ):
+                raise SurfaceValidationError("patch_data must match the current surface")
+            validated.wire.update(placement=current.placement, lifecycle=current.lifecycle)
+            if current.epoch is not None:
+                validated.wire["epoch"] = current.epoch
         else:
+            request_epoch = self._surface_epoch
+            previous = self.active_surfaces.get(validated.surface_id)
+
+            def interrupted() -> bool:
+                return (
+                    self._closed
+                    or request_epoch != self._surface_epoch
+                    or self.active_surfaces.get(validated.surface_id) is not previous
+                )
+
+            if previous and (previous.placement, previous.lifecycle) != (validated.placement, validated.lifecycle):
+                # The old and new placements may be rendered in separate windows.
+                self.active_surfaces.pop(validated.surface_id)
+                previous = None
+                await self.emit(
+                    "ui.surface.close", surface_id=validated.surface_id, include_pinned=True, reason="moved"
+                )
+                if interrupted():
+                    return {"ok": False, "error": "surface update interrupted"}
             if validated.lifecycle == "ephemeral":
                 self._drop_ephemeral_surfaces()
             else:
-                pinned_ids = [
-                    k
-                    for k, rec in self.active_surfaces.items()
-                    if rec.lifecycle == "pinned" and k != validated.surface_id
-                ]
-                while len(pinned_ids) >= MAX_PINNED_SURFACES:
-                    evicted = pinned_ids.pop(0)
-                    self.active_surfaces.pop(evicted, None)
+                while True:
+                    pinned_ids = [
+                        k
+                        for k, rec in self.active_surfaces.items()
+                        if rec.lifecycle == "pinned" and k != validated.surface_id
+                    ]
+                    if len(pinned_ids) < MAX_PINNED_SURFACES:
+                        break
+                    evicted = pinned_ids[0]
+                    self.active_surfaces.pop(evicted)
                     await self.emit("ui.surface.close", surface_id=evicted, include_pinned=True, reason="limit")
+                    # Another tool or an interrupt can run while a slow app drains the close.
+                    if interrupted():
+                        return {"ok": False, "error": "surface update interrupted"}
+            # Reusing an ID creates a new widget. A delayed finish belongs to its original timer.
+            epoch = max(self._next_surface_epoch, validated.epoch or 0)
+            self._next_surface_epoch = epoch + 1
+            validated.wire["epoch"] = epoch
             self.active_surfaces[validated.surface_id] = ActiveSurfaceRecord(
                 surface_id=validated.surface_id,
                 placement=validated.placement,
                 lifecycle=validated.lifecycle,
-                epoch=validated.epoch,
+                epoch=epoch,
                 allowed_actions=validated.allowed_actions,
                 finish_actions=validated.finish_actions,
             )
@@ -1737,8 +1776,8 @@ class Session:
         return {
             "ok": True,
             "surface_id": validated.surface_id,
-            "placement": validated.placement,
-            "lifecycle": validated.lifecycle,
+            "placement": validated.wire["placement"],
+            "lifecycle": validated.wire["lifecycle"],
         }
 
     async def close_surface(
@@ -1751,6 +1790,7 @@ class Session:
         """Remove surface records and notify supporting clients via `ui.surface.close`."""
         if not isinstance(surface_id, str) or not (1 <= len(surface_id) <= 64):
             raise SurfaceValidationError("invalid surface_id")
+        self._surface_epoch += 1
         if surface_id == "*":
             to_drop = [k for k, rec in self.active_surfaces.items() if include_pinned or rec.lifecycle == "ephemeral"]
             for k in to_drop:
@@ -1819,6 +1859,9 @@ class Session:
             if record.finish_invalidated:
                 return
             record.finish_invalidated = True
+            # A local timer ticking down is not a new instruction to interrupt the user.
+            if self.turn_busy():
+                return
         if record.lifecycle == "ephemeral":
             self.active_surfaces.pop(surface_id, None)
 
