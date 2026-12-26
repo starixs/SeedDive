@@ -5,6 +5,7 @@ import base64
 import json
 import threading
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import brain_host
@@ -42,6 +43,15 @@ def mac(tmp_path, monkeypatch):
 
 def packet(seq, size=(1088, 704)):
     return HEADER.pack(1, float(seq), seq) + encode_jpeg(Image.new("RGB", size, "blue"))
+
+
+def test_cruise_size_matches_swift_tile_grid():
+    cases = json.loads((Path(__file__).parent / "fixtures" / "tile_grid_parity.json").read_text(encoding="utf-8"))
+    assert len(cases) >= 25
+    for case in cases:
+        scale = case["scale"]
+        size = compute_tile_dimensions(int(case["widthPt"] * scale), int(case["heightPt"] * scale))
+        assert size[:2] == (case["width"], case["height"]), case
 
 
 def test_cruise_jpeg_passes_through_unchanged():
