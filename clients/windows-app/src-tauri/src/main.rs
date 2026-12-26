@@ -624,31 +624,76 @@ fn notify_stop(app: &AppHandle) {
     }
 }
 
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
 fn stop(app: &AppHandle) {
-    // Gate new samples before joining the capture threads and stopping active sessions.
+    // Gate new samples and signal stops immediately without blocking the main UI thread.
+    // Joining WASAPI capture/loopback threads or writing to a stalled bridge pipe on the
+    // main UI thread can AB-BA deadlock against cross-thread WebView/Win32 dispatches.
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
     app.state::<BridgeAudioForwarder>().clear();
     app.state::<BridgeLiveStream>().clear();
-    app.state::<native_audio::NativeAudioService>().stop(None);
     app.state::<session_host::SessionHost>().stop_active();
-    notify_stop(app);
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit("cancel", ());
     clear_overlay(app);
+    let bg = app.clone();
+    let _ = std::thread::Builder::new().name("stardive-stop".into()).spawn(move || {
+        bg.state::<native_audio::NativeAudioService>().stop(None);
+        notify_stop(&bg);
+    });
 }
 
-/// Ordered, idempotent desktop exit sequence:
+/// Ordered, idempotent desktop exit sequence (runs synchronously on a worker
+/// thread or during process exit):
 /// 1. Cancel any in-flight 30 s resident Brain startup wait lock-free;
-/// 2. Stop active bridge / mic / session (breaking any stalled 4 KB bridge pipe);
+/// 2. Gate mic, clear bridge queues/streams, stop active session, stop native audio,
+///    and synchronously break any stalled 4 KB bridge pipe via `notify_stop`;
 /// 3. Join the bridge audio writer thread;
 /// 4. Join the Rust `SessionHost` worker thread;
 /// 5. Stop the resident Python Brain cleanly.
 fn shutdown_app_services(app: &AppHandle) {
     app.state::<brain_manager::BrainManager>().request_shutdown();
-    stop(app);
+    app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+    app.state::<BridgeAudioForwarder>().clear();
+    app.state::<BridgeLiveStream>().clear();
+    app.state::<session_host::SessionHost>().stop_active();
+    let _ = app.emit_to("island", "confirm_dismiss", json!({}));
+    let _ = app.emit("cancel", ());
+    clear_overlay(app);
+    app.state::<native_audio::NativeAudioService>().stop(None);
+    notify_stop(app);
     app.state::<BridgeAudioForwarder>().shutdown();
     app.state::<session_host::SessionHost>().shutdown();
     app.state::<brain_manager::BrainManager>().shutdown();
+}
+
+fn begin_quit(app: &AppHandle) {
+    if SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Immediately abort any 30 s resident Brain startup wait and gate UI/audio
+    // before handing blocking joins off the main UI thread.
+    app.state::<brain_manager::BrainManager>().request_shutdown();
+    app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+    app.state::<BridgeAudioForwarder>().clear();
+    app.state::<BridgeLiveStream>().clear();
+    app.state::<session_host::SessionHost>().stop_active();
+    let _ = app.emit_to("island", "confirm_dismiss", json!({}));
+    let _ = app.emit("cancel", ());
+    clear_overlay(app);
+    let bg = app.clone();
+    let _ = std::thread::Builder::new().name("stardive-quit".into()).spawn(move || {
+        // Hard failsafe: never leave a zombie unresponsive window if a Win32/OS call stalls.
+        let _ = std::thread::Builder::new()
+            .name("stardive-quit-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_millis(3500));
+                std::process::exit(0);
+            });
+        shutdown_app_services(&bg);
+        bg.exit(0);
+    });
 }
 
 fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
@@ -688,8 +733,7 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             }
         }
         "quit" => {
-            shutdown_app_services(&app);
-            app.exit(0);
+            begin_quit(&app);
         }
         _ => return Err("未知命令".into()),
     }
@@ -1066,13 +1110,19 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     {
         app.state::<session_host::SessionHost>()
             .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(val)));
+        if op == "login" {
+            app.state::<session_host::SessionHost>().disconnect();
+            app.state::<brain_manager::BrainManager>().stop_resident();
+        }
     }
     if op == "logout" && result.is_ok() {
         app.state::<session_host::SessionHost>().update_raixis_profile(None);
         app.state::<session_host::SessionHost>().disconnect();
+        app.state::<brain_manager::BrainManager>().stop_resident();
     }
     if key_op && job && result.is_ok() {
         app.state::<session_host::SessionHost>().disconnect();
+        app.state::<brain_manager::BrainManager>().stop_resident();
     }
     if op == "update_apply" && result.is_ok() {
         app.state::<session_host::SessionHost>().disconnect();
@@ -1490,7 +1540,9 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
         log_bridge_error("update_installer_spawn", None, err.raw_os_error(), None);
         "无法启动安装向导".to_string()
     })?;
-    shutdown_app_services(&app);
+    if !SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        shutdown_app_services(&app);
+    }
     app.exit(0);
     Ok(())
 }
@@ -1539,13 +1591,21 @@ fn main() {
     native_overlay::register_active_overlay_indicator(overlay_indicator);
     let overlay_service = native_overlay::NativeOverlayService::spawn(true, Some(overlay_indicator));
     let child_job = ChildJob::create().map(Arc::new);
+    let mut brain_manager = brain_manager::BrainManager::for_desktop(official_build());
+    if let Some(job) = child_job.clone() {
+        brain_manager = brain_manager.with_child_assign(Arc::new(move |child| {
+            if let Err(hr) = job.assign(child) {
+                log_bridge_note("WARNING", "brain_job_assign_failed", None, Some(hr), None);
+            }
+        }));
+    }
     let app = tauri::Builder::default()
         .manage(Running::default())
         .manage(ActiveChild::default())
-        .manage(ChildJobState(child_job.clone()))
+        .manage(ChildJobState(child_job))
         .manage(BridgeLiveStream::default())
         .manage(BridgeAudioForwarder::default())
-        .manage(brain_manager::BrainManager::for_desktop(official_build(), child_job))
+        .manage(brain_manager)
         .manage(OverlayVisibility::default())
         .manage(overlay_service.clone())
         .manage(session_host::SessionHost::new(official_build(), overlay_service))
@@ -1655,7 +1715,9 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("StarDive WebView2");
     app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. })
+            && !SHUTTING_DOWN.swap(true, Ordering::AcqRel)
+        {
             shutdown_app_services(app_handle);
         }
     });

@@ -272,7 +272,7 @@ impl Drop for Pipe {
 
 /// Bounded TCP write timeout so a wedged or non-reading peer can never hang
 /// the transport write path indefinitely.
-const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct WsTransport {
     ws: WebSocket<Pipe>,
@@ -292,6 +292,8 @@ impl WsTransport {
         let addrs = loopback_addrs(url)?;
         let stream = connect_loopback(&addrs, timeout, TcpStream::connect_timeout)?;
         stream.set_nodelay(true).ok();
+        // Bound loopback socket writes so a stalled peer can never wedge the
+        // prioritized I/O thread (or its shutdown join) indefinitely.
         stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT)).ok();
         let mut pipe = Pipe::new(stream, wake).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));

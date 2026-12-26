@@ -264,6 +264,7 @@ pub struct SelectedPort {
 }
 
 type ProbeFn = Arc<dyn Fn(SocketAddr, Duration) -> PortListener + Send + Sync>;
+type ChildAssignHook = Arc<dyn Fn(&Child) + Send + Sync>;
 type CommandHook = Arc<
     dyn Fn(
             &BrainRuntimePaths,
@@ -306,14 +307,14 @@ pub struct BrainManager {
     fallback_ports: u16,
     probe: ProbeFn,
     command_hook: Option<CommandHook>,
-    child_job: Option<Arc<crate::ChildJob>>,
+    child_assign: Option<ChildAssignHook>,
     shutting_down: Arc<AtomicBool>,
     inner: Mutex<ManagerInner>,
 }
 
 impl BrainManager {
     /// Create a production manager using the desktop executable directory and service profile.
-    pub fn for_desktop(official: bool, child_job: Option<Arc<crate::ChildJob>>) -> Self {
+    pub fn for_desktop(official: bool) -> Self {
         Self {
             official,
             paths_override: None,
@@ -323,7 +324,7 @@ impl BrainManager {
             fallback_ports: FALLBACK_PORTS,
             probe: Arc::new(probe_listener),
             command_hook: None,
-            child_job,
+            child_assign: None,
             shutting_down: Arc::new(AtomicBool::new(false)),
             inner: Mutex::new(ManagerInner {
                 running: None,
@@ -332,6 +333,13 @@ impl BrainManager {
                 active_hotfix_epoch: 0,
             }),
         }
+    }
+
+    /// Register a hook run immediately after spawning the Brain child process
+    /// (e.g. assigning it to the desktop app's Windows `ChildJob`).
+    pub fn with_child_assign(mut self, hook: ChildAssignHook) -> Self {
+        self.child_assign = Some(hook);
+        self
     }
 
     #[cfg(test)]
@@ -352,7 +360,7 @@ impl BrainManager {
             fallback_ports: FALLBACK_PORTS,
             probe,
             command_hook: Some(command_hook),
-            child_job: None,
+            child_assign: None,
             shutting_down: Arc::new(AtomicBool::new(false)),
             inner: Mutex::new(ManagerInner {
                 running: None,
@@ -436,6 +444,14 @@ impl BrainManager {
         Ok(Some(endpoint))
     }
 
+    /// Stop the currently running resident Brain (e.g. after login, logout, or API key
+    /// changes) WITHOUT latching app-exit shutdown, so the next [`Self::ensure_running`]
+    /// spawns a fresh Brain picking up the updated credentials.
+    pub fn stop_resident(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(&mut inner);
+    }
+
     /// Lock-free shutdown request that immediately aborts any in-flight startup wait loop
     /// without contending on `self.inner`. Call before joining `SessionHost` on app exit.
     pub fn request_shutdown(&self) {
@@ -500,11 +516,8 @@ impl BrainManager {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("无法启动 StarDive 本机服务：{e}"))?;
-
-        if let Some(job) = self.child_job.as_ref()
-            && let Err(hr) = job.assign(&child)
-        {
-            crate::log_bridge_note("WARNING", "brain_job_assign_failed", None, Some(hr), None);
+        if let Some(assign) = &self.child_assign {
+            assign(&child);
         }
 
         let pid = child.id();
@@ -2578,6 +2591,34 @@ mod tests {
             "shutdown blocked for {:?} waiting on startup loop",
             t0.elapsed()
         );
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn stop_resident_does_not_latch_permanent_shutdown() {
+        let (tmp, paths) = temp_runtime("stop-resident");
+        let hook: CommandHook = Arc::new(|_, _, _, _, _, _| Err("spawn-hook-reached".into()));
+        let mgr = BrainManager::for_test(
+            false,
+            paths,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            Arc::new(|_, _| PortListener::Nothing),
+            hook,
+        );
+        mgr.stop_resident();
+        // After stop_resident() (e.g. login/logout/key update), ensure_running still attempts spawn.
+        let err = mgr
+            .ensure_running(BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false))
+            .unwrap_err();
+        assert_eq!(err, "spawn-hook-reached");
+
+        // After permanent shutdown(), ensure_running refuses immediately without invoking spawn.
+        mgr.shutdown();
+        let err = mgr
+            .ensure_running(BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false))
+            .unwrap_err();
+        assert!(err.contains("正在退出"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(tmp);
     }
 }
