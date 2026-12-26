@@ -138,13 +138,17 @@ fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) {
 }
 
 /// Apply capture visibility to StarDive's floating island and annotation overlays.
-/// The Settings (`main`) window intentionally remains capturable for feedback screenshots.
+/// The Settings (`main`) window intentionally remains capturable for feedback screenshots
+/// and remote desktop / streaming sessions.
 fn sync_overlay_visibility(app: &AppHandle) -> bool {
     let Some(overlay) = app.try_state::<native_overlay::NativeOverlayService>() else {
         return false;
     };
     let exclude = !app.state::<OverlayVisibility>().0.load(Ordering::Acquire);
     let mut ok = true;
+    if let Some(main) = app.get_webview_window("main") {
+        ok &= set_window_capture_excluded(&main, false);
+    }
     if let Some(island) = app.get_webview_window("island") {
         ok &= set_window_capture_excluded(&island, exclude);
     }
@@ -1111,6 +1115,21 @@ mod overlay_tests {
         assert!(visible());
         apply_overlay_visibility(handle, false);
         assert!(!visible());
+    }
+
+    #[test]
+    fn settings_window_is_not_content_protected_in_tauri_config() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = conf["app"]["windows"].as_array().unwrap();
+        let protected = |label: &str| {
+            windows
+                .iter()
+                .find(|w| w["label"].as_str() == Some(label))
+                .and_then(|w| w["contentProtected"].as_bool())
+        };
+        assert_eq!(protected("main"), Some(false));
+        assert_eq!(protected("island"), Some(true));
+        assert_eq!(protected("ink"), Some(true));
     }
 }
 
