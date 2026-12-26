@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod brain_manager;
+mod confirmation;
 mod desktop_enum;
 mod island;
 mod journal;
@@ -380,6 +381,7 @@ fn notify_stop(app: &AppHandle) {
 }
 
 fn stop(app: &AppHandle) {
+    app.state::<session_host::SessionHost>().cancel_confirmations();
     // Gate new samples before joining the capture threads and stopping the WS session.
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
     app.state::<native_audio::NativeAudioService>().stop(None);
@@ -766,16 +768,9 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     result
 }
 
-// The standard build uses the Mac default. Only an explicitly opted-in
-// local build starts with the switch off. Runtime environment cannot flip it.
 #[tauri::command]
 fn journal_enabled() -> bool {
     journal::ROOT.is_some()
-}
-
-#[tauri::command]
-fn confirmation_default() -> bool {
-    option_env!("STARDIVE_REQUIRE_CONFIRMATIONS") == Some("1")
 }
 
 #[tauri::command]
@@ -1222,7 +1217,6 @@ fn main() {
             set_voice_shortcut_suspended,
             island::island_shape,
             island::island_focus,
-            confirmation_default,
             official_build,
             launch_at_login,
             open_external,

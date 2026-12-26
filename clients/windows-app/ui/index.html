@@ -172,10 +172,12 @@
 </section>
 <section hidden>
 <h3>操作确认</h3>
-<label>执行敏感操作前询问<input id="confirmRisky" type="checkbox"></label>
+<label>执行敏感操作前询问<input id="confirmRisky" type="checkbox" checked></label>
+<p id="confirmReview" hidden>旧版保存了关闭状态，可能来自当时的默认设置。当前会先询问。如需关闭，请重新选择。 <button type="button" class="regular" id="keepConfirm">保持询问</button></p>
 <p>关闭后，发送消息、删除、购买、付款和输入密码等操作可能直接执行。退出应用、关闭窗口或标签页的快捷键仍会询问。</p>
-<label>等待确认倒计时<span class="stepper"><span id="countdownValue">5 秒</span><button type="button" class="regular" id="countdownMinus" aria-label="减少倒计时">−</button><button type="button" class="regular" id="countdownPlus" aria-label="增加倒计时">+</button></span></label>
-<p>超时自动拒绝（1–10 秒）。</p>
+<label>普通任务倒计时<span class="stepper"><span id="countdownValue">3 秒</span><button type="button" class="regular" id="countdownMinus" aria-label="减少倒计时">−</button><button type="button" class="regular" id="countdownPlus" aria-label="增加倒计时">+</button></span></label>
+<p>普通任务可设 1–10 秒，实时语音最多等 30 秒。服务端要求更短时以较短时间为准，超时自动拒绝。更改从下次任务起生效。</p>
+<p id="confirmError" role="status"></p>
 <h3>接管与停止</h3>
 <p>默认前台控制，回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
 <label>鼠标接管灵敏度<select id="tolerance"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">宽松</option></select></label>

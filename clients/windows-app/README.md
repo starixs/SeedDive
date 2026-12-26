@@ -82,7 +82,7 @@ Windows 语音输入使用 WebView2 的回声消除、噪声抑制和自动增�
 
 1. 在「模型与语音 → 模型与服务」确认任务接收方。使用锐识时请登录账号。退出账号也会影响共用登录状态的旧测试版。
 2. 在「隐私与安全」选择整块显示器，或选择一个可见进程。切换到单应用或重新选择屏幕时，需要明确选择目标。如果目标已失效，本次任务停止。
-3. 默认前台模式（使用真实键鼠，响应物理接管与双击 Esc）。后台操作通过 UI Automation 和窗口消息工作。整屏后台需要先点击目标再输入，滚动不会授权后续键盘输入。敏感操作确认默认开启。管理员窗口、使用自定义输入的游戏和部分浏览器控件可能拒绝后台消息。
+3. 默认前台模式（使用真实键鼠，响应物理接管与双击 Esc）。后台操作通过 UI Automation 和窗口消息工作。整屏后台需要先点击目标再输入，滚动不会授权后续键盘输入。敏感操作确认默认开启，两个版本分别保存选择。旧版保存的关闭状态可能来自默认值，升级后会先询问，请在「隐私与安全 → 安全」复核。普通任务默认等待 3 秒，可调 1–10 秒，实时语音最多等待 30 秒。服务端要求的时间更短时按较短时间等待。确认卡出现后前半秒不能批准，超时自动拒绝。管理员窗口、使用自定义输入的游戏和部分浏览器控件可能拒绝后台消息。
 4. 点击小岛键盘或按 Ctrl + Shift + Space，先核对共享范围和服务，输入后回车提交。使用本机 SenseVoice 时录音在本机转写，切到锐识转写则单独确认。转写文本可先编辑。
 5. 运行任务期间可用小岛、托盘「停止」或连按两次 Esc。管理员窗口可能拦截 Esc。停止不能撤销已执行的操作。
 
@@ -122,6 +122,12 @@ $out = 'dist/StarDive-Windows'
 ```powershell
 & "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
 cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows -p freefall-client-core --lib
+cargo test --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked --bin StarDiveDesktop confirmation::
+python -X utf8 clients/windows-app/tests/approval.py
+node clients/windows-app/tests/compose.cjs
+# 使用安装了 Playwright 的环境，将模拟设置页和小岛截图存入已有的验收目录。
+node clients/windows-app/tests/settings.cjs $evidence
+node clients/windows-app/tests/confirmation.cjs $evidence
 ```
 
 测试说话人校验时，另将 [sherpa-onnx 说话人模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)中 fangjun、leijun、liudehua 的 14 个测试 WAV 放到 `.scratch/voice-tests`。用便携包的 `brain/python/python.exe -I -B -X utf8` 分别运行 `clients/windows-app/tests/speaker_session.py` 和 `clients/windows-app/tests/speaker_pipe.py`。仅使用公开录音和临时配置，网关及任务为测试替身。录音不包含在便携包里。

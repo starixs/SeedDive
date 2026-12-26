@@ -34,7 +34,7 @@ use freefall_client_core::pacing::{Decision as PaceDecision, FramePacer, LOCAL_S
 use freefall_client_core::privacy::{CaptureScope, TargetBinding};
 use freefall_client_core::protocol::brain::Speaker;
 use freefall_client_core::protocol::{BrainEvent, Mode, SessionCreated};
-use freefall_client_core::safety::{ConfirmPolicy, PointerTolerance};
+use freefall_client_core::safety::PointerTolerance;
 use freefall_client_core::session::{Client, ClientConfig};
 use freefall_windows::win::audio::{NativeAudioService, NativeVoicePlayer, SharedVoiceOutput};
 use freefall_windows::win::overlay::NativeOverlayService;
@@ -46,6 +46,7 @@ use windows::Win32::Security::Cryptography::{
 };
 
 use crate::brain_manager::{BrainFingerprint, BrainManager, BrainRuntimePaths};
+use crate::confirmation::{self, Card};
 use crate::{desktop_enum, island, journal};
 
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
@@ -188,6 +189,7 @@ pub struct SessionHost {
     cmd_tx: Mutex<Option<mpsc::Sender<HostCmd>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     busy: Arc<AtomicBool>,
+    confirmations_cancelled: AtomicBool,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -222,6 +224,7 @@ impl SessionHost {
             cmd_tx: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(handle)),
             busy,
+            confirmations_cancelled: AtomicBool::new(false),
             live_audio,
             voice_player,
             voice_enabled,
@@ -248,6 +251,7 @@ impl SessionHost {
         if self.busy.swap(true, Ordering::AcqRel) {
             return Err("请先停止当前任务".into());
         }
+        self.confirmations_cancelled.store(false, Ordering::Release);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let sent = self.send_cmd(HostCmd::RunTask {
             app,
@@ -268,6 +272,7 @@ impl SessionHost {
         if self.busy.swap(true, Ordering::AcqRel) {
             return Err("请先停止当前任务".into());
         }
+        self.confirmations_cancelled.store(false, Ordering::Release);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let sent = self.send_cmd(HostCmd::RunLive {
             app,
@@ -291,9 +296,14 @@ impl SessionHost {
         }
     }
 
-    /// Stop any active task or live call immediately (flushes WASAPI playback and
-    /// enqueues high-priority `input.nack(escape)` / `live.stop`).
+    /// Invalidate queued decisions before a stop waits for the audio thread.
+    pub fn cancel_confirmations(&self) {
+        self.confirmations_cancelled.store(true, Ordering::Release);
+    }
+
+    /// Stop the active task or live call and flush pending playback.
     pub fn stop_active(&self) {
+        self.cancel_confirmations();
         self.voice_player.flush();
         if let Ok(guard) = self.live_audio.lock()
             && let Some(b) = guard.as_ref()
@@ -339,6 +349,7 @@ impl SessionHost {
 
     /// Close the active persistent WS session (e.g. after logout, API key update, or hotfix).
     pub fn disconnect(&self) {
+        self.cancel_confirmations();
         self.voice_player.flush();
         if let Ok(mut guard) = self.live_audio.lock() {
             *guard = None;
@@ -534,7 +545,7 @@ fn ensure_connected_session<'a>(
 ) -> Result<(&'a mut PersistentSession, ResolvedScope), String> {
     let mode_str = req["mode"].as_str().unwrap_or("drive");
     let mode = Mode::parse(mode_str).ok_or_else(|| "请检查操作模式。".to_string())?;
-    let confirm_risky = req["confirmRisky"].as_bool().unwrap_or(true);
+    let confirm_risky = confirmation::enabled(req);
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
     let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
 
@@ -608,9 +619,7 @@ fn ensure_connected_session<'a>(
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
         cfg.mode = mode;
         cfg.scope = scope.scope.clone();
-        cfg.confirm = ConfirmPolicy::Defer;
-        cfg.confirm_risky = confirm_risky;
-        cfg.confirmations = Some(confirm_risky);
+        confirmation::configure(&mut cfg, confirm_risky);
         cfg.advertise_live = true;
         cfg.pointer_visual = pointer_visual;
         cfg.owner_token = Some(endpoint.owner_token.clone());
@@ -734,7 +743,7 @@ fn execute_task(
     let mut busy_seen = false;
     let mut last_error: Option<String> = None;
     let mut drop_session = false;
-    let mut pending_confirm: Option<(String, Instant)> = None;
+    let mut pending_confirm: Option<Card> = None;
 
     let outcome: Result<(), String> = loop {
         if started.elapsed() >= TASK_TIMEOUT {
@@ -743,19 +752,7 @@ fn execute_task(
             break Err("任务超时，操作结果待核对。".into());
         }
 
-        // Enforce strict Rust-side fail-closed confirmation timeout.
-        if let Some((ref cid, deadline)) = pending_confirm
-            && Instant::now() >= deadline
-        {
-            let expired_id = cid.clone();
-            pending_confirm = None;
-            let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": expired_id}));
-            if let Err(err) = session.client.send_confirm_reply(&expired_id, false) {
-                drop_session = true;
-                break Err(format!("确认超时回传失败：{err}"));
-            }
-        }
-
+        let mut decision = None;
         // Drain urgent host commands without blocking.
         let mut stop_err: Option<String> = None;
         while let Ok(cmd) = rx.try_recv() {
@@ -767,17 +764,8 @@ fn execute_task(
                     break;
                 }
                 HostCmd::ConfirmDecision { confirm_id, approved } => {
-                    let valid = pending_confirm
-                        .as_ref()
-                        .is_some_and(|(cid, dl)| cid == &confirm_id && Instant::now() < *dl);
-                    if valid {
-                        pending_confirm = None;
-                        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": confirm_id}));
-                        if let Err(err) = session.client.send_confirm_reply(&confirm_id, approved) {
-                            drop_session = true;
-                            stop_err = Some(format!("确认回传失败：{err}"));
-                            break;
-                        }
+                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision.get_or_insert((confirm_id, approved));
                     }
                 }
                 HostCmd::MemorySync {
@@ -811,6 +799,12 @@ fn execute_task(
             break Err("已连续按两次 Esc 停止。".into());
         }
 
+        // Process Stop and physical takeover before acting on a queued click.
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err(format!("确认回传失败：{err}"));
+        }
         let now = Instant::now();
         let mut wait = LOCAL_SAMPLE_INTERVAL
             .saturating_sub(now.saturating_duration_since(last_sample))
@@ -819,6 +813,9 @@ fn execute_task(
             wait = wait.min(due);
         }
 
+        if let Some(card) = &pending_confirm {
+            wait = wait.min(card.deadline.saturating_duration_since(now));
+        }
         let prev_results = session.client.results.len();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
@@ -833,6 +830,9 @@ fn execute_task(
         }
 
         if let Some(ref event) = ev {
+            if confirmation::invalidates_card(event) {
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            }
             match event {
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
@@ -865,9 +865,8 @@ fn execute_task(
                         &mut session.client,
                         &mut pending_confirm,
                         &scope.description,
-                        &r.confirm_id,
-                        &r.summary,
-                        r.countdown_s,
+                        r,
+                        confirmation::task_limit(req),
                     );
                 }
                 BrainEvent::Error(e) => {
@@ -955,8 +954,8 @@ fn execute_task(
     if let Some(ref mut s) = *slot {
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm);
         let _ = s.client.release_input();
-    } else if let Some((cid, _)) = pending_confirm.take() {
-        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": cid}));
+    } else if let Some(card) = pending_confirm.take() {
+        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": card.id}));
     }
     if drop_session {
         *slot = None;
@@ -1090,7 +1089,7 @@ fn execute_live(
     let mut ended_muted = false;
     let live_max = freefall_client_core::runner::live_max_duration();
     let mut hit_limit = false;
-    let mut pending_confirm: Option<(String, Instant)> = None;
+    let mut pending_confirm: Option<Card> = None;
 
     loop {
         if live_max.is_some_and(|limit| started.elapsed() >= limit) {
@@ -1100,20 +1099,7 @@ fn execute_live(
             break;
         }
 
-        // Enforce strict Rust-side fail-closed confirmation timeout.
-        if let Some((ref cid, deadline)) = pending_confirm
-            && Instant::now() >= deadline
-        {
-            let expired_id = cid.clone();
-            pending_confirm = None;
-            let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": expired_id}));
-            if let Err(err) = session.client.send_confirm_reply(&expired_id, false) {
-                let _ = session.client.release_input();
-                *slot = None;
-                return Err(format!("确认超时回传失败：{err}"));
-            }
-        }
-
+        let mut decision = None;
         // Process urgent host commands (`Stop`, `LiveAudio`, `LiveText`, `ConfirmDecision`, `MemorySync`).
         let mut stop_now = false;
         while let Ok(cmd) = rx.try_recv() {
@@ -1176,25 +1162,16 @@ fn execute_live(
                     }
                 }
                 HostCmd::LiveText { stream_id: sid, text } if sid == stream_id => {
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     if let Err(err) = session.client.send_text(&text) {
-                        fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                         let _ = session.client.release_input();
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
                     }
                 }
                 HostCmd::ConfirmDecision { confirm_id, approved } => {
-                    let valid = pending_confirm
-                        .as_ref()
-                        .is_some_and(|(cid, dl)| cid == &confirm_id && Instant::now() < *dl);
-                    if valid {
-                        pending_confirm = None;
-                        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": confirm_id}));
-                        if let Err(err) = session.client.send_confirm_reply(&confirm_id, approved) {
-                            let _ = session.client.release_input();
-                            *slot = None;
-                            return Err(format!("确认回传失败：{err}"));
-                        }
+                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision.get_or_insert((confirm_id, approved));
                     }
                 }
                 HostCmd::MemorySync {
@@ -1237,6 +1214,12 @@ fn execute_live(
             return Err("已连续按两次 Esc 停止。".into());
         }
 
+        // Process Stop and physical takeover before acting on a queued click.
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err(format!("确认回传失败：{err}"));
+        }
         let now = Instant::now();
         let mut wait = LOCAL_SAMPLE_INTERVAL
             .saturating_sub(now.saturating_duration_since(last_sample))
@@ -1245,12 +1228,15 @@ fn execute_live(
             wait = wait.min(due);
         }
 
+        if let Some(card) = &pending_confirm {
+            wait = wait.min(card.deadline.saturating_duration_since(now));
+        }
         let prev_results = session.client.results.len();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
             Err(err) => {
-                if let Some((cid, _)) = pending_confirm.take() {
-                    let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": cid}));
+                if let Some(card) = pending_confirm.take() {
+                    let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": card.id}));
                 }
                 let _ = session.client.release_input();
                 *slot = None;
@@ -1265,6 +1251,9 @@ fn execute_live(
         }
 
         if let Some(ref event) = ev {
+            if confirmation::invalidates_card(event) {
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            }
             match event {
                 BrainEvent::LiveState(st) => {
                     if !st.on && st.task_active == Some(true) {
@@ -1387,9 +1376,8 @@ fn execute_live(
                         &mut session.client,
                         &mut pending_confirm,
                         &scope.description,
-                        &r.confirm_id,
-                        &r.summary,
-                        r.countdown_s,
+                        r,
+                        confirmation::LIVE_LIMIT,
                     );
                 }
                 BrainEvent::Error(e) => {
@@ -1412,6 +1400,7 @@ fn execute_live(
             prev_results,
             ev.as_ref(),
         ) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             *slot = None;
             return Err(format!("画面捕获中断：{err}"));
         }
@@ -2022,44 +2011,95 @@ fn save_dpapi_memory(service_home: &Path, provider: &str, mem: &LocalMemory) -> 
 fn begin_island_confirm(
     app: &AppHandle,
     client: &mut Client<PrioritizedWsTransport>,
-    pending: &mut Option<(String, Instant)>,
+    pending: &mut Option<Card>,
     scope_note: &str,
-    confirm_id: &str,
-    summary: &str,
-    countdown_s: f64,
+    request: &freefall_client_core::protocol::ConfirmRequest,
+    limit: Duration,
 ) {
-    fail_closed_confirm(app, client, pending);
-    let secs = countdown_s.clamp(1.0, 60.0);
-    let deadline = Instant::now() + Duration::from_secs_f64(secs);
-    *pending = Some((confirm_id.to_string(), deadline));
-    if let Some(island_win) = app.get_webview_window("island") {
-        let _ = island_win.unminimize();
-        let _ = island_win.show();
+    let now = Instant::now();
+    if pending.as_ref().is_some_and(|c| c.wire_id == request.confirm_id) {
+        return; // A duplicate cannot extend the original deadline.
     }
+    fail_closed_confirm(app, client, pending);
+    let Some(card) = Card::new(&request.confirm_id, request.countdown_s, limit, now) else {
+        let _ = client.send_confirm_reply(&request.confirm_id, false);
+        return;
+    };
+    let shown = app.get_webview_window("island").is_some_and(|win| {
+        let _ = win.unminimize();
+        win.show().is_ok() && win.is_visible().unwrap_or(false)
+    });
+    let remaining = card.deadline.saturating_duration_since(Instant::now()).as_millis();
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        + remaining;
+    if !shown
+        || remaining == 0
+        || request.summary.trim().is_empty()
+        || app
+            .state::<SessionHost>()
+            .confirmations_cancelled
+            .load(Ordering::Acquire)
+        || app
+            .emit_to(
+                "island",
+                "confirm_request",
+                json!({
+                    "confirmId": card.id, "scope": scope_note, "summary": request.summary,
+                    "expiresAtMs": expires, "remainingMs": remaining,
+                }),
+            )
+            .is_err()
+    {
+        let _ = client.send_confirm_reply(&card.wire_id, false);
+        return;
+    }
+    *pending = Some(card);
     let _ = app.emit(
         "progress",
         json!({"event": "status", "text": "等待操作确认 · 请核对目标"}),
     );
-    let _ = app.emit_to(
-        "island",
-        "confirm_request",
-        json!({
-            "confirmId": confirm_id,
-            "scope": scope_note,
-            "summary": summary,
-            "countdownS": secs.round() as u32,
-        }),
-    );
 }
 
-fn fail_closed_confirm(
+fn poll_confirmation(
     app: &AppHandle,
     client: &mut Client<PrioritizedWsTransport>,
-    pending: &mut Option<(String, Instant)>,
-) {
-    if let Some((cid, _)) = pending.take() {
-        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": cid}));
-        let _ = client.send_confirm_reply(&cid, false);
+    pending: &mut Option<Card>,
+    decision: Option<(String, bool)>,
+) -> Result<(), String> {
+    if pending.is_none() {
+        return Ok(());
+    }
+    let visible = app
+        .get_webview_window("island")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let cancelled = !visible
+        || client.stopped()
+        || client.interrupted()
+        || app
+            .state::<SessionHost>()
+            .confirmations_cancelled
+            .load(Ordering::Acquire);
+    let answer = decision.as_ref().map(|(id, ok)| (id.as_str(), *ok));
+    let now = Instant::now();
+    if let Some((card, approved)) = Card::decide(pending, answer, now, cancelled) {
+        let result = client.send_confirm_reply(&card.wire_id, approved);
+        let _ = app.emit_to(
+            "island",
+            "confirm_dismiss",
+            json!({"confirmId": card.id, "expired": now >= card.deadline}),
+        );
+        result?;
+    }
+    Ok(())
+}
+
+fn fail_closed_confirm(app: &AppHandle, client: &mut Client<PrioritizedWsTransport>, pending: &mut Option<Card>) {
+    if let Some(card) = pending.take() {
+        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": card.id}));
+        let _ = client.send_confirm_reply(&card.wire_id, false);
     }
 }
 

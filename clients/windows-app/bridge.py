@@ -3,6 +3,7 @@
 import base64
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -208,11 +209,18 @@ def confirm(title, text, seconds=60):
     return u.MessageBoxTimeoutW(None, text, title, 0x40000 | 0x100 | 0x30 | 4, 0, int(seconds * 1000)) == 6
 
 
+def confirmation_limit(req):
+    if req.get("op") == "live":
+        return 30
+    seconds = req.get("confirmTimeout")
+    return min(10, max(1, seconds)) if type(seconds) is int else 3
+
+
 def operation_prompt(scope_note, summary, seconds):
     """Distinguish an explicit No, expiry and a failed native dialog."""
     if seconds <= 0:
         return "approval_timeout"
-    note = f"{scope_note}\n\n本步操作\n{summary}\n\n仅允许这一步？约 {int(seconds)} 秒内有效，默认否。"
+    note = f"{scope_note}\n\n本步操作\n{summary}\n\n仅允许这一步？约 {math.ceil(seconds)} 秒内有效，默认否。"
     result = u.MessageBoxTimeoutW(
         None, note, "确认本次敏感操作", 0x40000 | 0x100 | 0x30 | 4, 0, max(1, int(seconds * 1000))
     )
@@ -1031,6 +1039,7 @@ class Task:
         self.trace = []
         self.problem_code = None
         self.approval_error = None
+        self.confirm_limit = confirmation_limit({})
         self.prompt_lock = threading.Lock()
         self.pending_prompt = None
         self.needs_input = False
@@ -1261,7 +1270,11 @@ class Task:
     def begin_prompt(self, ident, msg):
         # Never run a modal message loop on the voice/event reader. The
         # server still owns the deadline, request ID and post-approval check.
-        deadline = time.monotonic() + min(60, float(msg["seconds"]))
+        seconds = float(msg["seconds"])
+        if not math.isfinite(seconds) or seconds <= 0:
+            self.reply(ident, False)
+            return
+        deadline = time.monotonic() + min(self.confirm_limit, seconds)
         cancel = threading.Event()
         with self.prompt_lock:
             pending = self.pending_prompt
@@ -1282,7 +1295,8 @@ class Task:
 
     def wait_for_prompt(self, ident, cancel, deadline, summary):
         # Preserve the preview delay, counting it against the original timeout.
-        if cancel.wait(max(0, min(0.9, deadline - time.monotonic()))) or self.cancelled.is_set():
+        remaining = max(0, deadline - time.monotonic())
+        if cancel.wait(min(0.9, remaining / 2)) or self.cancelled.is_set():
             return
         try:
             with dismissible_dialog(cancel):
@@ -1688,6 +1702,7 @@ class Task:
                 emit("answer", text=text, **extra)
 
     def run(self, req):
+        self.confirm_limit = confirmation_limit(req)
         self.pointer = req.get("pointer") is True
         self.timeline = Timeline("live" if req.get("op") == "live" else "task")
         if os.environ.get("STARDIVE_JOURNAL") == "1":
