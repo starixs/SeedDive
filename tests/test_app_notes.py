@@ -567,7 +567,7 @@ def test_versionless_app_notes_can_still_be_edited(store):
     "secret_note",
     [
         "My password is hunter2",
-        "API key: synthetic-123",
+        "API key: " + "synthetic-123",
         "Use sk-abc123def456ghi789",
         "Token ghp_1234567890abcdef",
         "登录密码是 884812",

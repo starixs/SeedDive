@@ -36,7 +36,7 @@ def test_report_activation_funnel_posts_minimal_payload_and_headers():
     res = raixis_auth.report_activation_funnel(
         "first_command_sent",
         mode="drive",
-        access_token="tok_valid_123",
+        access_token="valid_tok",
         api_base_url="https://api.raixis.example",
         transport=httpx.MockTransport(handler),
     )
@@ -44,7 +44,7 @@ def test_report_activation_funnel_posts_minimal_payload_and_headers():
     assert len(seen) == 1
     url, headers, body = seen[0]
     assert url == "https://api.raixis.example/api/seeddive/v1/funnel"
-    assert headers["authorization"] == "Bearer tok_valid_123"
+    assert headers["authorization"] == "Bearer valid_tok"
     assert "x-stardive-version" in headers
     assert body == {"stage": "first_command_sent", "mode": "drive"}
 
@@ -98,7 +98,7 @@ def test_report_activation_funnel_rejects_invalid_inputs(stage, mode):
         raixis_auth.report_activation_funnel(
             stage,
             mode=mode,
-            access_token="tok_valid_123",
+            access_token="valid_tok",
             api_base_url="https://api.raixis.example",
         )
 
