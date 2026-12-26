@@ -1198,12 +1198,8 @@ class QwenDirectLiveAgent:
         else:
             self._maybe_upgrade_to_managed_disk()
 
-    def _has_crop_context(self) -> bool:
-        return (
-            isinstance(self.adapter, QwenRealtimeAdapter)
-            and self.adapter._ws is not None
-            and bool(self.adapter._ws_turn_items)
-        )
+    def _crop_anchor(self) -> object | None:
+        return self.adapter.crop_anchor if isinstance(self.adapter, QwenRealtimeAdapter) else None
 
     def _cancel_idle_timer(self) -> None:
         timer, self._idle_timer = self._idle_timer, None
@@ -3562,10 +3558,13 @@ class QwenDirectLiveAgent:
                 # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
                 step_inspect_src = "other" if next_inspect_src == "watchdog" else next_inspect_src
                 # The socket may have retired while waiting for the snapshot.
+                anchor = None
                 step_focus = None
                 if next_tier == "inspect":
-                    if next_inspect_src == "model" and not will_reset_ws and self._has_crop_context():
-                        step_focus = next_inspect_focus
+                    if next_inspect_src == "model" and next_inspect_focus is not None and not will_reset_ws:
+                        anchor = self._crop_anchor()
+                        if anchor is not None:
+                            step_focus = next_inspect_focus
                     if step_focus is not None:
                         budget = ROI_CROP_TOKEN_BUDGET
                     elif is_realtime_ws:
@@ -3594,7 +3593,8 @@ class QwenDirectLiveAgent:
                         max_bytes=max_bytes,
                     )
                 if scaled is None:
-                    scaled = await self._run_vision(
+                    scale = partial(
+                        self._run_vision,
                         scale_frame,
                         raw_frame.jpeg,
                         cursor_norm=marker,
@@ -3603,10 +3603,17 @@ class QwenDirectLiveAgent:
                         frame_ts=raw_frame.t,
                         seq=raw_frame.seq,
                         tier=next_tier,
-                        budget_tokens=budget,
                         max_bytes=max_bytes,
-                        crop_focus_norm=step_focus,
                     )
+                    scaled = await scale(budget_tokens=budget, crop_focus_norm=step_focus)
+                    if (
+                        scaled.crop_box is not None
+                        and self._crop_anchor() is not anchor
+                        and not self._turn_block_reason(turn_authority)
+                    ):
+                        # The socket retired during encoding. Reuse these same pixels
+                        # without taking another screenshot or sending an ungrounded crop.
+                        scaled = await scale(budget_tokens=INSPECT_REALTIME_TOKEN_BUDGET)
                     if reason := self._turn_block_reason(turn_authority):
                         if reason != "cancelled":
                             outcome = "error"
