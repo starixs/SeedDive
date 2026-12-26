@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import weakref
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 
@@ -51,14 +52,25 @@ def _scrub_url_credentials(match: re.Match[str]) -> str:
     return token[:start] + "://" + MARK + token[at:]
 
 
-_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+def mask_after_prefix(match: re.Match[str]) -> str:
+    """Keep the field name or command prefix and mask its value."""
+    return match[1] + MARK
+
+
+def _mask_scheme(match: re.Match[str]) -> str:
+    return match[1] + " " + MARK
+
+
+# Callables avoid preparing backreference templates on every field, even
+# when the line contains no credentials. The matching rules stay identical.
+_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # Authorization: Bearer <token>, Basic <token>
-    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), r"\1 " + MARK),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme),
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
     (
         re.compile(r"(authorization[\"']?\s*+[:=]\s*+[\"']?" + _AUTH_SCHEMES + r"\s++)[^\s\"',;&}]{6,}", re.I),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Authorization: a scheme not listed above. An unknown scheme cannot be
     # told apart from the token, so nothing of the value survives (checking
@@ -69,7 +81,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(?!\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # ?key=... &api_key=... &access_token=..., and the signature of a signed
     # URL (?sig=... in Azure SAS, X-Amz-Signature / X-Goog-Signature): anyone
@@ -82,7 +94,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"[^&\s\"'<>]+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Cookie / Set-Cookie headers and JSON/Python dict entries (values often hold spaces/semicolons).
     (
@@ -90,7 +102,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(\b(?:set[_-]?cookie|cookie)[\"']?\s*+[:=]\s*+[\"']?)[^\r\n\"'}]+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # api-key: ..., x-api-key=..., "api_key": "...", 'refresh_token': '...', Authorization: <raw token>
     (
@@ -100,7 +112,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Signature=... outside a query (AWS SigV4 "Authorization: ... Signature=<hex>"
     # quoted in a message), and Azure connection-string secrets: AccountKey=,
@@ -111,7 +123,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)[\"']?\s*+=\s*+[\"']?)[^\s\"',;&}]{6,}",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
@@ -149,13 +161,24 @@ def remember_env(name: str) -> None:
         _extra_envs.add(name)
 
 
+# On POSIX the native string and byte views are synchronized. Do not use
+# the byte view after a caller has replaced os.environ with a custom mapping.
+try:
+    _native_views = weakref.ref(os.environ), weakref.ref(os.environb)
+except (AttributeError, TypeError):
+    _native_views = None
+
+
 @lru_cache(maxsize=1)
-def _credential_names(names: tuple[str, ...], registered: frozenset[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _credential_names(
+    names: tuple[str | bytes, ...], registered: frozenset[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Only classify names. A rename or a new custom registration invalidates the match."""
     if os.name == "nt":
         registered = frozenset(n.upper() for n in registered)
     keys, proxies = [], []
-    for name in names:
+    for key in names:
+        name = os.fsdecode(key) if isinstance(key, bytes) else key
         upper = name.upper()
         if name in registered or upper.endswith(_SECRET_SUFFIXES):
             keys.append(name)
@@ -168,7 +191,14 @@ def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     from .config import DEFAULT_KEY_ENVS
 
     registered = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
-    keys, proxies = _credential_names(tuple(os.environ), frozenset(registered))
+    # Compare raw names on Unix, decoding only when the set of names
+    # changes. Values still come from the current string environment.
+    binary = getattr(os, "environb", None)
+    if binary is not None and _native_views and _native_views[0]() is os.environ and _native_views[1]() is binary:
+        names = tuple(binary)
+    else:
+        names = tuple(os.environ)
+    keys, proxies = _credential_names(names, frozenset(registered))
     # A key or URL can rotate without any change to its name. The cache
     # must never retain its value, even between writes in the same frame.
     values = {os.environ.get(name, "") for name in keys}
