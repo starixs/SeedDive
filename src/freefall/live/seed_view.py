@@ -253,26 +253,7 @@ def visible_change(before: SeedView, after: SeedView) -> dict:
         return {}
 
 
-class ViewEncoder:
-    """One bounded pixel cache per stream. Each capture retains its own VIEW."""
-
-    def __init__(self):
-        self.pixels = lru_cache(maxsize=3)(_scaled_pixels)
-
-    def encode(self, frame, displays, **kwargs):
-        return encode_view(frame, displays, pixels=self.pixels, **kwargs)
-
-
-def encode_view(
-    frame: Frame,
-    displays: dict,
-    *,
-    private: bool,
-    cursor: tuple[int, int] | None = None,
-    context_only: bool = False,
-    pixels=_scaled_pixels,
-) -> SeedView:
-    """Encode one already privacy-filtered capture without covering any shared pixels."""
+def _validated_view(frame: Frame, context_only: bool) -> tuple[int, bytes, _Geometry, tuple[int, int]]:
     seq, jpeg, stamp = frame.seq, frame.jpeg, frame.t
     if type(seq) is not int or not 0 <= seq <= _UINT32:
         raise ValueError("invalid frame sequence")
@@ -285,12 +266,50 @@ def encode_view(
     bar = _BAR if context_only else 0
     ratio = min(1, max(720 / w, (720 - bar) / h), _MAX_EDGE / w, (_MAX_EDGE - bar) / h)
     width, height = max(1, round(w * ratio)), max(1, round(h * ratio))
-    image = pixels(jpeg, source, (width, height))
-    if context_only:
-        image = _reference_image(image, frame, source, displays, private, cursor)
+    return seq, jpeg, source, (width, height)
+
+
+def _payload(image: Image.Image) -> str:
     out = BytesIO()
     image.save(out, "JPEG", quality=75, subsampling=0)
-    return SeedView(seq, width, height, base64.b64encode(out.getvalue()).decode("ascii"), source, jpeg, context_only)
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def _prepared(jpeg, source, size, private=None, context_only=True):
+    # Keep the three-argument pixels hook and partition stream entries by sharing mode.
+    image = _scaled_pixels(jpeg, source, size)
+    return image if context_only else _payload(image)
+
+
+class ViewEncoder:
+    """Keep three entries per stream. Only references need pixels for fresh labels."""
+
+    def __init__(self):
+        self.pixels = lru_cache(maxsize=3)(_prepared)
+
+    def encode(self, frame, displays, *, private, cursor=None, context_only=False):
+        seq, jpeg, source, size = _validated_view(frame, context_only)
+        image = self.pixels(jpeg, source, size, private, context_only)
+        if context_only:
+            image = _payload(_reference_image(image, frame, source, displays, private, cursor))
+        return SeedView(seq, *size, image, source, jpeg, context_only)
+
+
+def encode_view(
+    frame: Frame,
+    displays: dict,
+    *,
+    private: bool,
+    cursor: tuple[int, int] | None = None,
+    context_only: bool = False,
+    pixels=_scaled_pixels,
+) -> SeedView:
+    """Encode one already privacy-filtered capture without covering any shared pixels."""
+    seq, jpeg, source, size = _validated_view(frame, context_only)
+    image = pixels(jpeg, source, size)
+    if context_only:
+        image = _reference_image(image, frame, source, displays, private, cursor)
+    return SeedView(seq, *size, _payload(image), source, jpeg, context_only)
 
 
 def _reference_image(image, frame, source, displays, private, cursor):
