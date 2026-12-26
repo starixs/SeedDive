@@ -548,23 +548,27 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 pass
 
     async def push_live_audio(self, pcm_chunk: bytes) -> bool:
-        """Stream a 20 ms 16 kHz mono PCM16 chunk live into DashScope while speaking.
+        """Stream 16 kHz mono PCM16 into DashScope in bounded <=200 ms frames.
 
-        Eliminates upload tail latency when VAD commits the utterance, enabling
-        half-sentence pre-streaming over the warm WebSocket.
+        Eliminates upload tail latency when VAD commits the utterance while
+        ensuring buffered bursts (e.g. post-speaker-lock drains or queued
+        utterances) never exceed the Raixis/DashScope single-frame limit (4400).
         """
         if self._ws is None or not pcm_chunk:
             return False
+        step = CHUNK_BYTES * 10  # 6,400 bytes = 200 ms (~8.5 KiB base64 JSON per frame)
         try:
-            await self._ws.send(
-                json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm_chunk).decode("ascii")})
-            )
+            for off in range(0, len(pcm_chunk), step):
+                part = pcm_chunk[off : off + step]
+                await self._ws.send(
+                    json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(part).decode("ascii")})
+                )
+                self._sent_any_audio = True
+                self._prestreamed.extend(part)
         except ConnectionClosed as exc:
             if self.hosted_session is not None and (refusal := _refusal(exc, "append")):
                 raise refusal from None
             raise
-        self._sent_any_audio = True
-        self._prestreamed.extend(pcm_chunk)
         return True
 
     async def clear_live_audio(self) -> None:

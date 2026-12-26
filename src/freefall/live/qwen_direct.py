@@ -3490,6 +3490,9 @@ class QwenDirectLiveAgent:
                     outcome = "error"
                     turn_err = type(exc).__name__
                     self.stats["last_error"] = type(exc).__name__
+                    rcvd = getattr(exc, "rcvd", None)
+                    resp = getattr(exc, "response", None)
+                    ws_code = getattr(rcvd, "code", None) or getattr(resp, "status_code", None)
                     self._emit_diag_trace(
                         turn=self.stats["turns"],
                         step=turn_rec.step_id,
@@ -3508,6 +3511,7 @@ class QwenDirectLiveAgent:
                         rcpt=executed or ["error"],
                         dur_ms=round((time.monotonic() - step_t0) * 1000),
                         err=type(exc).__name__,
+                        **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
                     )
                     if self.replay:
                         self.replay.detail("interruption", reason=type(exc).__name__)
