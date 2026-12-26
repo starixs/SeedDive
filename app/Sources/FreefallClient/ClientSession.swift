@@ -362,7 +362,9 @@ public final class ClientSession {
     }
     private struct PendingConfirmApproval: Sendable {
         let token: String
-        let verb: String
+        let command: Command
+        let mode: InputMode
+        let heldKeys: Set<String>
         let line: String
         let globalPoint: CGPoint?
         let dropPoint: CGPoint?
@@ -370,8 +372,26 @@ public final class ClientSession {
         let recipient: ProcessIdentity?
         let snapshot: AXTargetSnapshot?
         let isClick: Bool
-        let isFocusKey: Bool
         let createdAt: Double
+
+        func isCurrent(at now: Double, mode: InputMode, surface: UUID) -> Bool {
+            self.mode == mode && self.surface == surface && (0...300.0).contains(now - createdAt)
+        }
+
+        /// Coordinates can be rescaled for a new frame. Button, multiplicity
+        /// and gesture must remain exactly as they were during review.
+        func matchesGesture(_ attempted: Command) -> Bool {
+            switch (command, attempted) {
+            case let (.click(_, _, button, count), .click(_, _, nextButton, nextCount)):
+                return button == nextButton && count == nextCount
+            case let (.holdMouse(button), .holdMouse(nextButton)):
+                return button == nextButton
+            case (.double, .double), (.drag, .drag):
+                return true
+            default:
+                return false
+            }
+        }
     }
     private var _pendingConfirmApproval: PendingConfirmApproval?
     private var pendingConfirmApproval: PendingConfirmApproval? {
@@ -3158,15 +3178,16 @@ public final class ClientSession {
                 return p
             }
             guard let claimed,
-                  clock.now() - claimed.createdAt <= 300.0,
-                  claimed.surface == surface else {
+                  cmd.confirm_handoff != true,
+                  claimed.heldKeys == Set(backend.held.keys),
+                  claimed.isCurrent(at: clock.now(), mode: backend.mode, surface: surface) else {
                 finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
             let commandMatches: Bool
             if claimed.isClick {
-                if command.verb == claimed.verb, let p = point, let orig = claimed.globalPoint {
+                if claimed.matchesGesture(command), let p = point, let orig = claimed.globalPoint {
                     let primaryMatches = hypot(p.x - orig.x, p.y - orig.y) <= 2.5
                     let dropMatches: Bool
                     if let d1 = dragDropPoint, let d2 = claimed.dropPoint {
@@ -3179,7 +3200,7 @@ public final class ClientSession {
                     commandMatches = false
                 }
             } else {
-                commandMatches = cmd.line == claimed.line
+                commandMatches = command == claimed.command && cmd.line == claimed.line
             }
             guard commandMatches else {
                 finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
@@ -3254,7 +3275,7 @@ public final class ClientSession {
                 return self.readClickOutcome(targetPt)
             }
             let axOutcome: AXReadOutcome
-            // Legacy modal approval of a timeout or delete chord skips a redundant second 50 ms stall.
+            // A legacy modal approval with no AX evidence need not repeat the timeout.
             // Token approvals (where user may have paused for seconds/minutes) always re-verify AX so
             // recovered controls (e.g. timeout -> "永久删除") or same-process focus switches cannot slip through.
             if wasApproved && !isTokenApproval && approvedSnapshot == nil {
@@ -3283,7 +3304,7 @@ public final class ClientSession {
                 } else {
                     axOutcome = primaryOutcome
                 }
-            } else if reviewFocusKey || sendChordRisk != nil {
+            } else if reviewFocusKey || sendChordRisk != nil || keyChordRisk != nil {
                 if self.config.isPrivate, let bound = backend.boundTarget() {
                     axOutcome = self.readAppFocusedOutcome(bound.pid)
                 } else if backend.mode == .background, let pid = backend.targetPID(at: nil, waitForLaunch: false) {
@@ -3324,7 +3345,9 @@ public final class ClientSession {
                     let token = "cfm_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
                     self.pendingConfirmApproval = PendingConfirmApproval(
                         token: token,
-                        verb: command.verb,
+                        command: command,
+                        mode: backend.mode,
+                        heldKeys: Set(backend.held.keys),
                         line: cmd.line,
                         globalPoint: point,
                         dropPoint: dragDropPoint,
@@ -3332,7 +3355,6 @@ public final class ClientSession {
                         recipient: recipient,
                         snapshot: snapshot,
                         isClick: reviewClick,
-                        isFocusKey: reviewFocusKey || sendChordRisk != nil,
                         createdAt: self.clock.now()
                     )
                     let handoff = ExecOutcome(
@@ -3379,7 +3401,7 @@ public final class ClientSession {
                 self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if (reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil) && (self.surfaceEpoch != surface ||
-                (wasApproved && (reviewFocusKey || sendChordRisk != nil) && approvedSnapshot != nil && target != approvedSnapshot)) {
+                (wasApproved && target != approvedSnapshot)) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let selected = self.config.linkedDisplays, command.verb != "release",
@@ -3414,7 +3436,7 @@ public final class ClientSession {
                 return
             } else if !wasApproved, let chord = keyChordRisk {
                 let summary = tr("要执行删除快捷键（\(chord)）吗？", "Run delete shortcut (\(chord))?")
-                requireConfirm(summary: summary, snapshot: nil)
+                requireConfirm(summary: summary, snapshot: target)
                 return
             } else if !wasApproved, let chord = sendChordRisk {
                 let summary = tr("要执行发送快捷键（\(chord)）吗？", "Run send shortcut (\(chord))?")
@@ -3468,6 +3490,11 @@ public final class ClientSession {
                     // first button press lands. Once click 1 of a double-click has pressed
                     // and highlighted the target, never veto click 2 against the pre-click frame.
                     if backend.postedCount == postedBefore || (validatePatch && !buttonPressedOnce && backend.held.button == nil) {
+                        // Recheck after AX and any queued work, up to the
+                        // first actual press. Never interrupt a needed release.
+                        if let preApproved, !preApproved.isCurrent(
+                            at: self.clock.now(), mode: backend.mode, surface: self.surfaceEpoch
+                        ) { return "stale_target" }
                         // Discovery itself can outlive the original receiver.
                         if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
                         let afterMove = movesBeforePress && backend.postedCount == postedBefore + 1
