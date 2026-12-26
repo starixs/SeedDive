@@ -4009,6 +4009,10 @@ class Session:
             while self._live_writes:
                 pending = list(self._live_writes)
                 await asyncio.gather(*(asyncio.shield(w) for w in pending), return_exceptions=True)
+                # gather can complete synchronously for already-finished
+                # tasks. Their scheduled discard callbacks cannot run while
+                # this loop spins. Retire only the batch we actually drained.
+                self._live_writes.difference_update(pending)
 
         async with AsyncExitStack() as cleanup:
             if self.telemetry:

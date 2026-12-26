@@ -151,3 +151,68 @@ def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch)
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_close_consumes_completed_writes_before_discard_callback(monkeypatch):
+    """Bound the reproducer even when awaiting an already-done task never yields."""
+
+    async def run():
+        session = Session(Config(stt="none"), _RecordingWS())
+        writer = asyncio.create_task(asyncio.sleep(0))
+        await writer
+        real_gather = asyncio.gather
+        seen = 0
+
+        def track(*tasks, **kwargs):
+            nonlocal seen
+            if writer in tasks:
+                seen += 1
+                assert seen == 1, "close is spinning on a completed write"
+            return real_gather(*tasks, **kwargs)
+
+        async def on_retire():
+            session._live_writes.add(writer)
+            writer.add_done_callback(session._live_writes.discard)
+
+        monkeypatch.setattr(session, "_close_qwen_text_agent", on_retire)
+        monkeypatch.setattr(asyncio, "gather", track)
+        await session.close()
+        assert not session._live_writes
+
+    asyncio.run(run())
+
+
+def test_close_drains_new_write_registered_during_previous_write():
+    async def run():
+        session = Session(Config(stt="none"), _RecordingWS())
+        started = asyncio.Event()
+        release = asyncio.Event()
+        results = []
+
+        async def second():
+            started.set()
+            await release.wait()
+            results.append("second")
+
+        async def first():
+            await asyncio.sleep(0)
+            results.append("first")
+            task = asyncio.create_task(second())
+            session._live_writes.add(task)
+            task.add_done_callback(session._live_writes.discard)
+
+        task = asyncio.create_task(first())
+        session._live_writes.add(task)
+        task.add_done_callback(session._live_writes.discard)
+        closing = asyncio.create_task(session.close())
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+            assert not closing.done()
+        finally:
+            release.set()
+            await closing
+        assert results == ["first", "second"]
+        assert not session._live_writes
+
+    asyncio.run(run())
