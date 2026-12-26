@@ -677,6 +677,16 @@ fn has_rect(args: &Value) -> bool {
 }
 
 impl RawDrawEvent {
+    /// Conservative global footprint including curves, shadow, stroke and labels.
+    /// A glass card can be repositioned anywhere by DirectWrite layout.
+    pub fn protected_bounds(&self) -> Option<RectF> {
+        let region = self.region?.map(|v| v as f32);
+        let mut board = DrawBoard::new(region);
+        board.apply(self);
+        let item = board.items.first()?;
+        Some(item.protected_bounds(region))
+    }
+
     /// The desktop pipe always supplies a capture surface. Only the standalone
     /// renderer may use a default canvas. A clear has no projection to validate.
     pub fn from_desktop(v: &Value) -> Result<Self, String> {
@@ -822,6 +832,23 @@ pub struct DrawItem {
 }
 
 impl DrawItem {
+    pub fn protected_bounds(&self, region: [f32; 4]) -> RectF {
+        let mut rect = self.rect;
+        if matches!(self.shape.as_str(), "answer" | "card") {
+            rect = RectF::new(0., 0., region[2], region[3]);
+        } else {
+            let mut margin = self.stroke_width.max(24.0) * 2.;
+            if matches!(self.shape.as_str(), "arrow" | "stroke" | "pen" | "marker") {
+                margin += rect.w.hypot(rect.h) * 0.5;
+            }
+            if self.label.is_some() || self.text.is_some() {
+                margin += 400.;
+            }
+            rect = rect.inset_by(-margin, -margin);
+        }
+        rect.offset_by(region[0], region[1])
+    }
+
     pub fn is_ink_or_stroke(&self) -> bool {
         matches!(self.shape.as_str(), "pen" | "marker" | "stroke")
     }
@@ -2022,4 +2049,24 @@ mod tests {
         assert_eq!(backoff.consecutive_failures(), 0);
         assert!(backoff.can_attempt(t));
     }
+}
+
+#[test]
+fn protected_footprint_and_board_limits_use_projected_pixels() {
+    let mut board = DrawBoard::default();
+    for i in 0..48 {
+        let ev = RawDrawEvent::from_desktop(&serde_json::json!({
+            "shape":"box","args":{"x":100,"y":100,"w":20,"h":30,"keep":i<16},
+            "region":[-1600,0,1600,1200],"width":800,"height":600
+        }))
+        .unwrap();
+        let bounds = ev.protected_bounds().unwrap();
+        assert!(bounds.intersects(RectF::new(-1395., 205., 10., 10.)));
+        assert!(!bounds.intersects(RectF::new(100., 100., 10., 10.)));
+        board.apply(&ev);
+        assert!(board.items.len() <= MAX_ON_SCREEN);
+        assert!(board.items.iter().filter(|v| v.keep).count() <= MAX_KEPT);
+    }
+    assert_eq!(board.items.len(), 24);
+    assert_eq!(board.items.iter().filter(|v| v.keep).count(), 8);
 }

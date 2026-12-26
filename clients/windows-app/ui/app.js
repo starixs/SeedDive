@@ -187,6 +187,7 @@ function readReply(text,p,finish){
 addEventListener("pagehide",stopSpeech);
 const svg = path => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+path+'"/></svg>';
 $("stop").onclick = () => panel("stop");
+if($("clearInk"))$("clearInk").onclick=()=>panel("dismiss-latest");
 let escapeAt = -1000;
 addEventListener("keydown", e=>{
   if(e.key!=="Escape" || e.repeat) return;
@@ -2040,10 +2041,10 @@ function island(){
       try{await invoke("confirm_reply",{confirmId:id,approved});}catch{}
     };
     const allowBtn=document.createElement("button");
-    allowBtn.type="button";allowBtn.className="allow";allowBtn.textContent="允许本次";
+    allowBtn.type="button";allowBtn.className="allow";allowBtn.textContent=id.startsWith("local-")?"确认":"允许本次";
     allowBtn.onclick=sendDecision(true);
     const denyBtn=document.createElement("button");
-    denyBtn.type="button";denyBtn.className="deny";denyBtn.textContent="拒绝";
+    denyBtn.type="button";denyBtn.className="deny";denyBtn.textContent=id.startsWith("local-")?"取消":"拒绝";
     denyBtn.onclick=sendDecision(false);
     actions.append(allowBtn,denyBtn);
     bar.append(textEl,actions);
