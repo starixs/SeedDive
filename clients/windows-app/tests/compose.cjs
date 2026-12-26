@@ -487,18 +487,11 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
         append(...nodes){children.push(...nodes);}
       };
     };
-    const events={}, ids={}, replies=[], intervals=[], timers=new Map();
-    const expireReply=()=>{
-      const pending=[...timers].filter(([,ms])=>ms===8000);
-      assert.equal(pending.length,1);
-      const [fn]=pending[0];
-      timers.delete(fn);fn();
-    };
+    const events={}, ids={}, replies=[], intervals=[];
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
-    vm.runInNewContext(src,{
-      crypto:require("node:crypto"),requestAnimationFrame(){},
-      setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
+    const runtime={
+      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
       setInterval(fn){const h={fn,cleared:false};intervals.push(h);return h;},
       clearInterval(h){if(h)h.cleared=true;},
       window:{__TAURI__:{
@@ -518,7 +511,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       localStorage:{getItem:key=>key==="prefs"?JSON.stringify(p):null,setItem(){}},
       navigator:{mediaDevices:{}},
       btoa
-    });
+    };
+    vm.runInNewContext(src,runtime);
 
     // 1. Show confirm, reject untrusted click, accept single trusted allow.
     events.confirm_request({payload:{confirmId:"c-1",summary:"点击删除按钮",scope:"仅 Notepad",countdownS:3}});
@@ -560,13 +554,26 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(pill.dataset.reply,undefined,"Stop must release the panel");
 
     // An interrupted answer keeps its own deadline. Controls keep the panel open independently.
+    const priorReplies=replies.length;
+    const timers=new Map();
+    runtime.setTimeout=(fn,ms)=>{timers.set(fn,ms);return fn;};
+    runtime.clearTimeout=fn=>timers.delete(fn);
+    const expireReply=()=>{
+      const pending=[...timers].filter(([,ms])=>ms===8000);
+      assert.equal(pending.length,1);
+      const [fn]=pending[0];
+      timers.delete(fn);fn();
+    };
     ids.keyboard.onclick();
     ids.prompt.value="打开文档";
     ids.prompt.onkeydown(enter);
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(ids.choices.hidden,false);
     assert.equal(pill.dataset.reply,"true");
-    events.confirm_request({payload:{confirmId:"c-5",summary:"核对操作",countdownS:15}});
+    events.confirm_request({payload:{
+      confirmId:"c-5",summary:"核对操作",countdownS:15,
+      remainingMs:15000,expiresAtMs:(runtime.Date??Date).now()+15000
+    }});
     assert.equal(ids.choices.hidden,true);
     assert.equal(ids.confirmBar.hidden,false);
     events.confirm_dismiss({payload:{confirmId:"c-4"}});
@@ -574,11 +581,13 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     expireReply();
     assert.equal(pill.dataset.reply,undefined);
     assert.equal(pill.classList.contains("has-confirm"),true);
-    await ids.confirmBar.children[1].children[1].onclick({isTrusted:true});
+    const reject=ids.confirmBar.children[1].children.find(el=>el.className==="deny");
+    assert.ok(reject);
+    await reject.onclick({isTrusted:true});
     assert.equal(pill.classList.contains("has-confirm"),false);
     assert.equal(pill.dataset.reply,undefined);
     assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"c-5",approved:false}));
-    assert.equal(replies.length,3);
+    assert.equal(replies.length,priorReplies+1);
   }
   console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
 })().catch(error=>{console.error(error);process.exitCode=1});
