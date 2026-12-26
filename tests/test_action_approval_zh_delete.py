@@ -18,6 +18,7 @@ DESTRUCTIVE = [
     "注销账户",
     "註銷帳號",
     "作廢發票",
+    "永久清除搜索记录",
 ]
 SAFE = ["打开设置", "搜索季度报表", "查看历史记录", "清空搜索", "清除搜索", "清除筛选", "清除缓存", "清除格式"]
 
@@ -50,3 +51,23 @@ def test_generic_button_still_uses_a_destructive_task_intent():
     button = [dict(role="AXButton", title="确定")]
     assert needs_approval(parse_line("click 20 30"), "Task: 帮我清除浏览数据", "", button, set()) is True
     assert needs_approval(parse_line("click 20 30"), "Task: 打开设置", "", button, set()) is False
+
+
+def test_permanent_clear_of_search_history_still_asks_for_approval():
+    # A plain "清除搜索" control is a search-box reset and stays safe, but an
+    # explicit permanent clear is destructive even when it names search records.
+    assert sensitive("清除搜索") is False
+    assert sensitive("永久清除搜索") is True
+    button = [dict(role="AXButton", title="永久清除搜索记录")]
+    assert sensitive_control(button[0]) is True
+    assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", button, set()) is True
+
+    labelled = [dict(role="AXButton", label="永久清除搜索记录")]
+    assert sensitive_control(labelled[0]) is True
+    assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", labelled, set()) is True
+
+    dialog = [dict(role="AXButton", title="确定", dialog="确定永久清除搜索记录吗？")]
+    assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", dialog, set()) is True
+
+    generic = [dict(role="AXButton", title="确定")]
+    assert needs_approval(parse_line("click 20 30"), "Task: 帮我永久清除搜索记录", "", generic, set()) is True

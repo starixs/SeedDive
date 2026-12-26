@@ -47,7 +47,7 @@ _SPEND = re.compile(
     re.I,
 )
 _DELETE = re.compile(
-    r"[删刪](?:除|掉|去|空|了|一下|这个|掉它|$)|移除|清空(?!搜索|筛选|过滤)|抹掉|"
+    r"[删刪](?:除|掉|去|空|了|一下|这个|掉它|$)|移除|清空(?!搜索|筛选|过滤)|抹掉|永久清除|"
     r"清除(?!搜索|筛选|过滤|格式|缓存)|格式化|卸载|注销|註銷|重置|解散|作废|作廢|"
     r"(?:移到|移至|放入|移入)(?:废纸篓|回收站)|🗑|"
     r"\b(?:delet(?:e|es|ing|ion)|remove|erase|trash|uninstall|wipe|empty trash|discard changes|"

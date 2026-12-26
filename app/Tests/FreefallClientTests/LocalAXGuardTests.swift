@@ -76,7 +76,7 @@ struct LocalAXGuardTests {
 
     @Test("Chinese clear, reset and dissolve labels confirm while search clear stays safe")
     func chineseClearResetAndDissolveKeywords() {
-        for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "解散群聊", "作废发票", "注销账户", "註銷帳號"] {
+        for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录"] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
         }
