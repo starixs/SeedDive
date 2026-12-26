@@ -217,6 +217,33 @@ def test_streamed_unclosed_type_does_not_execute_following_commands():
     assert parse_dsl_line('type "type into the search box"').args == {"text": "type into the search box"}
 
 
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        ('type prefix "unfinished', '"'),
+        ("输入 备注“未结束", "”"),
+        ('type l’été "draft', '"'),
+        ('type 24" panel "draft', '"'),
+    ],
+)
+def test_unclosed_quote_after_type_prefix_holds_the_continuation(start, end):
+    from freefall.skydive.dsl import DSLStreamParser
+
+    block = start + "\r\nwait 1\n" + end + "\nwait 2"
+    assert parse_dsl_line(start) is None
+    assert parse_dsl_text(block) == [parse_dsl_line("wait 2")]
+    parser = DSLStreamParser()
+    events = [event for chunk in block for event in parser.feed(chunk)]
+    assert [e.command for e in events + parser.finish() if e.kind == "ready"] == [parse_dsl_line("wait 2")]
+
+
+@pytest.mark.parametrize(
+    "text", ['prefix "complete"', '24" display "black"', 'l’été "Paris"', 'panel "size" 24"', "don't"]
+)
+def test_type_literal_prefix_remains_intact(text):
+    assert parse_dsl_line(f"type {text}").args == {"text": text}
+
+
 def test_unclosed_quote_never_leaks_following_lines_as_click_or_type():
     assert parse_dsl_text(
         'callout 420 280 tone=warn "第一行说明\nclick 500 500\ntype secret"\nbox 100 200 300 40 "安全标注"\n'

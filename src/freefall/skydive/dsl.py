@@ -227,9 +227,10 @@ def _is_apostrophe(s: str, i: int, active: str | None) -> bool:
     )
 
 
-def _scan_quotes(line: str, active: str | None = None) -> tuple[str | None, int | None]:
+def _scan_quotes(line: str, active: str | None = None, *, type_payload: bool = False) -> tuple[str | None, int | None]:
     """Return the open quote and the end of the first complete quoted span."""
     s = line.translate(_SMART)
+    literal_type = type_payload and s[:1] not in "\"'"
     first_end = None
     i = 0
     while i < len(s):
@@ -243,7 +244,14 @@ def _scan_quotes(line: str, active: str | None = None) -> tuple[str | None, int 
                     first_end = i + 1
                 active = None
         elif ch == '"' or (ch == "'" and not _is_apostrophe(s, i, active)):
-            active = ch
+            # In plain type text, apostrophes and inch marks are not opening
+            # quotes. Once a quote is open the ordinary closing rules still apply.
+            if (
+                not literal_type
+                or not i
+                or not ((line[i] in "'’" and s[i - 1].isalnum()) or (line[i] in '"”' and s[i - 1].isdigit()))
+            ):
+                active = ch
         i += 1
     return active, first_end
 
@@ -465,6 +473,8 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
                 if _TYPE_INSTRUCTION_TAIL.match(rest[end:].lstrip(" \t,，;；")):
                     return None
                 text = rest
+        elif _scan_quotes(rest, type_payload=True)[0] is not None:
+            return None
         else:
             text = "" if verb_word[:1].isupper() else rest
         return ActionCommand("type", {"text": text}, raw=raw) if text else None
@@ -656,9 +666,12 @@ class DSLStreamParser:
         cmd = parse_dsl_line(line)
         if cmd is None:
             raw = line.strip()
+            verb, rest, _ = _command_parts(raw)
             if raw and not raw.startswith(("#", "```")):
-                self._unclosed_quote = _scan_quote_state(raw)
-            if _command_parts(raw)[0] == "open":
+                self._unclosed_quote = (
+                    _scan_quotes(rest, type_payload=True)[0] if verb == "type" else _scan_quote_state(raw)
+                )
+            if verb == "open":
                 events.append(StreamActionEvent("cancelled", self._next_id, "open", reason="invalid_app_name"))
                 self._next_id += 1
             if self._active_id is not None:
