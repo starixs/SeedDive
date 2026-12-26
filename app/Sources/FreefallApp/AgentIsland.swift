@@ -84,8 +84,18 @@ struct AgentIsland: View {
             } else if phase != .hidden {
                 VStack(alignment: .leading, spacing: 8) {
                     headline
-                    if phase == .reply || phase == .problem { reading }
-                    if phase == .reply && !state.questionOptions.isEmpty {
+                    if phase == .reply, let surface = state.surfaceStore.ephemeralSurface {
+                        ScrollView {
+                            SurfaceView(entry: surface, store: state.surfaceStore)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 2)
+                                .padding(.bottom, 6)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                    } else if phase == .reply || phase == .problem {
+                        reading
+                    }
+                    if phase == .reply && state.surfaceStore.ephemeralSurface == nil && !state.questionOptions.isEmpty {
                         questionOptionRow
                     }
                     if phase == .problem {

@@ -63,6 +63,16 @@ from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from ..modes import DEFAULT_MODE, VALID_MODES, ExecutionMode, parse_mode
+from freefall.ui_surface import (
+    ActiveSurfaceRecord,
+    CAP_UI_SURFACE,
+    MAX_CONTEXT_BYTES,
+    MAX_PINNED_SURFACES,
+    SurfaceValidationError,
+    format_ui_action_prompt,
+    normalize_ui_tool_args,
+    validate_surface_payload,
+)
 from .dispatch import MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines, strategy
 from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, DisplayRequest, overview
@@ -635,6 +645,8 @@ class Session:
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        self.active_surfaces: dict[str, ActiveSurfaceRecord] = {}
+        self._surface_epoch = 0
         from ..skydive.pointer_trail import HumanPointerTrail
 
         self.pointer_trail = HumanPointerTrail()
@@ -1469,6 +1481,9 @@ class Session:
                     live_provider = d.get("live_provider")
                     if live_provider is not None and not isinstance(live_provider, str):
                         raise ValueError("invalid live_provider")
+                    if not replay:
+                        self._surface_epoch += 1
+                        self._drop_ephemeral_surfaces()
                     self.request_pointer = None
                     pointer = _point(d.get("pointer"))
                     await self.acknowledge_manual_input()
@@ -1560,6 +1575,7 @@ class Session:
                     else:
                         await self.stop()
                 if scope == "escape":
+                    await self.invalidate_surfaces_on_interrupt(reason="escape")
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
                 if "routines" not in self.capabilities:
@@ -1578,6 +1594,8 @@ class Session:
                 await self.insert_answer(d.get("text"))
             case "draw.event":
                 self.draw_event(d)
+            case "ui.action":
+                await self.handle_ui_action(d)
             case "live.start":
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
@@ -1674,6 +1692,144 @@ class Session:
             self.planning.draw_event(kind, ids, by)
         elif (line := draw.feedback_line(kind, ids, by)) not in self.draw_notes:
             self.draw_notes = (self.draw_notes + [line])[-4:]
+
+    def _drop_ephemeral_surfaces(self) -> None:
+        for sid in [k for k, rec in self.active_surfaces.items() if rec.lifecycle == "ephemeral"]:
+            self.active_surfaces.pop(sid, None)
+
+    async def emit_surface(self, payload: dict) -> dict:
+        """Validate, register, and emit a `ui.surface` event (or fall back to `say`)."""
+        validated = validate_surface_payload(
+            payload,
+            capabilities=self.capabilities,
+            default_epoch=self._surface_epoch,
+        )
+        if CAP_UI_SURFACE not in self.capabilities:
+            await self.emit("say", text=validated.fallback_text)
+            return {"ok": True, "fallback": "say", "surface_id": validated.surface_id}
+
+        if validated.op == "patch_data":
+            if validated.surface_id not in self.active_surfaces:
+                raise SurfaceValidationError(f"unknown surface_id {validated.surface_id!r} for patch_data")
+        else:
+            if validated.lifecycle == "ephemeral":
+                self._drop_ephemeral_surfaces()
+            else:
+                pinned_ids = [
+                    k
+                    for k, rec in self.active_surfaces.items()
+                    if rec.lifecycle == "pinned" and k != validated.surface_id
+                ]
+                while len(pinned_ids) >= MAX_PINNED_SURFACES:
+                    evicted = pinned_ids.pop(0)
+                    self.active_surfaces.pop(evicted, None)
+                    await self.emit("ui.surface.close", surface_id=evicted, include_pinned=True, reason="limit")
+            self.active_surfaces[validated.surface_id] = ActiveSurfaceRecord(
+                surface_id=validated.surface_id,
+                placement=validated.placement,
+                lifecycle=validated.lifecycle,
+                epoch=validated.epoch,
+                allowed_actions=validated.allowed_actions,
+                finish_actions=validated.finish_actions,
+            )
+
+        await self.emit("ui.surface", **validated.wire)
+        return {
+            "ok": True,
+            "surface_id": validated.surface_id,
+            "placement": validated.placement,
+            "lifecycle": validated.lifecycle,
+        }
+
+    async def close_surface(
+        self,
+        surface_id: str,
+        *,
+        include_pinned: bool = False,
+        reason: str | None = None,
+    ) -> dict:
+        """Remove surface records and notify supporting clients via `ui.surface.close`."""
+        if not isinstance(surface_id, str) or not (1 <= len(surface_id) <= 64):
+            raise SurfaceValidationError("invalid surface_id")
+        if surface_id == "*":
+            to_drop = [k for k, rec in self.active_surfaces.items() if include_pinned or rec.lifecycle == "ephemeral"]
+            for k in to_drop:
+                self.active_surfaces.pop(k, None)
+        else:
+            self.active_surfaces.pop(surface_id, None)
+
+        if CAP_UI_SURFACE in self.capabilities:
+            wire: dict = {"surface_id": surface_id}
+            if include_pinned:
+                wire["include_pinned"] = True
+            if reason:
+                wire["reason"] = str(reason)[:120]
+            await self.emit("ui.surface.close", **wire)
+        return {"ok": True, "surface_id": surface_id}
+
+    async def dispatch_ui_tool(self, args: dict) -> dict:
+        """Unified entry point for Live/Planner `ui` tool or DSL calls."""
+        try:
+            kind, normalized = normalize_ui_tool_args(args)
+            if kind == "close":
+                return await self.close_surface(
+                    normalized["surface_id"],
+                    include_pinned=bool(normalized.get("include_pinned", False)),
+                    reason=normalized.get("reason"),
+                )
+            return await self.emit_surface(normalized)
+        except SurfaceValidationError as exc:
+            return {"ok": False, "error": str(exc)[:200]}
+
+    async def invalidate_surfaces_on_interrupt(self, *, reason: str = "escape") -> None:
+        """Clear ephemeral surfaces and invalidate deferred `on_finish` callbacks on pinned ones."""
+        self._surface_epoch += 1
+        had_ephemeral = any(rec.lifecycle == "ephemeral" for rec in self.active_surfaces.values())
+        self._drop_ephemeral_surfaces()
+        for rec in self.active_surfaces.values():
+            if rec.lifecycle == "pinned":
+                rec.finish_invalidated = True
+        if had_ephemeral and CAP_UI_SURFACE in self.capabilities:
+            await self.emit("ui.surface.close", surface_id="*", include_pinned=False, reason=reason[:120])
+
+    async def handle_ui_action(self, d: dict) -> None:
+        """Validate a client `ui.action` and route it as structured user input through safety gates."""
+        surface_id = d.get("surface_id")
+        action = d.get("action")
+        epoch = d.get("epoch")
+        context = d.get("context")
+        if not isinstance(surface_id, str) or not (1 <= len(surface_id) <= 64):
+            raise ValueError("invalid ui.action surface_id")
+        if not isinstance(action, str) or not (1 <= len(action) <= 64):
+            raise ValueError("invalid ui.action action")
+        if epoch is not None and (type(epoch) is not int or epoch < 0):
+            raise ValueError("invalid ui.action epoch")
+        if context is not None:
+            if not isinstance(context, dict):
+                raise ValueError("invalid ui.action context")
+            if len(json.dumps(context, ensure_ascii=False).encode("utf-8")) > MAX_CONTEXT_BYTES:
+                raise ValueError("ui.action context too large")
+
+        record = self.active_surfaces.get(surface_id)
+        if record is None or action not in record.allowed_actions:
+            return
+        if record.epoch is not None and epoch is not None and epoch < record.epoch:
+            return
+        if action in record.finish_actions:
+            if record.finish_invalidated:
+                return
+            record.finish_invalidated = True
+        if record.lifecycle == "ephemeral":
+            self.active_surfaces.pop(surface_id, None)
+
+        self._surface_epoch += 1
+        text = format_ui_action_prompt(surface_id, action, context)
+        await self.acknowledge_manual_input()
+        from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+        if isinstance(self.live, QwenDirectLiveAgent) and self.live.submit_text(text, pointer=None):
+            return
+        await self.start(text, user=True)
 
     def describe(self, t):
         if t is None:

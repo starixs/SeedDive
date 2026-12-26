@@ -98,6 +98,7 @@ from ..skydive.memory_policy import (
 from ..skydive.pointer_trail import HumanPointerTrail
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import ClickZoneState, TaskProgress
+from freefall.ui_surface import CAP_UI_SURFACE
 from ..skydive.readonly_guard import evaluate_readonly_dispatch
 from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
@@ -141,7 +142,7 @@ _SPEECH_SKIP_REASONS = frozenset(
 )
 # DSL names differ from wire verbs (e.g. key -> press). Keep confirm_allow
 # and any new actions behind the input gate until explicitly classified.
-_SPEECH_SAFE_VERBS = OVERLAY_VERBS | {"done", "ask", "note", "inspect", "load_history", "wait", "confirm_deny"}
+_SPEECH_SAFE_VERBS = OVERLAY_VERBS | {"done", "ask", "note", "inspect", "load_history", "wait", "confirm_deny", "ui"}
 _READONLY_HINT = "当前为只读请求，请只用标注和文字说明回复，不要发出键鼠或打开应用指令。"
 _READONLY_DISPLAY_HINT = (
     "用户提到的屏幕属于只读参考屏或尚未确认的操作屏，不能对其发送键鼠或打开应用指令，"
@@ -1115,6 +1116,16 @@ class QwenDirectLiveAgent:
             f"{next_rule + 2}. 用户要求截取屏幕某个区域/卡片放到剪贴板时，直接输出 copy X Y W H"
             "（0-1000 归一化左上角与宽高），不要用系统截图快捷键（如 cmd+shift+4）。\n"
         )
+        if CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
+            prompt += (
+                f"{next_rule + 3}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
+                '可输出一行 ui JSON（例如 ui {"preset":"countdown","duration_s":10,"label":"倒计时"}、'
+                'ui {"preset":"checklist","title":"待办","items":["发周报","回邮件"]}、'
+                'ui {"preset":"keyvalue","title":"提取","items":[{"label":"订单号","value":"ORD-2026-0042","copyable":true,"insertable":true}]}、'
+                'ui {"preset":"choices","title":"选哪位","items":[{"title":"张明","subtitle":"产品组","badge":"微信"}]} '
+                '或关闭 ui {"op":"close","surface_id":"*","include_pinned":true}），随后用 done 简短回复；'
+                "严禁用 ui 替代高危确认。\n"
+            )
         return prompt
 
     def _compute_scope_key(self, db_path: str | Path) -> str:
@@ -3865,7 +3876,7 @@ class QwenDirectLiveAgent:
                         if cmd.verb == "inspect":
                             turn_model_inspect += 1
                             self.stats["model_inspect_cmds"] += 1
-                        if not sensitive_intent and cmd.verb in ("note", "say", "ask", "done"):
+                        if not sensitive_intent and cmd.verb in ("note", "say", "ask", "done", "ui"):
                             cmd_text = str(cmd.args.get("text", "")).strip()
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
@@ -4913,6 +4924,10 @@ class QwenDirectLiveAgent:
             if txt:
                 await self._emit_reply(txt, text_input=text_input, kind="question", options=opts or None)
             return "asked", "asked"
+
+        if cmd.verb == "ui":
+            result = await self.s.dispatch_ui_tool(cmd.args)
+            return ("ui_ok", "continue") if result.get("ok") else (f"ui_error:{result.get('error', 'bad')}", "failed")
 
         if cmd.verb == "wait":
             requested_ms = float(cmd.args.get("ms", 300))

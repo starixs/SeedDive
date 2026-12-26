@@ -149,6 +149,12 @@ enum HostCmd {
         confirm_id: String,
         approved: bool,
     },
+    UiAction {
+        action: freefall_client_core::protocol::UiAction,
+    },
+    AnswerInsert {
+        text: String,
+    },
     MemorySync {
         text: String,
         enabled: Option<bool>,
@@ -329,6 +335,16 @@ impl SessionHost {
         self.send_cmd(HostCmd::ConfirmDecision { confirm_id, approved })
     }
 
+    /// Submit a structured `ui.action` emitted from an island or pinned micro-surface.
+    pub fn send_ui_action(&self, action: freefall_client_core::protocol::UiAction) -> Result<(), String> {
+        self.send_cmd(HostCmd::UiAction { action })
+    }
+
+    /// Submit an `answer.insert` request from a KeyValue micro-surface row.
+    pub fn send_answer_insert(&self, text: String) -> Result<(), String> {
+        self.send_cmd(HostCmd::AnswerInsert { text })
+    }
+
     /// Synchronize memory state (`memory.set`) with the resident Brain immediately.
     /// When memory is turned off or cleared, passes `text = ""` (and `clear = Some(true)`
     /// for explicit clear) to trigger cascade clearing of short-term history,
@@ -423,6 +439,20 @@ fn run_session_worker(
             Ok(HostCmd::MemorySync { text, enabled, clear }) => {
                 if let Some(ref mut s) = session
                     && s.client.send_memory_set(&text, enabled, clear).is_err()
+                {
+                    session = None;
+                }
+            }
+            Ok(HostCmd::UiAction { action }) => {
+                if let Some(ref mut s) = session
+                    && s.client.send_ui_action(&action).is_err()
+                {
+                    session = None;
+                }
+            }
+            Ok(HostCmd::AnswerInsert { text }) => {
+                if let Some(ref mut s) = session
+                    && s.client.send_answer_insert(&text).is_err()
                 {
                     session = None;
                 }
@@ -612,6 +642,8 @@ fn ensure_connected_session<'a>(
         cfg.confirm_risky = confirm_risky;
         cfg.confirmations = Some(confirm_risky);
         cfg.advertise_live = true;
+        cfg.advertise_ui_surface = true;
+        cfg.advertise_ui_pinned = true;
         cfg.pointer_visual = pointer_visual;
         cfg.owner_token = Some(endpoint.owner_token.clone());
 
@@ -787,6 +819,12 @@ fn execute_task(
                 } => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
+                HostCmd::UiAction { action } => {
+                    let _ = session.client.send_ui_action(&action);
+                }
+                HostCmd::AnswerInsert { text: insert_text } => {
+                    let _ = session.client.send_answer_insert(&insert_text);
+                }
                 HostCmd::Disconnect | HostCmd::Shutdown => {
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     let _ = session.client.send_user_stop();
@@ -829,11 +867,25 @@ fn execute_task(
         };
         if session.client.stopped() {
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
             break Err("已连续按两次 Esc 停止。".into());
         }
 
         if let Some(ref event) = ev {
             match event {
+                BrainEvent::UiSurface(surface) => {
+                    let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
+                        "pinned"
+                    } else {
+                        "island"
+                    };
+                    let _ = app.emit_to(target, "ui_surface", surface);
+                }
+                BrainEvent::UiSurfaceClose(close) => {
+                    let _ = app.emit_to("island", "ui_surface_close", close);
+                    let _ = app.emit_to("pinned", "ui_surface_close", close);
+                }
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
                     if is_q {
@@ -1204,6 +1256,12 @@ fn execute_live(
                 } => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
+                HostCmd::UiAction { action } => {
+                    let _ = session.client.send_ui_action(&action);
+                }
+                HostCmd::AnswerInsert { text: insert_text } => {
+                    let _ = session.client.send_answer_insert(&insert_text);
+                }
                 HostCmd::AudioUplinkFailed { stream_id: sid, error } if sid == stream_id => {
                     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     let _ = session.client.release_input();
@@ -1259,6 +1317,8 @@ fn execute_live(
         };
         if session.client.stopped() {
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
             let _ = session.client.stop_live(false);
             let _ = session.client.release_input();
             return Err("已连续按两次 Esc 停止。".into());
@@ -1266,6 +1326,18 @@ fn execute_live(
 
         if let Some(ref event) = ev {
             match event {
+                BrainEvent::UiSurface(surface) => {
+                    let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
+                        "pinned"
+                    } else {
+                        "island"
+                    };
+                    let _ = app.emit_to(target, "ui_surface", surface);
+                }
+                BrainEvent::UiSurfaceClose(close) => {
+                    let _ = app.emit_to("island", "ui_surface_close", close);
+                    let _ = app.emit_to("pinned", "ui_surface_close", close);
+                }
                 BrainEvent::LiveState(st) => {
                     if !st.on && st.task_active == Some(true) {
                         muted = true;

@@ -204,6 +204,9 @@ fn sync_overlay_visibility(app: &AppHandle) -> bool {
     if let Some(island) = app.get_webview_window("island") {
         ok &= set_window_capture_excluded(&island, exclude);
     }
+    if let Some(pinned) = app.get_webview_window("pinned") {
+        ok &= set_window_capture_excluded(&pinned, exclude);
+    }
     overlay.set_exclude_capture(exclude);
     ok
 }
@@ -386,6 +389,8 @@ fn stop(app: &AppHandle) {
     app.state::<session_host::SessionHost>().stop_active();
     notify_stop(app);
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
+    let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+    let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
     let _ = app.emit("cancel", ());
     clear_overlay(app);
 }
@@ -452,6 +457,79 @@ fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, appr
     }
     app.state::<session_host::SessionHost>()
         .reply_confirm(confirm_id, approved)
+}
+
+#[tauri::command]
+fn ui_action(
+    app: AppHandle,
+    window: WebviewWindow,
+    surface_id: String,
+    action: String,
+    epoch: Option<u64>,
+    context: Option<serde_json::Map<String, Value>>,
+) -> Result<(), String> {
+    if !matches!(window.label(), "island" | "pinned")
+        || surface_id.is_empty()
+        || surface_id.len() > 64
+        || action.is_empty()
+        || action.len() > 64
+    {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>()
+        .send_ui_action(freefall_client_core::protocol::UiAction {
+            surface_id,
+            action,
+            epoch,
+            context,
+        })
+}
+
+#[tauri::command]
+fn answer_insert(app: AppHandle, window: WebviewWindow, text: String) -> Result<(), String> {
+    if !matches!(window.label(), "island" | "pinned") || text.trim().is_empty() || text.chars().count() > 2000 {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>().send_answer_insert(text)
+}
+
+#[tauri::command]
+fn island_resize(window: WebviewWindow, height: u32) -> Result<(), String> {
+    if window.label() != "island" {
+        return Err("拒绝请求".into());
+    }
+    let clamped = height.clamp(82, 360) as f64;
+    let _ = window.set_size(tauri::LogicalSize::new(540.0, clamped));
+    Ok(())
+}
+
+#[tauri::command]
+fn pinned_layout(window: WebviewWindow, visible: bool, height: u32) -> Result<(), String> {
+    if window.label() != "pinned" {
+        return Err("拒绝请求".into());
+    }
+    if !visible {
+        let _ = window.hide();
+        return Ok(());
+    }
+    let was_visible = window.is_visible().unwrap_or(false);
+    let clamped = height.clamp(68, 420) as f64;
+    let _ = window.set_size(tauri::LogicalSize::new(320.0, clamped));
+    if !was_visible {
+        if let Ok(Some(m)) = window.primary_monitor() {
+            let scale = m.scale_factor();
+            let width_px = (320.0 * scale).round() as i32;
+            let margin_x = (16.0 * scale).round() as i32;
+            let margin_y = (14.0 * scale).round() as i32;
+            let _ = window.set_position(PhysicalPosition::new(
+                m.position().x + m.size().width as i32 - width_px - margin_x,
+                m.position().y + margin_y,
+            ));
+        }
+        island::set_no_activate(&window, true);
+        let _ = window.show();
+    }
+    Ok(())
 }
 
 fn open_bridge_stderr(home: &std::path::Path) -> Stdio {
@@ -1217,6 +1295,10 @@ fn main() {
             journal_enabled,
             panel,
             confirm_reply,
+            ui_action,
+            answer_insert,
+            island_resize,
+            pinned_layout,
             set_overlay_visible,
             set_voice_shortcut,
             set_voice_shortcut_suspended,

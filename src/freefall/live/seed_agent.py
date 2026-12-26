@@ -20,6 +20,7 @@ from ..config import RAIXIS_REALTIME
 from ..commands import GRID, Command, parse_line, quote
 from ..decide import base as dq
 from ..types import Frame, ToolSpec
+from freefall.ui_surface import CAP_UI_SURFACE, UI_TOOL
 from .agent import (
     ACT_LINE_LIMIT,
     NOT_PLAYING,
@@ -518,6 +519,14 @@ class SeedRealtimeAgent(LiveAgent):
                 "\n数字单击可见控件时填写 target，保留坐标作为附近位置提示。"
                 "仅在切换界面、输入或提交等需要核实结果的批次填写 description 描述预期画面，简单单击可留空。"
                 "effect=unknown 时看新画面，needs_replan=true 时根据新状态重新规划。严禁自动重发。"
+            )
+        if not self.hosted and CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
+            tools.append(UI_TOOL)
+            instructions += (
+                "\n需要展示本地倒计时、秒表、可勾选待办便签、结构化复制/填入信息卡或富信息多候选列表时调用 ui 工具"
+                '（倒计时 preset="countdown" 传 duration_s 与 label；便签 preset="checklist"；'
+                '键值提取 preset="keyvalue"；多候选 preset="choices"；关闭 op="close"）。'
+                "严禁用 ui 替代高危确认或系统授权。"
             )
         if self.hosted:
             tools = [SUBMIT]
@@ -1259,7 +1268,11 @@ class SeedRealtimeAgent(LiveAgent):
         if ev.kind == "tool_call":
             timeline_mark(
                 "seed_tool_"
-                + (ev.name if ev.name in ("act", "run_code", "inspect", "draw", "say", "submit_task") else "other")
+                + (
+                    ev.name
+                    if ev.name in ("act", "run_code", "inspect", "draw", "say", "ui", "submit_task")
+                    else "other"
+                )
             )
             with self.probe.tool(ev.call_id, ev.name):
                 await self._handle_event(ev)
@@ -1290,6 +1303,12 @@ class SeedRealtimeAgent(LiveAgent):
             self._feedback.suppressed = True
             return {"ok": False, "error": "action_result_unconfirmed"}
         return await super().tool_say(text)
+
+    async def tool_ui(self, **kwargs) -> dict:
+        if self._feedback.withhold:
+            self._feedback.suppressed = True
+            return {"ok": False, "error": "action_result_unconfirmed"}
+        return await super().tool_ui(**kwargs)
 
     async def _handle_event(self, ev: LiveEvent) -> None:
         if self.hosted:
