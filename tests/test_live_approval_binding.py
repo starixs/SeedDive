@@ -14,7 +14,7 @@ def _pin_host(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
 
 
-def _scenario(adapter):
+def _scenario(adapter, *, db_path=":memory:"):
     holder = [None]
 
     def respond(ws, session, item):
@@ -39,9 +39,7 @@ def _scenario(adapter):
 
     client = _FakeMacWS(holder, on_command=respond)
     session = holder[0] = _make_mac_session(client)
-    agent = session.live = QwenDirectLiveAgent(
-        session, adapter=adapter, max_steps=4, heartbeat_s=0.06, db_path=":memory:"
-    )
+    agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, max_steps=4, heartbeat_s=0.06, db_path=db_path)
     _push_frame(session, 1, 640, 400, _jpeg(640, 400, (30, 30, 30)))
     return agent, client
 
@@ -429,6 +427,270 @@ def test_unrelated_typed_request_can_intentionally_retire_prompt_and_reach_model
             await agent.run_text_once("左上角是什么颜色？")
             assert agent._pending_confirm is None and len(client.commands) == 1
             assert len(adapter.seen_texts) == 2 and client.answers[-1]["text"] == "看到了"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["typed", "local", "remote"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "不同意",
+        "不允许本次",
+        "取消本次操作",
+        "不要继续执行",
+        "别点了",
+        "不要，取消",
+        "停一下",
+        "please cancel",
+        "cancel this action",
+        "do not click",
+        "やめて",
+    ],
+)
+def test_a_refusal_cannot_start_another_action_or_complete_the_task(source, reply):
+    class Substitute(_ScriptedAdapter):
+        async def stream_turn(self, **kwargs):
+            async for delta in super().stream_turn(**kwargs):
+                yield delta
+                if self.idx == 2 and source == "remote":
+                    # ASR can finish after the last complete command.
+                    self.last_telemetry.transcript = reply
+
+    async def run():
+        adapter = Substitute(["click 500 500", "click 300 200"])
+        agent, client = _scenario(adapter)
+        try:
+            await _ask(agent, client)
+            if source == "typed":
+                await agent.run_text_once(reply)
+            else:
+                await agent._run_utterance(bytes(640), local_transcript=reply if source == "local" else "")
+            assert len(client.commands) == 1
+            assert not agent._pending_confirm and not agent._busy and not agent._pending_ask_options
+            assert agent._last_reported_goal is None
+            assert len(adapter.seen_texts) == (2 if source == "remote" else 1)
+            assert client.answers[-1]["text"] == "已取消该操作。"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_typed_cancel_is_local_and_never_reported_as_completed(offline):
+    async def run():
+        adapter = _ScriptedAdapter(["click 500 500"])
+        agent, client = _scenario(adapter)
+        reports = []
+        outcomes = []
+
+        async def report(title, **kwargs):
+            reports.append(title)
+
+        async def unavailable(*args):
+            raise ConnectionError("offline")
+
+        agent.s.record_fastbrain_task = report
+        agent._emit_diag_trace = lambda **event: outcomes.append(event)
+        try:
+            await agent.start()
+            await agent.run_text_once("请把当前项目移到废纸篓")
+            assert agent._pending_confirm and not reports
+            if offline:
+                adapter.open = unavailable
+            await agent.run_text_once("取消")
+            assert not reports and agent._last_reported_goal is None
+            assert [e["outcome"] for e in outcomes if e.get("ev") == "turn_end"][-1] == "cancelled"
+            assert not agent._pending_confirm and not agent._checkpoint_paused
+            assert client.answers[-1]["text"] == "已取消该操作。"
+            assert len(client.commands) == len(adapter.seen_texts) == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", ["取消订阅", "停止计时器", "cancel the meeting", "stop the timer"])
+def test_an_unrelated_request_with_a_stop_verb_still_has_ordinary_review(text):
+    async def run():
+        agent, client = _scenario(_ScriptedAdapter(["click 500 500", "click 300 200"]))
+        try:
+            old = await _ask(agent, client)
+            await agent.run_text_once(text)
+            assert len(client.commands) == 2
+            assert not client.commands[-1].get("confirm_token")
+            assert client.commands[-1]["line"] != client.commands[0]["line"]
+            assert agent._pending_confirm and agent._pending_confirm.marker is not old.marker
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "response,transcript",
+    [
+        ("confirm_allow", ""),
+        ("confirm_deny", ""),
+        ("confirm_deny\nclick 200 300", ""),
+        ("click 300 200", "取消操作"),
+        ("click 300 200", "改成另一个项目"),
+    ],
+)
+def test_superseded_answer_cannot_change_the_replacement_question(response, transcript):
+    from dataclasses import replace
+
+    async def run():
+        class Replacing(_ScriptedAdapter):
+            async def stream_turn(self, **kwargs):
+                async for delta in super().stream_turn(**kwargs):
+                    yield delta
+                    if self.idx == 2:
+                        self.last_telemetry.transcript = transcript
+                        await agent._present_confirmation(replacement, text_input=False)
+
+        agent, client = _scenario(Replacing(["click 500 500", response, "done ok"]))
+        try:
+            old = await _ask(agent, client)
+            replacement = replace(old, token="cfm_new", summary="确认提交？")
+            await agent._run_utterance(bytes(640))
+            assert len(client.commands) == 1 and len(client.answers) == 2
+            assert agent._pending_confirm is replacement and replacement.presented
+            assert agent._checkpoint_paused and agent._pending_ask_options == ["允许本次", "取消"]
+            assert client.answers[-1]["kind"] == "question" and "确认提交" in client.answers[-1]["text"]
+            await agent.run_text_once("取消")
+            assert not agent._pending_confirm and len(client.commands) == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reply,phase", [("取消", "working"), ("允许本次", "working"), ("允许本次", "frame")])
+def test_typed_decision_superseded_during_setup_preserves_the_new_card(reply, phase):
+    from dataclasses import replace
+
+    async def run():
+        agent, client = _scenario(_ScriptedAdapter(["click 500 500"]))
+        try:
+            old = await _ask(agent, client)
+            replacement = replace(old, token="cfm_new", summary="确认提交？")
+            original = agent.s.label
+            get_frame = agent._get_latest_frame
+
+            async def replace_on_working(status):
+                if phase == "working" and status == "Working":
+                    await agent._present_confirmation(replacement, text_input=True)
+                await original(status)
+
+            async def replace_on_frame(**kwargs):
+                frame = await get_frame(**kwargs)
+                if phase == "frame":
+                    await agent._present_confirmation(replacement, text_input=True)
+                return frame
+
+            agent.s.label = replace_on_working
+            agent._get_latest_frame = replace_on_frame
+            await agent.run_text_once(reply)
+            assert len(client.commands) == 1 and len(client.answers) == 2
+            assert agent._pending_confirm is replacement and not agent._busy
+            assert agent._checkpoint_paused and agent._pending_ask_options == ["允许本次", "取消"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reply", ["取消", "不同意", ""])
+def test_spoken_denial_retires_the_typed_goal_in_memory_and_checkpoint(reply, tmp_path, monkeypatch):
+    import json
+
+    from freefall.skydive.context import CHECKPOINT_VFS_PATH
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "synthetic-denial-test")
+
+    async def run():
+        db = tmp_path / "refusal.sqlite"
+        agent, client = _scenario(_ScriptedAdapter(["click 500 500", "confirm_deny"]), db_path=db)
+        try:
+            await agent.start()
+            await agent.run_text_once("请把当前项目移到废纸篓")
+            title = agent.context.active_primary_goal_text
+            assert agent._pending_confirm and title
+            await agent._run_utterance(bytes(640), local_transcript=reply)
+            await agent.context.writes.join()
+            assert len(client.commands) == 1 and not agent._pending_confirm
+            assert not agent.context.active_primary_goal_text and not agent._has_resumable_goal()
+            assert agent._last_reported_goal is None
+            assert not agent.stats["write_failures"] and db.is_file()
+            ctx = agent.context
+            tasks = ctx.store.list_tasks(prefix=ctx._prefix)
+            assert [(t["title"], t["status"]) for t in tasks] == [(title, "cancelled")]
+            goal = json.loads(ctx.store.read_file(ctx._prefix + CHECKPOINT_VFS_PATH))["primary_goal"]
+            assert goal["text"] == title and goal["status"] == "cancelled"
+        finally:
+            await agent.close()
+
+        reopened, _ = _scenario(_ScriptedAdapter([]), db_path=db)
+        try:
+            assert not reopened.context.active_primary_goal_text and not reopened._has_resumable_goal()
+        finally:
+            await reopened.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("response", ["confirm_allow", "click 300 200"])
+def test_card_replaced_while_waiting_for_speech_blocks_the_old_action(response):
+    from dataclasses import replace
+
+    async def run():
+        agent, client = _scenario(_ScriptedAdapter(["click 500 500", response]))
+        try:
+            old = await _ask(agent, client)
+            replacement = replace(old, token="cfm_new", summary="确认提交？")
+
+            async def replace_while_speaking():
+                if agent.adapter.idx == 2 and agent._pending_confirm is not replacement:
+                    await agent._present_confirmation(replacement, text_input=False)
+
+            agent.wait_for_speech = replace_while_speaking
+            await agent._run_utterance(bytes(640))
+            assert agent._pending_confirm is replacement
+            assert len(client.commands) == 1 and len(client.answers) == 2
+            assert agent._checkpoint_paused and agent._pending_ask_options == ["允许本次", "取消"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_card_replaced_before_wire_send_blocks_even_a_substituted_command(typed):
+    from dataclasses import replace
+
+    async def run():
+        agent, client = _scenario(_ScriptedAdapter(["click 500 500", "click 300 200"]))
+        try:
+            old = await _ask(agent, client)
+            replacement = replace(old, token="cfm_new", summary="确认提交？")
+            live_act = agent.s.live_act
+
+            async def replace_on_wire(*args, **kwargs):
+                await agent._present_confirmation(replacement, text_input=typed)
+                return await live_act(*args, **kwargs)
+
+            agent.s.live_act = replace_on_wire
+            if typed:
+                await agent.run_text_once("允许本次")
+            else:
+                await agent._run_utterance(bytes(640))
+            assert len(client.commands) == 1 and len(client.answers) == 2
+            assert agent._pending_confirm is replacement and not agent._busy
+            assert agent._checkpoint_paused and agent._pending_ask_options == ["允许本次", "取消"]
         finally:
             await agent.close()
 
