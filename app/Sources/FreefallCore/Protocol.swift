@@ -594,9 +594,14 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var tile_diff_ratio: Double? = nil
     /// Fraction of 32x32 RGB tiles whose max channel delta is >= 12 from the previous emitted frame.
     public var tile_rgb_diff_ratio: Double? = nil
+    /// Sparse lossless 32x32 changed tile summaries: `[tile_idx, changed_px, max_delta, span_w, span_h]`.
+    public var diff_tiles: [[Int]]? = nil
+    /// True when more than 32 tiles changed in this frame (or on initial/resized frame).
+    public var diff_tile_overflow: Bool? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
-                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil) {
+                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
+                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -609,6 +614,8 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.tile_grid = tileGrid
         self.tile_diff_ratio = tileDiffRatio
         self.tile_rgb_diff_ratio = tileRGBDiffRatio
+        self.diff_tiles = diffTiles
+        self.diff_tile_overflow = diffTileOverflow
     }
 }
 

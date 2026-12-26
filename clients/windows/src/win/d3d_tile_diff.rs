@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use freefall_client_core::tile_diff::{
     DEFAULT_LUMA_THRESHOLD, DEFAULT_RGB_THRESHOLD, FINE_PIXEL_DELTA_THRESHOLD, FINE_TILE_MAX_DELTA_THRESHOLD,
     FINE_TILE_MIN_PIXELS, TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TILE_GRID_ROWS, TILE_GRID_TILES,
-    TileDiffBackendKind, TileDiffSummary, TilePixelRect,
+    TileDiffBackendKind, TileDiffSummary, TilePixelRect, finalize_diff_tiles,
 };
 use windows::Win32::Foundation::{HMODULE, S_OK};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
@@ -41,7 +41,7 @@ const WARP_DEVICE_ID: u32 = 0x008C;
 const DXGI_ERROR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A0005u32 as i32);
 const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A0007u32 as i32);
 const MAX_MASK_RECTS: usize = 256;
-const OUT_UINT_COUNT: usize = TILE_GRID_TILES * 2; // 2048 u32s = 8192 bytes
+const OUT_UINT_COUNT: usize = TILE_GRID_TILES * 3; // 3072 u32s = 12288 bytes
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -127,6 +127,10 @@ groupshared uint gs_g[64];
 groupshared uint gs_b[64];
 groupshared uint gs_max_d[64];
 groupshared uint gs_fine[64];
+groupshared uint gs_min_x[64];
+groupshared uint gs_max_x[64];
+groupshared uint gs_min_y[64];
+groupshared uint gs_max_y[64];
 
 bool is_masked(int px, int py) {
     if (allow_count > 0) {
@@ -165,6 +169,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
     uint sb = 0u;
     uint peak_d = 0u;
     uint fine_cnt = 0u;
+    uint min_x = 0xFFFFFFFFu;
+    uint max_x = 0u;
+    uint min_y = 0xFFFFFFFFu;
+    uint max_y = 0u;
 
     for (uint py = y0 + gtid.y; py < y1; py += 8u) {
         for (uint px = x0 + gtid.x; px < x1; px += 8u) {
@@ -190,6 +198,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
                 peak_d = max(peak_d, d);
                 if (d >= fine_pixel_thresh) {
                     fine_cnt += 1u;
+                    min_x = min(min_x, px);
+                    max_x = max(max_x, px);
+                    min_y = min(min_y, py);
+                    max_y = max(max_y, py);
                 }
             }
         }
@@ -200,6 +212,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
     gs_b[gidx] = sb;
     gs_max_d[gidx] = peak_d;
     gs_fine[gidx] = fine_cnt;
+    gs_min_x[gidx] = min_x;
+    gs_max_x[gidx] = max_x;
+    gs_min_y[gidx] = min_y;
+    gs_max_y[gidx] = max_y;
     GroupMemoryBarrierWithGroupSync();
 
     [unroll]
@@ -210,6 +226,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
             gs_b[gidx] += gs_b[gidx + stride];
             gs_max_d[gidx] = max(gs_max_d[gidx], gs_max_d[gidx + stride]);
             gs_fine[gidx] += gs_fine[gidx + stride];
+            gs_min_x[gidx] = min(gs_min_x[gidx], gs_min_x[gidx + stride]);
+            gs_max_x[gidx] = max(gs_max_x[gidx], gs_max_x[gidx + stride]);
+            gs_min_y[gidx] = min(gs_min_y[gidx], gs_min_y[gidx + stride]);
+            gs_max_y[gidx] = max(gs_max_y[gidx], gs_max_y[gidx + stride]);
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -222,8 +242,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
         uint b = min(255u, (gs_b[0] + half_c) / count);
         uint l = (r * 299u + g * 587u + b * 114u + 500u) / 1000u;
         uint tile_idx = gy * 32u + gx;
-        OutTiles[tile_idx * 2u] = r | (g << 8u) | (b << 16u) | (l << 24u);
-        OutTiles[tile_idx * 2u + 1u] = (gs_max_d[0] & 0xFFu) | ((min(gs_fine[0], 0xFFFFu) & 0xFFFFu) << 8u);
+        uint span_w = (gs_fine[0] > 0u && gs_max_x[0] >= gs_min_x[0]) ? min(gs_max_x[0] - gs_min_x[0] + 1u, 16384u) : 0u;
+        uint span_h = (gs_fine[0] > 0u && gs_max_y[0] >= gs_min_y[0]) ? min(gs_max_y[0] - gs_min_y[0] + 1u, 16384u) : 0u;
+        OutTiles[tile_idx * 3u] = r | (g << 8u) | (b << 16u) | (l << 24u);
+        OutTiles[tile_idx * 3u + 1u] = (gs_max_d[0] & 0xFFu) | ((min(gs_fine[0], 0xFFFFu) & 0xFFFFu) << 8u);
+        OutTiles[tile_idx * 3u + 2u] = (span_w & 0xFFFFu) | ((span_h & 0xFFFFu) << 16u);
     }
 }
 "#;
@@ -670,6 +693,7 @@ impl D3dTileDiffer {
         let mut rgb_changed = 0u32;
         let mut fine_changed_tiles = 0u32;
         let mut global_max_delta = 0u8;
+        let mut raw_diff_tiles: Vec<[u32; 5]> = Vec::new();
         let mut min_gx = usize::MAX;
         let mut min_gy = usize::MAX;
         let mut max_gx = 0usize;
@@ -677,14 +701,17 @@ impl D3dTileDiffer {
         let mut any_tile_changed = false;
 
         for idx in 0..TILE_GRID_TILES {
-            let w0 = words[idx * 2];
-            let w1 = words[idx * 2 + 1];
+            let w0 = words[idx * 3];
+            let w1 = words[idx * 3 + 1];
+            let w2 = words[idx * 3 + 2];
             let r = (w0 & 0xFF) as u8;
             let g = ((w0 >> 8) & 0xFF) as u8;
             let b = ((w0 >> 16) & 0xFF) as u8;
             let l = ((w0 >> 24) & 0xFF) as u8;
             let peak_delta = (w1 & 0xFF) as u8;
             let fine_pixels = (w1 >> 8) & 0xFFFF;
+            let span_w = (w2 & 0xFFFF).min(16_384);
+            let span_h = ((w2 >> 16) & 0xFFFF).min(16_384);
 
             let o = idx * 3;
             rgb[o] = r;
@@ -724,6 +751,9 @@ impl D3dTileDiffer {
                     min_gy = min_gy.min(gy);
                     max_gx = max_gx.max(gx);
                     max_gy = max_gy.max(gy);
+                    if fine_pixels > 0 && span_w >= 1 && span_h >= 1 {
+                        raw_diff_tiles.push([idx as u32, fine_pixels, u32::from(peak_delta), span_w, span_h]);
+                    }
                 }
             }
         }
@@ -739,9 +769,13 @@ impl D3dTileDiffer {
                 fine_changed_tiles: TILE_GRID_TILES as u32,
                 changed: true,
                 changed_rect: Some([0, 0, i64::from(width), i64::from(height)]),
+                diff_tiles: Vec::new(),
+                diff_tile_overflow: true,
                 backend: TileDiffBackendKind::D3d11Gpu,
             };
         }
+
+        let diff_tile_overflow = finalize_diff_tiles(&mut raw_diff_tiles);
 
         let w = width as usize;
         let h = height as usize;
@@ -765,6 +799,8 @@ impl D3dTileDiffer {
             fine_changed_tiles,
             changed: any_tile_changed,
             changed_rect,
+            diff_tiles: raw_diff_tiles,
+            diff_tile_overflow,
             backend: TileDiffBackendKind::D3d11Gpu,
         }
     }
@@ -1050,6 +1086,14 @@ mod tests {
         assert_eq!(c2.fine_changed_tiles, g2.fine_changed_tiles);
         assert!(c2.max_delta.abs_diff(g2.max_delta) <= 1);
         assert_eq!(c2.changed_rect, g2.changed_rect);
+        assert_eq!(c2.diff_tile_overflow, g2.diff_tile_overflow);
+        assert_eq!(c2.diff_tiles.len(), g2.diff_tiles.len());
+        for (ct, gt) in c2.diff_tiles.iter().zip(g2.diff_tiles.iter()) {
+            assert_eq!(ct[0], gt[0], "tile_idx parity");
+            assert_eq!(ct[1], gt[1], "changed_px parity");
+            assert!(ct[2].abs_diff(gt[2]) <= 1, "max_delta parity");
+            assert_eq!((ct[3], ct[4]), (gt[3], gt[4]), "span parity");
+        }
     }
 
     #[test]
