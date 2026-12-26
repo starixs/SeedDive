@@ -790,19 +790,23 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             not prestreamed_audio or (audio_pcm is not None and not audio_pcm.startswith(self._prestreamed))
         ):
             await self.clear_live_audio()
-        if self._prestreamed and self._system_prompt and self._acked_system_prompt != self._system_prompt:
-            # DashScope binds session instructions at the first input_audio_buffer.append:
-            # applying session.update while audio is still buffered leaves this turn running
-            # under the previous instructions. Clear first so session.update takes effect on
-            # turn 1, then replay the utterance under the updated instructions.
-            replay_prefix = bytes(self._prestreamed)
-            await self.clear_live_audio()
-            if audio_pcm is None:
-                audio_pcm = replay_prefix
-            prestreamed_audio = False
-        if not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+        if self._acked_system_prompt != self._system_prompt:
             async with self._session_lock:
-                if self._ws is ws and not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+                if self._ws is not ws:
+                    raise ConnectionError("audio socket retired")
+                if self._prestreamed and self._acked_system_prompt != self._system_prompt:
+                    # DashScope binds session instructions at the first input_audio_buffer.append:
+                    # applying session.update while audio is still buffered leaves this turn running
+                    # under the previous instructions. Clear first so session.update takes effect on
+                    # turn 1, then replay the utterance under the updated instructions.
+                    replay_prefix = bytes(self._prestreamed)
+                    await self.clear_live_audio()
+                    if audio_pcm is None:
+                        audio_pcm = replay_prefix
+                    prestreamed_audio = False
+                if self._ws is not ws:
+                    raise ConnectionError("audio socket retired")
+                if not self._prestreamed and self._acked_system_prompt != self._system_prompt:
                     if not await self._sync_system_prompt_locked(ws, preserve_goal=True):
                         raise ConnectionError("system prompt sync failed")
         has_prestreamed = bool(self._prestreamed)
