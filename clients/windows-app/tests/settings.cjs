@@ -53,6 +53,7 @@ const assets=path.resolve(__dirname,"../ui");
         }
         if(op==="remove")store[provider]=false;
         if(op==="verify"&&provider==="openai-compatible"&&!req.baseUrl)throw Error("missing baseUrl");
+        if(op==="verify"&&window.pendingVerify)await window.pendingVerify;
         return {saved:!!store[provider],...(op==="verify"?{status:200,visible:true}:{})};
       }
       if(req.op==="asr_model"){
@@ -628,7 +629,31 @@ const assets=path.resolve(__dirname,"../ui");
   await page.press("#providerBaseUrl","Tab");
   assert.equal(await page.isDisabled("#keyVerify"),false);
   await page.click("#keyVerify");
-  assert.match(await page.innerText("#keyNote"),/密钥有效/);
+  assert.match(await page.innerText("#keyNote"),/未携带密钥.*可见当前模型.*未验证推理权限/);
+  assert.doesNotMatch(await page.innerText("#keyNote"),/密钥有效/);
+  await page.fill("#providerModel","");
+  assert.match(await page.innerText("#keyNote"),/重新验证/);
+  await page.click("#keyVerify");
+  assert.match(await page.innerText("#keyNote"),/未填写模型 ID/);
+  assert.doesNotMatch(await page.innerText("#keyNote"),/可见当前模型/);
+  await page.fill("#providerModel","qwen3-vl:8b");
+  // A reply for the previous endpoint must not describe the edited one or trigger a new request.
+  for(const cancelled of [false,true]){
+    const count=await page.evaluate(()=>calls.filter(op=>op.endsWith("_verify")).length);
+    await page.evaluate(()=>{
+      window.pendingVerify=new Promise((resolve,reject)=>{
+        window.finishVerify=cancelled=>cancelled?reject(Error("已取消验证")):resolve();
+      });
+    });
+    await page.click("#keyVerify");
+    assert.equal(await page.isDisabled("#keyVerify"),true);
+    await page.fill("#providerBaseUrl","https://gateway.example.test/"+(cancelled?"v2":"v1"));
+    await page.press("#providerBaseUrl","Tab");
+    await page.evaluate(cancelled=>{finishVerify(cancelled);delete window.pendingVerify;},cancelled);
+    await page.waitForSelector("#keyVerify:enabled");
+    assert.match(await page.innerText("#keyNote"),/重新验证/);
+    assert.equal(await page.evaluate(()=>calls.filter(op=>op.endsWith("_verify")).length),count+1);
+  }
   for(const provider of ["ark","deepseek","bailian","openai","anthropic","gemini","openrouter"]){
     await page.click('[data-provider="'+provider+'"]');
     assert.equal(await page.isDisabled("#keyVerify"),true);
@@ -641,8 +666,12 @@ const assets=path.resolve(__dirname,"../ui");
     assert.equal(await page.inputValue("#providerKey"),"");
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/synthetic/);
     await page.click("#keyVerify");
-    assert.match(await page.innerText("#keyNote"),/密钥有效/);
+    assert.match(await page.innerText("#keyNote"),/已保存的密钥.*可见当前模型.*未验证推理权限/);
+    assert.doesNotMatch(await page.innerText("#keyNote"),/密钥有效/);
     if(provider==="ark"||provider==="deepseek")await snap("source-"+provider);
+    await page.fill("#providerKey","unsaved");
+    assert.match(await page.innerText("#keyNote"),/重新验证/);
+    await page.fill("#providerKey","");
     await page.click("#keyRemove");
     assert.equal(await page.isDisabled("#keyVerify"),true);
     await page.fill("#providerKey","unsaved");

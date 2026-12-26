@@ -1365,6 +1365,19 @@ function settings(){
   addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
   let keyBusy=false, keySaved=false, lastCustomProvider="ollama";
+  // keyBusy serializes requests. Editing a connection invalidates its displayed or pending result.
+  let catalogNoteActive=false;
+  function invalidateCatalogNote(){
+    if(!catalogNoteActive)return;
+    catalogNoteActive=false;
+    $("keyNote").textContent="连接设置已更改，请重新验证。";
+  }
+  function catalogNote({saved,status,visible},model){
+    if(status!==200)return "模型列表查询失败（HTTP "+status+"），请检查密钥、接口地址和账号权限。";
+    const auth=saved?"本次查询使用已保存的密钥。":"本次查询未携带密钥。";
+    if(!model)return auth+"已获取模型列表。未填写模型 ID，未核对具体模型。";
+    return auth+(visible?"模型列表中可见当前模型。尚未验证推理权限。":"列表中未找到当前模型。请核对模型 ID 与权限。");
+  }
   function clearKey(){
     $("providerKey").value="";
     $("providerKey").oninput();
@@ -1387,15 +1400,17 @@ function settings(){
     clearKey();
     field.disabled=true;
     for(const b of [...$("connectionMode").children,...$("providers").children])b.disabled=true;
-    $("keyNote").textContent=op==="verify"?"等待确认并查询模型列表…":"正在读取本机设置…";
+    catalogNoteActive=op==="verify";
+    const showNote=text=>{
+      if(op!=="verify"||catalogNoteActive)$("keyNote").textContent=text;
+    };
+    showNote(op==="verify"?"等待确认并查询模型列表…":"正在读取本机设置…");
     try{
       const result=await request(provider+"_"+op,data);
       keySaved=result.saved;
-      $("keyNote").textContent=result.status===200
-        ?(result.visible?"密钥有效，模型列表中可见当前模型。尚未验证推理权限。":"连接可用，列表中未找到当前模型。请核对模型 ID 与权限。")
-        :result.status?"模型列表查询失败（HTTP "+result.status+"），请检查密钥、接口地址和账号权限。"
-        :keySaved?"已在本机加密保存。":(keyOptional(provider)?"未保存密钥（该服务支持留空无密钥访问）。":"尚未保存密钥。");
-    }catch(e){$("keyNote").textContent=String(e);}
+      if(op==="verify")showNote(catalogNote(result,data.model));
+      else showNote(keySaved?"已在本机加密保存。":(keyOptional(provider)?"未保存密钥（该服务支持留空无密钥访问）。":"尚未保存密钥。"));
+    }catch(e){showNote(String(e));}
     finally{
       keyBusy=false;field.disabled=false;field.oninput();
       field.placeholder=keySaved
@@ -1411,6 +1426,9 @@ function settings(){
     if(p.provider&&p.provider!=="raixis")lastCustomProvider=p.provider;
     sourceModels.replaceWith(sourceModels.content.cloneNode(true));
     const box=$("providerKey");
+    for(const input of [box,$("providerModel"),$("providerBaseUrl")]){
+      input.addEventListener("input",invalidateCatalogNote);
+    }
     box.oninput=()=>{
       const draft=!!box.value.trim();
       const typedBaseUrl=$("providerBaseUrl").value.trim();
