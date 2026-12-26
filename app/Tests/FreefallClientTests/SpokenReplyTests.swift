@@ -101,6 +101,23 @@ import Testing
         return render.summary
     }
 
+    @MainActor @Test func unusedVoicesDoNotStartTheSystemSynthesizer() throws {
+        let settings = SpeechSettings(enabled: true, engine: .openai)
+        let local = try #require(Speech.make(settings, openAIKey: { nil }) as? SystemSpeech)
+        let cloud = try #require(Speech.make(settings, openAIKey: { "fixture" }) as? OpenAISpeech)
+        let fallback = try #require(cloud.fallback as? SystemSpeech)
+        for engine in [local, fallback] {
+            engine.speak(" \n ")
+            _ = try #require(engine.utterance(Self.reply))
+            engine.stop()
+            let controller: AVSpeechSynthesizer? = engine.synth
+            #expect(controller == nil)
+        }
+        cloud.stop()
+        let afterStop: AVSpeechSynthesizer? = fallback.synth
+        #expect(afterStop == nil)
+    }
+
     @Test func onDeviceVoiceRendersTheReply() async throws {
         let speech = SystemSpeech()
         #expect(speech.utterance("   ") == nil)  // a blank line is never spoken

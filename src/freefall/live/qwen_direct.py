@@ -901,6 +901,7 @@ class QwenDirectLiveAgent:
             resolved_db = ":memory:"
             store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         self._writer_closing_store = False
+        self._retiring_writer: asyncio.Task[None] | None = None
         if self._managed_disk_db and getattr(session, "_pending_fastbrain_purge", False):
             with suppress(Exception):
                 store.purge_scope("", vacuum=False)
@@ -1326,7 +1327,9 @@ class QwenDirectLiveAgent:
             # handler. Retire the writer after it, even if live.stop was cancelled.
             if writer is None:
                 self.context.store.close()  # open failed before the writer started
-            elif not writer.done():
+            elif not writer.done() and self._retiring_writer is not writer:
+                # A disk close can still be pending after the sentinel was consumed.
+                self._retiring_writer = writer
                 self._write_queue.put_nowait(None)
             try:
                 if self.duplex:
@@ -1447,7 +1450,21 @@ class QwenDirectLiveAgent:
                     break
         finally:
             self._writer_closing_store = True
-            self.context.store.close()
+            store = self.context.store
+            if store.path == ":memory:":
+                store.close()
+            else:
+                # SQLite close can wait for the writer lock or checkpoint the WAL.
+                # The session tracks this task until the connection is really closed.
+                closing = asyncio.get_running_loop().run_in_executor(None, store.close)
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    while not closing.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.wait([closing])
+                    closing.result()
+                    raise
 
     def spoken(self, text: str) -> None:
         return None
@@ -5141,9 +5158,8 @@ class QwenDirectLiveAgent:
                 def click_change(candidate: Frame) -> tuple[bool, bool]:
                     if parsed.verb not in ("click", "double"):
                         return True, False
-                    # Zero-decode <0.1ms check: accept immediately if click ROI
-                    # changed or a meaningful fraction of screen tiles changed;
-                    # ignore tiny unrelated noise (e.g. menu-bar clock tick).
+                    # Prefer client grids when present. The JPEG fallback still
+                    # checks the click area before considering changes elsewhere.
                     roi = check_frame_roi_mutation(
                         raw_frame,
                         candidate,
@@ -5154,16 +5170,7 @@ class QwenDirectLiveAgent:
                     )
                     if roi.mutated:
                         return True, False
-                    ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
-                    if ratio >= self.diff_detector.changed_tile_ratio:
-                        return True, False
-                    # A small change elsewhere in a window (e.g. a result
-                    # digit) may merit observing, but a clock tick cannot.
-                    small = (
-                        ratio >= 0.001
-                        and self.diff_detector.frame_change_ratio(raw_frame, candidate, interior_only=True) >= 0.001
-                    )
-                    return False, small
+                    return self.diff_detector.post_click_change(raw_frame, candidate)
 
                 async def next_observation(seq: int) -> Frame | None:
                     remaining = max(0.0, obs_deadline - self.s.clock.now())

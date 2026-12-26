@@ -62,6 +62,80 @@ public struct CompanionNotice: Equatable, Sendable {
         return nil
     }
 
+    /// Display only fixed descriptions of the capture state. The wire reason is free text.
+    public static func screenHold(_ reason: String) -> CompanionNotice {
+        let short: String
+        let detail: String
+        switch reason {
+        case "frame held: the focused element may be a password field and could not be checked":
+            short = tr("焦点无法核实，已暂停共享", "Sharing paused. Can't verify focus.")
+            detail = tr("暂时无法判断焦点是否在密码框内。请将焦点移到目标应用的非敏感区域，再重试。",
+                        "StarDive couldn't check whether focus was in a password field. Move focus to a non-sensitive area of the app and try again.")
+        case "frame held: focused password field has no bounds":
+            short = tr("无法遮挡密码框，已暂停共享", "Cannot mask the password field.")
+            detail = tr("无法确定当前密码框的位置。请先将焦点移出密码框，再重试。",
+                        "StarDive couldn't locate the focused password field to mask it. Move focus out of the field and try again.")
+        case "frame held: Accessibility is off, so password fields cannot be hidden":
+            short = tr("辅助功能不可用，已暂停共享", "Sharing needs Accessibility access.")
+            detail = tr("无法使用辅助功能检查密码框。请在系统设置中核对 StarDive 的辅助功能权限。",
+                        "StarDive couldn't use Accessibility to check password fields. Check its Accessibility permission in System Settings.")
+        case "frame held: the focused field in a web page could not be checked":
+            short = tr("网页焦点无法核实，已暂停共享", "Can't verify focus on this page.")
+            detail = tr("暂时无法检查网页中获得焦点的输入框。请将焦点移到页面的非敏感区域，再重试。",
+                        "StarDive couldn't check the focused field on this page. Move focus to a non-sensitive area of the page and try again.")
+        case "frame held: the web page is too large to check for password fields":
+            short = tr("网页过大，无法完成安全检查", "Page too large to check safely.")
+            detail = tr("网页内容过多，无法完成密码框检查。请在页面中选定一个非敏感区域，再重试。",
+                        "The page was too large to check for password fields. Focus a non-sensitive area of the page and try again.")
+        case "frame held: the web page shows no content to Accessibility":
+            short = tr("辅助功能无法读取网页内容", "Page unavailable to Accessibility.")
+            detail = tr("网页未向辅助功能提供内容，无法完成密码框检查。请等页面载入后再试。",
+                        "The page exposed no content to Accessibility, so StarDive couldn't check for password fields. Wait for the page to load and try again.")
+        case "waiting for a fresh frame after capture resumed":
+            short = tr("暂停已解除，尚未收到新画面", "No fresh frame after sharing resumed.")
+            detail = tr("暂停已解除，但尚未收到可用的新画面。请在画面更新后重试。",
+                        "The pause ended, but no usable new frame arrived. Try again after the screen updates.")
+        case "screen capture failed":
+            short = tr("屏幕采集失败", "Screen capture failed.")
+            detail = tr("屏幕采集失败。请检查屏幕共享状态后重试。",
+                        "Screen capture failed. Check screen sharing and try again.")
+        default:
+            short = tr("屏幕共享已暂停", "Screen sharing paused.")
+            detail = tr("未能获取可用画面。请检查屏幕共享状态后重试。",
+                        "No usable screen frame was available. Check screen sharing and try again.")
+        }
+        return CompanionNotice(short: short, full: detail)
+    }
+
+    /// Match complete server error envelopes, never provider or quoted text.
+    public static func screenFailure(code: String, message: String) -> CompanionNotice? {
+        let prefix: String
+        let suffix: String
+        let outcome: String
+        switch code {
+        case "error", "stopped":
+            prefix = code == "error" ? "Task failed: the app stopped sending the screen: "
+                                     : "Task stopped: the app stopped sending the screen: "
+            suffix = ""
+            outcome = tr("任务已停止。", "The task stopped. ")
+        case "instant":
+            prefix = "Nothing was done: the app stopped sending the screen ("
+            suffix = ")."
+            outcome = tr("这条指令没有执行。", "This command did not run. ")
+        case "unverified":
+            prefix = "Task ended without verification: model said done but the app held the screen until the deadline ("
+            suffix = "), so it was not checked"
+            outcome = tr("没有核实操作结果。", "The outcome was not verified. ")
+        default:
+            return nil
+        }
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix(prefix) else { return nil }
+        let reason = text.hasSuffix(suffix) ? String(text.dropFirst(prefix.count).dropLast(suffix.count)) : ""
+        let notice = screenHold(reason)
+        return CompanionNotice(short: notice.short, full: outcome + notice.full)
+    }
+
     /// Extracts a standard 3-digit HTTP status code (e.g. 401, 429, 502) from a raw error message.
     public static func extractHTTPStatus(from message: String) -> String? {
         guard let range = message.range(of: #"\b(?:HTTP\s+)?([45]\d{2})\b"#, options: [.regularExpression, .caseInsensitive]) else {
@@ -92,6 +166,7 @@ public struct CompanionNotice: Equatable, Sendable {
     /// A plain line for an `error` event. Short messages pass as they are;
     /// long ones get a plain summary by code, and the card keeps the message.
     public static func error(code: String, message: String) -> CompanionNotice {
+        if let pause = screenFailure(code: code, message: message) { return pause }
         if let text = taskFeedback(code: code, message: message) {
             return CompanionNotice(short: text, full: text)
         }

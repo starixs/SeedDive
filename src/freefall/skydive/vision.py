@@ -805,12 +805,33 @@ class TileDiffDetector:
         off-target repaint evidence, exclude the outer two rows and columns
         where menu-bar and clock updates can bleed into adjacent tiles.
         """
-        thresh = max(8, self.pixel_threshold)
+        if not interior_only and (reported := self._reported_ratio(before, after)) is not None:
+            return reported
+        return self._rgb_ratio(self._rgb_grid(before), self._rgb_grid(after), interior_only=interior_only)
+
+    def post_click_change(self, before: Any, after: Any) -> tuple[bool, bool]:
+        """Report a meaningful change or a small interior repaint after the local ROI check."""
+        ratio = self._reported_ratio(before, after)
+        grids = None
+        if ratio is None:
+            # A second comparison can reuse these exact grids within this call.
+            # Keep them out of frame metadata, which would change the ROI guard.
+            grids = self._rgb_grid(before), self._rgb_grid(after)
+            ratio = self._rgb_ratio(*grids)
+        if ratio >= self.changed_tile_ratio:
+            return True, False
+        if ratio < 0.001:
+            return False, False
+        # A client-reported fraction cannot tell a result digit from a clock tick.
+        if grids is None:
+            grids = self._rgb_grid(before), self._rgb_grid(after)
+        return False, self._rgb_ratio(*grids, interior_only=True) >= 0.001
+
+    def _reported_ratio(self, before: Any, after: Any) -> float | None:
         if (
-            not interior_only
-            and self.grid_cols == TILE_GRID_COLS
+            self.grid_cols == TILE_GRID_COLS
             and self.grid_rows == TILE_GRID_ROWS
-            and thresh == 12
+            and max(8, self.pixel_threshold) == 12
             and hasattr(before, "seq")
             and hasattr(after, "seq")
             and isinstance(getattr(after, "meta", None), dict)
@@ -821,8 +842,10 @@ class TileDiffDetector:
                 if 0.0 <= float(pre_ratio) <= 1.0:
                     return float(pre_ratio)
 
-        ga = self._rgb_grid(before)
-        gb = self._rgb_grid(after)
+        return None
+
+    def _rgb_ratio(self, ga: bytes, gb: bytes, *, interior_only: bool = False) -> float:
+        thresh = max(8, self.pixel_threshold)
         total = self.grid_cols * self.grid_rows
         changed = sum(
             max(abs(ga[i] - gb[i]), abs(ga[i + 1] - gb[i + 1]), abs(ga[i + 2] - gb[i + 2])) >= thresh
