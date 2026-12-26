@@ -869,7 +869,10 @@ class WireGate(SafetyGate):
                     )
                 what = f"点击位置（{cmd.args['x']}, {cmd.args['y']}）\n请核对画面中的目标，无法确认时请选择否。\n{what}"
             elif cmd.verb == "press" and "return" in cmd.args["keys"]:
-                what = f"按回车将执行当前高危操作（消费或删除），请核对页面内容。\n{what}"
+                if verdict.reason == TYPED_LINE_EDITED_REASON:
+                    what = f"无法核对当前行的完整内容。按回车可能提交或执行当前输入。请核对输入位置和内容，无法确认时请选择否。\n{what}"
+                else:
+                    what = f"按回车将执行当前高危操作（消费或删除），请核对页面内容。\n{what}"
         approved = await s.request(
             key,
             "confirm.request",

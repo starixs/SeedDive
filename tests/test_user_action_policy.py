@@ -202,6 +202,35 @@ def windows_desktop_gate(mode="drive", *, live_step=None, **changes):
     return WireGate(SimpleNamespace(**session), decider, live_step=live_step)
 
 
+@pytest.mark.parametrize("edit", ["press home", "press tab", "press shift+tab"])
+def test_windows_return_after_edit_explains_the_line_check(monkeypatch, edit):
+    as_brain_host(monkeypatch, "windows")
+    notices = []
+    gate = windows_desktop_gate(
+        desktop=SimpleNamespace(send=lambda kind, **fields: notices.append((kind, fields))),
+        ring=SimpleNamespace(newest=lambda: None),
+        emit=AsyncMock(),
+        label=AsyncMock(),
+        request=AsyncMock(return_value=False),
+    )
+
+    async def run():
+        for i, line in enumerate(('type "周计划"', edit, 'type "本"', "press return"), 1):
+            gate.s.cmd_id = i
+            cmd = parse_line(line)
+            result = await gate.finalize(cmd, await gate.assess(cmd, context="Task: 编辑标题"))
+            assert result.action == ("deny" if i == 4 else "allow")
+
+    asyncio.run(run())
+    gate.s.request.assert_awaited_once()
+    request = gate.s.request.await_args
+    assert request.args[1:] == ("confirm.request", 60) and request.kwargs["countdown_s"] == 60
+    assert request.kwargs["cmd_id"] == 4 and notices == [("approval_pending", {"verb": "press"})]
+    summary = request.kwargs["summary"]
+    assert "无法核对当前行" in summary and "按回车" in summary and summary.endswith("\npress return")
+    assert all(word not in summary for word in ("周计划", "消费", "删除"))
+
+
 @pytest.mark.parametrize(
     "line,task,targets",
     [
