@@ -270,6 +270,10 @@ impl Drop for Pipe {
     }
 }
 
+/// Bounded TCP write timeout so a wedged or non-reading peer can never hang
+/// the transport write path indefinitely.
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct WsTransport {
     ws: WebSocket<Pipe>,
     close_reason: Option<String>,
@@ -290,12 +294,24 @@ impl WsTransport {
         stream.set_nodelay(true).ok();
         // Bound loopback socket writes so a stalled peer can never wedge the
         // prioritized I/O thread (or its shutdown join) indefinitely.
-        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+        stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT)).ok();
         let mut pipe = Pipe::new(stream, wake).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
         ws.get_mut().block_until = None;
         Ok(WsTransport { ws, close_reason: None })
+    }
+
+    /// Return a shutdown closure holding a cloned `TcpStream` handle so callers
+    /// (such as `PrioritizedTransport::shutdown`) can unblock a mid-write I/O
+    /// thread immediately via `Shutdown::Both` before joining it.
+    pub(crate) fn shutdown_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.ws.get_ref().tcp.try_clone().ok().map(|tcp| {
+            let f: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = tcp.shutdown(Shutdown::Both);
+            });
+            f
+        })
     }
 
     /// Non-blocking single-step read for prioritized I/O loops. Never blocks on the socket.
@@ -327,6 +343,10 @@ impl WsTransport {
 impl WsTransport {
     fn socket_read_timeout(&self) -> Option<Duration> {
         self.ws.get_ref().tcp.read_timeout().unwrap()
+    }
+
+    fn socket_write_timeout(&self) -> Option<Duration> {
+        self.ws.get_ref().tcp.write_timeout().unwrap()
     }
 }
 
@@ -766,6 +786,18 @@ mod tests {
         // a few late reads are allowed (each was still read, in order, above).
         // A recv(ZERO) that never waits leaves many more behind.
         assert!(missed <= N / 20, "recv(ZERO) left {missed} of {N} sent messages behind");
+        drop(t);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn ws_sets_bounded_write_timeout_without_read_timeout() {
+        let (url, brain) = brain(|mut ws| {
+            let _ = ws.read();
+        });
+        let t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        assert_eq!(t.socket_read_timeout(), None);
+        assert_eq!(t.socket_write_timeout(), Some(SOCKET_WRITE_TIMEOUT));
         drop(t);
         brain.join().unwrap();
     }

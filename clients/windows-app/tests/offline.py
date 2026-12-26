@@ -233,7 +233,9 @@ def test_raixis_only_surface():
 
 def test_source_surface():
     """Use the real DPAPI store and the real recipient probe, with no capture or inference."""
-    req = dict(op="task", scope="screen", target="pointer", text="Sample", mode="background", tolerance="standard", pace=1)
+    req = dict(
+        op="task", scope="screen", target="pointer", text="Sample", mode="background", tolerance="standard", pace=1
+    )
     with (
         patch.dict(os.environ),
         patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),

@@ -137,8 +137,7 @@ def test_pixel_diff_tracker_handles_tiny_remote_ui_and_ambient_noise():
     old_ptr_tile = 3 * 32 + 3
     ptr_leave = _frame_with_diff(13, tiles=[(old_ptr_tile, 85, 220, 18, 24)], captured=13.0)
     assert (
-        tracker.meaningful_change([ptr_leave], now=13.0, click_norm=(500, 700), pointer_before_norm=(100, 100))
-        is False
+        tracker.meaningful_change([ptr_leave], now=13.0, click_norm=(500, 700), pointer_before_norm=(100, 100)) is False
     )
 
     # Frames without diff_tiles metadata return None (caller falls back to legacy path).
@@ -349,9 +348,8 @@ def test_calculator_single_digit_confirms_without_jpeg_decode(monkeypatch):
     asyncio.run(run())
 
 
-def test_first_time_corner_clock_change_never_clears_click_replay_guard(monkeypatch):
-    """P1 regression: a first-time 11x10 top-right corner clock refresh after clicking the
-    center must NOT clear the replay guard, so requesting the same click again dispatches once."""
+def test_first_time_corner_clock_change_does_not_verify_or_block_acked_click(monkeypatch):
+    """A corner clock tick is not click evidence. A new model decision may click again."""
     brain_host.as_brain_host(monkeypatch, "windows")
 
     async def run():
@@ -384,7 +382,9 @@ def test_first_time_corner_clock_change_never_clears_click_replay_guard(monkeypa
                 j_base, ts=1.0, changed_rect=[0, 0, 1920, 1080], diff_tiles=[], diff_tile_overflow=True
             )
             await agent._run_utterance(bytes(640))
-            assert client.commands == ["click 960 540"]
+            assert client.commands == ["click 960 540"] * 2
+            assert "dispatched_no_visual_change" in adapter.turn_texts[1]
+            assert agent.stats["auto_inspect_steps"] == 1
         finally:
             await agent.close()
 
@@ -566,8 +566,7 @@ def test_multi_frame_flash_then_revert_to_raw_jpeg_is_still_rejected(monkeypatch
             assert raw is not None
             cmd = ActionCommand(verb="click", args={"x": 500, "y": 700}, raw="click 500 700")
             rcpt, ctrl = await agent._dispatch_dsl(cmd, raw, raw.t)
-            assert rcpt == "effect_unknown"
-            assert ctrl == "failed"
+            assert (rcpt, ctrl) == ("dispatched_no_visual_change", "observe")
             assert agent._last_action_pixel_changed is False
         finally:
             await agent.close()

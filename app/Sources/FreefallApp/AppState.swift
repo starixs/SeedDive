@@ -364,6 +364,58 @@ final class AppState: ObservableObject {
         }
     }
     @Published var onboarded: Bool { didSet { if onboarded != oldValue { endDoubaoLive() }; defaults.set(onboarded, forKey: "onboarded") } }
+
+    struct StarterTask: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let prompt: String
+    }
+
+    static let starterCardsDismissedKey = "stardiveStarterCardsDismissed"
+    static let completedUserTaskCountKey = "stardiveCompletedUserTaskCount"
+
+    static var starterTasks: [StarterTask] {
+        [
+            StarterTask(
+                id: "summarize-screen",
+                title: tr("看懂当前屏幕", "Summarize screen"),
+                prompt: tr("帮我总结当前屏幕里的重点内容，并用三点列出", "Summarize the key points on my current screen in three bullets")
+            ),
+            StarterTask(
+                id: "organize-todos",
+                title: tr("后台帮我整理", "Extract to-dos"),
+                prompt: tr("帮我把当前窗口里的主要信息整理成待办清单，先给我看结果", "Extract the main items from the current window into a to-do list and show me first")
+            ),
+            StarterTask(
+                id: "polish-text",
+                title: tr("润色这段文字", "Polish text"),
+                prompt: tr("帮我检查当前屏幕里这段文字，给出更清晰简练的改写建议", "Review the text currently on screen and suggest a clearer, more concise rewrite")
+            ),
+        ]
+    }
+
+    @Published var starterCardsDismissed: Bool {
+        didSet { defaults.set(starterCardsDismissed, forKey: Self.starterCardsDismissedKey) }
+    }
+    @Published var completedUserTaskCount: Int {
+        didSet { defaults.set(completedUserTaskCount, forKey: Self.completedUserTaskCountKey) }
+    }
+    private var countedCompletedTaskKeys = Set<String>()
+    private var inFlightFunnelStages = Set<String>()
+
+    var showsStarterCards: Bool {
+        guard onboarded, !firstLook, usesRaixis, !starterCardsDismissed,
+              completedUserTaskCount < 3,
+              case .signedIn(let profile) = raixisStatus,
+              profile.onboardingUnlock?.isActive == true || profile.timedCredits > 0,
+              (profile.onboardingUnlock?.totalValidCalls ?? 0) < 3
+        else { return false }
+        return true
+    }
+
+    func dismissStarterCards() {
+        starterCardsDismissed = true
+    }
     /// `screen` (default): the whole display goes to the model. `app`: Private
     /// mode, only `privateApp`'s windows.
     @Published var captureMode: CaptureMode {
@@ -672,6 +724,10 @@ final class AppState: ObservableObject {
     }
     @Published var answerNote: String?
     @Published var questionOptions: [String] = []
+    /// Declarative A2UI-style micro-surfaces (ephemeral island card + top-right pinned widgets).
+    let surfaceStore = SurfaceStore()
+    var onSurfaceActionForTesting: ((UIAction) -> Void)?
+    var onSurfaceInsertForTesting: ((String) -> Void)?
     /// The card holds what went wrong (an error, a lost connection), not an
     /// answer: it says so and offers no Insert.
     @Published var answerIsProblem = false
@@ -687,6 +743,16 @@ final class AppState: ObservableObject {
     }
     private var showingAccessibilityHold: Bool {
         answerIsProblem && problemPane == .privacy && answer == ScreenCapturer.needsAccessibility
+    }
+
+    static func isAccessibilityHoldOverlayLabel(_ text: String) -> Bool {
+        let candidates: Set<String> = [
+            CompanionNotice.fit(CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short),
+            CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText),
+            CompanionNotice.fit("辅助功能不可用，已暂停共享"),
+            CompanionNotice.fit("Sharing needs Accessibility access."),
+        ]
+        return candidates.contains(text)
     }
 
     var problemDescription: String? {
@@ -1243,6 +1309,7 @@ final class AppState: ObservableObject {
         }
         brainSession = nil
         brainReportsTranscriptionOff = false
+        surfaceStore.handleScopeChange()
     }
 
     private var canRestoreDraft: Bool {
@@ -1345,11 +1412,28 @@ final class AppState: ObservableObject {
     func handleEscapePause() {
         let wasVoiceActive = live || awaitingLiveStart || wantsLive
         cancelCaptureInput()
+        surfaceStore.handleEscapeStop()
         if label == .thinking || label == .working { label = .paused }
         if usesUnifiedIsland && wasVoiceActive {
             listeningPaused = true
         }
         onEscapePause()
+    }
+
+    func sendSurfaceAction(_ action: UIAction) {
+        if let hook = onSurfaceActionForTesting {
+            hook(action)
+            return
+        }
+        session?.sendUIAction(action)
+    }
+
+    func sendSurfaceInsert(_ text: String) {
+        if let hook = onSurfaceInsertForTesting {
+            hook(text)
+            return
+        }
+        _ = session?.insertAnswer(text)
     }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
@@ -1621,6 +1705,8 @@ final class AppState: ObservableObject {
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? false
         onboarded = d.bool(forKey: "onboarded")
+        starterCardsDismissed = d.bool(forKey: Self.starterCardsDismissedKey)
+        completedUserTaskCount = max(0, d.integer(forKey: Self.completedUserTaskCountKey))
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
@@ -1666,6 +1752,12 @@ final class AppState: ObservableObject {
             }
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        surfaceStore.onAction = { [weak self] action in
+            self?.sendSurfaceAction(action)
+        }
+        surfaceStore.onInsertText = { [weak self] text in
+            self?.sendSurfaceInsert(text)
+        }
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -2494,14 +2586,16 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             // A grant can precede working AX reads. Wait for an actual frame
             // from this session, even after the first frame or outside Ark.
-            if self.showingAccessibilityHold, s.config.captureEnabled, s.lastScreenFrameAt != nil {
-                self.answer = nil
-                self.answerIsProblem = false
-                self.problemPane = nil
-                if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
+            if s.config.captureEnabled, s.lastScreenFrameAt != nil {
+                if self.showingAccessibilityHold {
+                    self.answer = nil
+                    self.answerIsProblem = false
+                    self.problemPane = nil
+                    if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
+                }
                 let model = self.overlay.model
                 if model.state == .error, model.confirm == nil,
-                   model.labelText == CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText) {
+                   Self.isAccessibilityHoldOverlayLabel(model.labelText) {
                     model.set(state: self.live ? .listening : .idle)
                 }
             }
@@ -2688,6 +2782,14 @@ final class AppState: ObservableObject {
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
         }
+        s.events.uiSurface = { [weak self, weak s] surface in
+            guard let self, let s, self.session === s else { return }
+            self.surfaceStore.apply(surface)
+        }
+        s.events.uiSurfaceClose = { [weak self, weak s] close in
+            guard let self, let s, self.session === s else { return }
+            self.surfaceStore.close(close)
+        }
         // Live text is cumulative. Keep it visible on the island even when
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
@@ -2704,6 +2806,7 @@ final class AppState: ObservableObject {
                     if line.acting != true { self.clearTaskFeedback() }
                     self.answer = nil
                     self.questionOptions = []
+                    self.surfaceStore.dismissEphemeral()
                     if self.turnProgress == .question { self.progress(.thinking) }
                 }
                 return
@@ -2926,6 +3029,9 @@ final class AppState: ObservableObject {
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
             session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
             if !replay { draft = "" }
+            if !replay && !firstLook && demo != .running {
+                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
+            }
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             if usesSeedModel && !quietSessions && !firstLook {
@@ -2945,6 +3051,9 @@ final class AppState: ObservableObject {
                 editedWhilePending = false
             }
             pendingText.append(request)
+            if !replay && !firstLook && demo != .running {
+                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
+            }
             if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
         }
     }
@@ -3605,8 +3714,8 @@ final class AppState: ObservableObject {
             "模型不可用", "模型不存在", "请求过于频繁", "并发超限",
             "api_key", "api key", "invalidapikey", "invalid_api_key", "unauthorized", "forbidden",
             "not signed in", "insufficient", "arrearage", "throttling", "rate_limit", "ratelimit",
-            "datainspection", "content_filter", "modelnotfound", "invalid_model", "invalidparameter",
-            "4400", "4401", "4402", "4403", "4429", "4510",
+            "data_inspection", "datainspection", "content_filter", "modelnotfound", "invalid_model", "invalidparameter",
+            "4400", "4401", "4402", "4403", "4422", "4429", "4510",
         ]
         if nonRetryable.contains(where: { lower.contains($0) }) { return false }
         if let code = CompanionNotice.extractHTTPStatus(from: trimmed) {
@@ -3725,8 +3834,8 @@ final class AppState: ObservableObject {
         if lower.contains("modelnotfound") || lower.contains("model_not_found") || lower.contains("invalid_model") {
             return "所选千问实时模型不可用，请检查模型配置。"
         }
-        if lower.contains("datainspection") || lower.contains("content_filter") {
-            return "当前内容未通过安全审核，请换一种说法重试。"
+        if lower.contains("data_inspection") || lower.contains("datainspection") || lower.contains("content_filter") || lower.contains("4422") {
+            return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
         }
         if lower == "realtime_timeout" {
             return "千问实时响应超时，请稍后重试。"
@@ -4001,6 +4110,14 @@ final class AppState: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func updateMemoryPreference(id: String, text: String) -> Bool {
+        guard memory.updatePreference(id: id, text: text) else { return false }
+        sendMemory()
+        objectWillChange.send()
+        return true
+    }
+
     func removeMemoryPreference(id: String) {
         guard memory.removePreference(id: id) else { return }
         sendMemory()
@@ -4046,6 +4163,16 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
+        if t.startedByUser && !firstLook && demo != .running {
+            if t.state == "active" {
+                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
+            } else if t.state == "done" && t.needs_input != true && countedCompletedTaskKeys.insert(key).inserted {
+                completedUserTaskCount += 1
+                if usesRaixis && raixisStatus.isSignedIn && testRun == nil && completedUserTaskCount <= 3 {
+                    refreshRaixisAccount(showError: false)
+                }
+            }
+        }
         HistoryStore.shared.save(tasks, session: brainSession)
         demoProgress(t)
     }
@@ -4082,6 +4209,34 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Raixis account
+
+    /// Best-effort, locally deduplicated privacy-safe activation funnel report.
+    /// Sends only the allowlisted stage name (`permissions_granted`,
+    /// `share_selected`, `first_command_sent`) and optional coarse mode.
+    func reportActivationFunnel(_ stage: String, mode: String? = nil) {
+        guard usesRaixis,
+              case .signedIn(let profile) = raixisStatus,
+              testRun == nil,
+              demo != .running
+        else { return }
+        let accountKey = (profile.email.isEmpty ? profile.label : profile.email).lowercased()
+        let dedupeKey = "raixisFunnel.\(accountKey).\(stage)"
+        guard !defaults.bool(forKey: dedupeKey),
+              inFlightFunnelStages.insert(dedupeKey).inserted
+        else { return }
+        var args = ["funnel", stage]
+        if let mode, mode == "drive" || mode == "background" {
+            args.append(contentsOf: ["--mode", mode])
+        }
+        args.append("--json")
+        _ = runRaixisCLI(args, 15) { [weak self] code, _, _, timedOut in
+            guard let self else { return }
+            self.inFlightFunnelStages.remove(dedupeKey)
+            if !timedOut && code == 0 {
+                self.defaults.set(true, forKey: dedupeKey)
+            }
+        }
+    }
 
     private func clearJevGateway() {
         let wasHosted = usesHostedJev

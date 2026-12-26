@@ -68,6 +68,9 @@ struct SettingsView: View {
     @ViewState var reportNote: String?
     @ViewState var noteApp = ""
     @ViewState var noteText = ""
+    @ViewState var editingNoteApp: String?
+    @ViewState var editingNoteIndex: Int?
+    @ViewState var editingNoteDraft = ""
     @ViewState var removeNotesApp: String?
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
@@ -79,6 +82,8 @@ struct SettingsView: View {
     @ViewState var launchNote: String?
     @ViewState var memoryContents = MemoryStore.Contents()
     @ViewState var memoryPreferenceDraft = ""
+    @ViewState var editingMemoryID: String?
+    @ViewState var editingMemoryDraft = ""
     @ViewState var memoryDraftError: String?
     @ViewState var pendingLanguage: SeedLanguage.Choice?
     @ViewState var showSharingDetails = false

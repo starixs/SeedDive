@@ -176,6 +176,8 @@ struct QwenLiveReconnectTests {
         #expect(AppState.localizeLiveError("Throttling.RateQuota").contains("频繁"))
         #expect(AppState.localizeLiveError("ModelNotFound").contains("模型"))
         #expect(AppState.localizeLiveError("DataInspectionFailed").contains("安全审核"))
+        #expect(AppState.localizeLiveError("data_inspection_failed").contains("安全审核"))
+        #expect(AppState.localizeLiveError("WebSocket close 4422").contains("安全审核"))
         #expect(AppState.localizeLiveError("realtime_timeout").contains("超时"))
     }
 
@@ -200,5 +202,8 @@ struct QwenLiveReconnectTests {
         #expect(!AppState.isTransientLiveError("InvalidApiKey"))
         #expect(!AppState.isTransientLiveError("Arrearage"))
         #expect(!AppState.isTransientLiveError("DataInspectionFailed"))
+        #expect(!AppState.isTransientLiveError("data_inspection_failed"))
+        #expect(!AppState.isTransientLiveError("WebSocket close 4422"))
+        #expect(!AppState.isTransientLiveError("当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"))
     }
 }

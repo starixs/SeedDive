@@ -36,6 +36,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CLOSED_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           CLOSED_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          CLOSED_PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
         run: |
           python3 - <<'PY'
           import json
@@ -47,6 +48,7 @@ jobs:
           event_name = os.environ["EVENT_NAME"]
           closed_pr_number = int(os.environ["CLOSED_PR_NUMBER"]) if os.environ["CLOSED_PR_NUMBER"] else None
           closed_pr_sha = os.environ["CLOSED_PR_HEAD_SHA"]
+          closed_pr_head_ref = os.environ["CLOSED_PR_HEAD_REF"]
 
           def gh_api(path: str, method: str = "GET", allow_statuses: tuple[str, ...] = ()):
               cmd = ["gh", "api", "--method", method, path]
@@ -59,15 +61,16 @@ jobs:
               return json.loads(res.stdout) if res.stdout.strip() else {}
 
           active_runs = []
-          for status in ("queued", "in_progress", "waiting", "pending"):
-              for page in range(1, 4):
-                  data = gh_api(
-                      f"repos/{repo}/actions/workflows/ci.yml/runs?event=pull_request&status={status}&per_page=100&page={page}"
-                  )
-                  batch = data.get("workflow_runs", [])
-                  active_runs.extend(batch)
-                  if len(batch) < 100:
-                      break
+          for trigger in ("pull_request", "workflow_dispatch"):
+              for status in ("queued", "in_progress", "waiting", "pending"):
+                  for page in range(1, 4):
+                      data = gh_api(
+                          f"repos/{repo}/actions/workflows/ci.yml/runs?event={trigger}&status={status}&per_page=100&page={page}"
+                      )
+                      batch = data.get("workflow_runs", [])
+                      active_runs.extend(batch)
+                      if len(batch) < 100:
+                          break
 
           seen = set()
           pr_state_cache = {}
@@ -98,10 +101,17 @@ jobs:
                   continue
               seen.add(run_id)
 
+              if run.get("head_branch") == "main":
+                  continue
+
               should_cancel = False
               if event_name == "pull_request" and closed_pr_number is not None:
                   run_prs = [int(p["number"]) for p in run.get("pull_requests", []) if p.get("number")]
-                  if closed_pr_number in run_prs or (closed_pr_sha and run.get("head_sha") == closed_pr_sha):
+                  if (
+                      closed_pr_number in run_prs
+                      or (closed_pr_sha and run.get("head_sha") == closed_pr_sha)
+                      or (closed_pr_head_ref and run.get("head_branch") == closed_pr_head_ref)
+                  ):
                       should_cancel = True
               else:
                   nums = pulls_for_run(run)

@@ -21,13 +21,12 @@ from freefall.cli import (
     selected_key_report,
     serve_notes,
 )
-from freefall.commands import Command, parse_all, parse_line
+from freefall.commands import Command, parse_all
 from freefall.config import Config
 from freefall.providers import get_provider
 from freefall.providers.fake import DEMO_SCRIPT
 from freefall.server import Hub
-from freefall.server.dispatch import WireSink
-from freefall.server.session import HEADER, Session
+from freefall.server.session import HEADER
 
 FAKE_OR_KEY = "sk-or-v1-" + "x" * 24  # synthetic, built at runtime
 ALL_OK = [

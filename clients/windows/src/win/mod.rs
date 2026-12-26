@@ -7,6 +7,7 @@ pub mod ax_guard;
 mod bound_text;
 pub mod capture;
 pub mod catalog;
+mod clipboard;
 pub mod d3d_tile_diff;
 mod explorer;
 pub mod input;
@@ -18,6 +19,7 @@ pub mod overlay;
 mod private_click;
 pub mod probe;
 mod receiver;
+mod review;
 
 use std::os::windows::process::CommandExt;
 use std::path::Path;
