@@ -121,7 +121,80 @@ ORDINALS = {
     "第九": 9,
     "第十": 10,
     "最后": -1,
+    # Spoken English ordinals past ten. Numeric forms ("11th", "21st") are
+    # read by _ordinal_value for any positive number; compound words such as
+    # "twenty-first" are folded and read there as well.
+    "eleventh": 11,
+    "twelfth": 12,
+    "thirteenth": 13,
+    "fourteenth": 14,
+    "fifteenth": 15,
+    "sixteenth": 16,
+    "seventeenth": 17,
+    "eighteenth": 18,
+    "nineteenth": 19,
+    "twentieth": 20,
+    "thirtieth": 30,
+    "fortieth": 40,
+    "fiftieth": 50,
+    "sixtieth": 60,
+    "seventieth": 70,
+    "eightieth": 80,
+    "ninetieth": 90,
+    "hundredth": 100,
 }
+_EN_ORDINAL_RE = re.compile(r"([1-9][0-9]*)(st|nd|rd|th)")
+_TENS_WORDS = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_UNIT_ORDINALS = {
+    word: value for word, value in ORDINALS.items() if word.isascii() and word.isalpha() and 1 <= value <= 9
+}
+
+
+def _ordinal_value(token: str) -> int | None:
+    """Read an English ordinal: spelled ("twelfth", "twenty-first") or numeric ("12th")."""
+    token = token.casefold()
+    if token in ORDINALS:
+        return ORDINALS[token]
+    parts = re.split(r"[-\s]+", token)
+    if len(parts) == 2:
+        tens, unit = parts
+        if tens in _TENS_WORDS and unit in _UNIT_ORDINALS:
+            return _TENS_WORDS[tens] + _UNIT_ORDINALS[unit]
+        return None
+    match = _EN_ORDINAL_RE.fullmatch(token)
+    if not match:
+        return None
+    number = int(match[1])
+    if 11 <= number % 100 <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return number if match[2] == suffix else None
+
+
+def _fold_ordinal_tokens(toks: list[str]) -> list[str]:
+    """Join a tens word with a unit ordinal ("twenty first", "twenty-first")."""
+    out: list[str] = []
+    i = 0
+    while i < len(toks):
+        if i + 1 < len(toks) and toks[i] in _TENS_WORDS and toks[i + 1] in _UNIT_ORDINALS:
+            out.append(f"{toks[i]}-{toks[i + 1]}")
+            i += 2
+            continue
+        out.append(toks[i])
+        i += 1
+    return out
+
+
 # Spoken ordinals are not limited to one to ten: "第十二个" is twelve and
 # "第20个" is twenty, not the tenth and second controls. Read the whole
 # numeral after 第 so a longer number can never be mistaken for a shorter one.
@@ -372,8 +445,8 @@ def words(text: str) -> list[str]:
 
 def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, list[str]]:
     """Extract (tokens, ordinal, roles, content) supporting both English and Chinese targets."""
-    toks = words(target)
-    ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
+    toks = _fold_ordinal_tokens(words(target))
+    ordinal = next((value for t in toks if (value := _ordinal_value(t)) is not None), None)
     roles: set[str] | None = None
     content: list[str] = []
     for t in toks:
@@ -401,7 +474,7 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
             if rest and rest not in {"个", "条", "项", "行", "按钮", "页面", "窗口", "列表"}:
                 content.append(rest)
             continue
-        if t not in STOP and t not in ORDINALS:
+        if t not in STOP and _ordinal_value(t) is None:
             content.append(t)
     # Also detect mixed ASCII+Chinese ordinals like "第2个按钮" where tokens split into "第", "2", "个按钮".
     if ordinal is None:
@@ -495,8 +568,8 @@ def _split_role(name: str, candidates: list[dict]) -> tuple[str, str]:
 
 
 def _numbered_suffix(name: str) -> str | None:
-    match = re.fullmatch(r"[0-9]+(?:st|nd|rd|th) (.+)", name)
-    return match[1] if match else None
+    head, _, tail = name.partition(" ")
+    return tail if tail and _ordinal_prefix(head) else None
 
 
 def _ordinal_name(target: str, candidates: list[dict]) -> tuple[str, str] | None:
@@ -530,7 +603,7 @@ def _ordinal_name(target: str, candidates: list[dict]) -> tuple[str, str] | None
     name = name.casefold()
     # "7th link" and "7th result" are positions even if a label matches.
     terms = set(re.findall(r"\w+", name))
-    if not terms.difference(ORDINALS, ROLE_WORDS, STOP, {"result", "results"}):
+    if not {t for t in terms if _ordinal_value(t) is None}.difference(ROLE_WORDS, STOP, {"result", "results"}):
         return None
 
     roles = _position_roles(ROLE_WORDS.get(request.casefold(), set()))
@@ -543,7 +616,7 @@ def _ordinal_name(target: str, candidates: list[dict]) -> tuple[str, str] | None
     # Count only exact labels when the name repeats. A second attribute
     # such as "Download link" must not outrank the visible title "Download".
     position, _, label = name.partition(" ")
-    if request and position in ORDINALS and label in labels:
+    if request and _ordinal_value(position) is not None and label in labels:
         return f"{position} {request}", label
 
     # Two numbered names with the same suffix establish a series. If
@@ -628,7 +701,9 @@ def _direct_ax(
     if any(_zh_ordinal_value(m.group(1)) is not None for m in _ZH_ORDINAL_RE.finditer(requested)):
         return result
     terms = set(words(requested))
-    if terms.intersection(ORDINALS) or not terms.difference({"a", "an", "the", "click", "press", "tap", "please"}):
+    if any(_ordinal_value(t) is not None for t in terms) or not terms.difference(
+        {"a", "an", "the", "click", "press", "tap", "please"}
+    ):
         return result
     labels = _visible_names(result[0])
     if not any(words(name) for name in labels):
@@ -718,7 +793,7 @@ def _match_ax(
     toks, ordinal, roles, content = _parse_query(target)
     # A quoted name may itself contain an ordinal or a role. Parse the
     # request outside the name before deciding which rows to count.
-    positional = ordinal is not None and any(t.isascii() and t in ORDINALS for t in toks)
+    positional = ordinal is not None and any(t.isascii() and _ordinal_value(t) is not None for t in toks)
     named = _ordinal_name(target, candidates) if positional else None
     if named:
         toks, ordinal, roles, content = _parse_query(named[0])
@@ -758,7 +833,9 @@ def _match_ax(
     if not named and not count_rows and len(tied) > 1:
         # Check all visible names before availability or ordinal counting.
         # A disabled Save must never redirect to an enabled Save As.
-        requested = set(content) or set(toks).difference(ROLE_WORDS, ORDINALS, {"a", "an", "the"})
+        requested = set(content) or {t for t in toks if _ordinal_value(t) is None}.difference(
+            ROLE_WORDS, {"a", "an", "the"}
+        )
         if requested:
             spoken = _spoken_parts(target)
             ranked = [(_visible_support(c, requested, spoken), c) for c in tied]
@@ -837,7 +914,7 @@ def _counts_numbered_results(target: str, tied: list[dict]) -> bool | Ambiguous:
         r"(?: link| button)?(?: in the list)?(?: please)?",
         phrase,
     )
-    if not query or query[1] not in ORDINALS:
+    if not query or _ordinal_value(query[1]) is None:
         return False
 
     names = [_visible_names(c) for c in tied]
@@ -858,7 +935,7 @@ def _counts_numbered_results(target: str, tied: list[dict]) -> bool | Ambiguous:
 
 def _ordinal_prefix(word: str) -> bool:
     # A visible row can have a higher number than the positions Live accepts.
-    return word in ORDINALS or re.fullmatch(r"[0-9]+(?:st|nd|rd|th)", word) is not None
+    return _ordinal_value(word) is not None
 
 
 def _result_label(name: str) -> bool:

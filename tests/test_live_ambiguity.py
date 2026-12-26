@@ -226,10 +226,12 @@ def test_positional_result_request_does_not_authorize_a_fuzzy_action(query, cont
 
 
 def test_a_numbered_result_list_can_mix_words_digits_and_numeric_suffixes():
-    titles = ["Result 1", "Second result", "3rd result", *(f"{i}th result" for i in range(4, 11))]
+    titles = ["Result 1", "Second result", "3rd result", *(f"{i}th result" for i in range(4, 13))]
     rows = [button(t, y=i * 20) for i, t in enumerate(titles, 1)]
     assert match_ax("second result", rows)[0] is rows[1]
     assert match_ax("2nd result", rows)[0] is rows[1]
+    assert match_ax("11th result", rows)[0] is rows[10]
+    assert match_ax("12th result", rows)[0] is rows[11]
     assert match_ax("last result", rows)[0] is rows[-1]
 
 

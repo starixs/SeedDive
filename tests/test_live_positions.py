@@ -13,12 +13,83 @@ def row(index, role="AXLink", name="Download", **data):
     return dict(role=role, title=name, x=10, y=index * 20, w=80, h=12, **data)
 
 
+def ordinal(number):
+    suffix = "th" if 11 <= number % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return f"{number}{suffix}"
+
+
 @pytest.mark.parametrize("number, word", [(7, "seventh"), (8, "eighth"), (9, "ninth"), (10, "tenth")])
 def test_numbered_positions_match_spoken_positions(number, word):
     rows = [row(i, name=f"Result {i}") for i in range(1, 11)]
     assert match_ax(f"{number}th result", rows[::-1])[0] is rows[number - 1]
     assert match_ax(f"{word} result", rows) == match_ax(f"{number}th result", rows)
     assert match_ax(f"{number}th result", rows[: number - 1]) is None
+
+
+@pytest.mark.parametrize("number", [11, 12, 13, 20, 21, 22, 23, 101])
+def test_numbered_positions_past_ten_match_english_ordinals(number):
+    rows = [row(i, name=f"Result {i}") for i in range(1, number + 1)]
+    assert match_ax(f"{ordinal(number)} result", rows[::-1])[0] is rows[number - 1]
+    assert match_ax(f"the {ordinal(number)} result", rows)[0] is rows[number - 1]
+    assert match_ax(f"{ordinal(number)} result", rows[: number - 1]) is None
+
+
+@pytest.mark.parametrize(
+    "number, word",
+    [
+        (11, "eleventh"),
+        (12, "twelfth"),
+        (13, "thirteenth"),
+        (19, "nineteenth"),
+        (20, "twentieth"),
+        (30, "thirtieth"),
+        (100, "hundredth"),
+    ],
+)
+def test_spoken_ordinals_past_ten_match_numeric_positions(number, word):
+    rows = [row(i, name=f"Result {i}") for i in range(1, number + 1)]
+    assert match_ax(f"{word} result", rows)[0] is rows[number - 1]
+    assert match_ax(f"{word} result", rows) == match_ax(f"{ordinal(number)} result", rows)
+
+
+def test_a_malformed_numeric_ordinal_suffix_is_not_a_position():
+    rows = [row(i, name="Result") for i in range(15)]
+    assert match_ax("12st result", rows) is None
+
+
+@pytest.mark.parametrize(
+    "number, phrase",
+    [(21, "twenty-first"), (22, "twenty second"), (42, "forty-second"), (99, "ninety-ninth")],
+)
+def test_spoken_compound_ordinals_match_numeric_positions(number, phrase):
+    rows = [row(i, name=f"Result {i}") for i in range(1, number + 1)]
+    assert match_ax(f"{phrase} result", rows)[0] is rows[number - 1]
+    assert match_ax(f"{phrase} result", rows) == match_ax(f"{ordinal(number)} result", rows)
+    assert match_ax(f"{phrase} result", rows[: number - 1]) is None
+
+
+@pytest.mark.parametrize("target", ["Twenty-first Avenue", "the twenty-first Avenue link"])
+def test_missing_spoken_numbered_name_does_not_become_a_position(target):
+    rows = [row(i, name=f"{ordinal(number)} Avenue") for i, number in enumerate(range(10, 23))]
+    assert match_ax(target, rows) is None
+    rows[2]["title"] = "Twenty-First   Avenue"
+    assert match_ax(target, rows[::-1])[0] is rows[2]
+
+
+@pytest.mark.parametrize("target", ["25th Avenue", "the 25th Avenue link", "25th Avenue link, please!"])
+def test_missing_numbered_name_past_ten_does_not_become_a_position(target):
+    rows = [row(i, name=f"{ordinal(number)} Avenue") for i, number in enumerate(range(10, 23))]
+    assert match_ax(target, rows) is None
+    rows[2]["title"] = "25TH   Avenue"
+    assert match_ax(target, rows[::-1])[0] is rows[2]
+    assert match_ax("11th link", rows)[0] is rows[10]
+
+
+def test_a_spoken_ordinal_inside_a_visible_name_stays_literal():
+    wanted = row(0, "AXButton", "Twelfth Night")
+    other = row(1, "AXButton", "Night")
+    assert match_ax("Twelfth Night", [other, wanted])[0] is wanted
+    assert match_ax("Twelfth Night", [other]) is None
 
 
 @pytest.mark.parametrize("request_text", ["7th link", "7th Download link", "seventh Download link"])
