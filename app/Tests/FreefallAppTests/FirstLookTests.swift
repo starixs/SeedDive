@@ -73,6 +73,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     #expect(look.recordInputOnly, "recording poster: nothing reaches the OS")
     #expect(look.blankFrames, "plain gray frames: no screen and no Screen Recording permission")
     #expect(!look.inputTap, "no Input Monitoring")
+    #expect(!look.confirmations, "recording-only demo has no OS effect and no focused AX element")
     #expect(!look.speakLive)
     #expect(look.speech == nil)
     #expect(look.speechKey() == nil)

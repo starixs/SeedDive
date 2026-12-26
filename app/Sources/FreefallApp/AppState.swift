@@ -2975,6 +2975,7 @@ final class AppState: ObservableObject {
         cfg.blankFrames = true
         cfg.recordInputOnly = true
         cfg.inputTap = false
+        cfg.confirmations = false  // recording-only demo never posts OS input and has no focused AX element
         cfg.previewTargets = drawOnScreen && base.previewTargets
         cfg.speakLive = false
         cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
