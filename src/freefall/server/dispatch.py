@@ -408,8 +408,17 @@ def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False
     ):
         return "geometry"
     if (frame.width, frame.height) != (latest.width, latest.height):
-        if allow_scaled_surface and _same_scaled_surface(frame, latest):
-            return "pixels"
+        if allow_scaled_surface:
+            if _same_scaled_surface(frame, latest):
+                return "pixels"
+            # A tiled cruise frame can differ from inspect by more than rounding.
+            # Require the exact cruise grid, after checking the shared geometry above.
+            from ..skydive.vision import compute_tile_dimensions
+
+            if frame.meta.get("meta_received") and latest.meta.get("meta_received"):
+                for source, cruise in ((frame, latest), (latest, frame)):
+                    if compute_tile_dimensions(source.width, source.height)[:2] == (cruise.width, cruise.height):
+                        return "pixels"
         return "geometry"
     if latest.jpeg != frame.jpeg:
         return "pixels"

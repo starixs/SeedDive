@@ -110,6 +110,7 @@ from ..skydive.vision import (
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
     logical_to_norm,
+    passthrough_jpeg,
     remap_dsl_command_from_crop,
     scale_frame,
 )
@@ -2236,9 +2237,10 @@ class QwenDirectLiveAgent:
             self.stats["last_error"] = step.error or "denied"
             if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
                 denied_msg = _failure_reply_message(step.error)
-            elif (
-                any(isinstance(r, str) and "denied" in r.lower() for r in results)
-                or step.error in ("denied", "readonly_mode", "skipped:readonly_mode")
+            elif any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
+                "denied",
+                "readonly_mode",
+                "skipped:readonly_mode",
             ):
                 denied_msg = (
                     _failure_reply_message("readonly_mode")
@@ -3461,18 +3463,38 @@ class QwenDirectLiveAgent:
                     display, region, point = speech_cursor
                     if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
                         marker = point
-                scaled: ScaledFrame = scale_frame(
-                    raw_frame.jpeg,
-                    cursor_norm=marker,
-                    # The session clock timestamps receipt of this exact image.
-                    # Keep wait credit and interruption ordering on the monotonic clock.
-                    frame_ts=raw_frame.t,
-                    seq=raw_frame.seq,
-                    tier=next_tier,
-                    budget_tokens=budget,
-                    max_bytes=REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None,
-                    crop_focus_norm=step_focus,
-                )
+                # Session already validated the JPEG and measured its dimensions.
+                max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
+                scaled = None
+                if step_focus is None:
+                    scaled = passthrough_jpeg(
+                        raw_frame.jpeg,
+                        raw_frame.width,
+                        raw_frame.height,
+                        frame_ts=raw_frame.t,
+                        seq=raw_frame.seq,
+                        tier=next_tier,
+                        budget_tokens=budget,
+                        max_bytes=max_bytes,
+                    )
+                if scaled is None:
+                    scaled = await asyncio.to_thread(
+                        scale_frame,
+                        raw_frame.jpeg,
+                        cursor_norm=marker,
+                        frame_ts=raw_frame.t,
+                        seq=raw_frame.seq,
+                        tier=next_tier,
+                        budget_tokens=budget,
+                        max_bytes=max_bytes,
+                        crop_focus_norm=step_focus,
+                    )
+                    if reason := self._turn_block_reason(turn_authority):
+                        if reason != "cancelled":
+                            outcome = "error"
+                            turn_err = reason
+                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                        break
                 step_crop_box = scaled.crop_box
                 step_crop_src_dim = (scaled.src_width, scaled.src_height)
                 step_remapped_lines: list[str] = []
