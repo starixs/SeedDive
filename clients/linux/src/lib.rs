@@ -228,6 +228,24 @@ pub fn main() -> i32 {
     runner::exit_code(result)
 }
 
+/// Wayland compositors do not expose window-at-point or focused-process identity
+/// to clients, so `--private` + `--mode drive` cannot enforce target window
+/// boundaries there and must fail closed at entry. X11 enforces focus and hit-test
+/// ownership per command in `XTestInput::post`.
+pub fn check_private_drive_policy(
+    server: display::DisplayServer,
+    mode: Mode,
+    private: Option<&str>,
+) -> Result<(), String> {
+    if server == display::DisplayServer::Wayland && mode == Mode::Drive && private.is_some() {
+        return Err(
+            "Wayland cannot enforce --private window boundaries in drive mode (use --mode background with --private, or drop --private for full-screen drive)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The Linux backends for this session.
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
@@ -278,6 +296,7 @@ mod linux {
         if server == DisplayServer::Wayland {
             require_pipewire()?;
         }
+        check_private_drive_policy(server, mode, private)?;
         let probe = ProcProbe;
         // AT-SPI only in Private mode: full screen reads no app's tree, so it
         // neither connects to the accessibility bus nor turns it on.
@@ -348,9 +367,12 @@ mod linux {
                         eprintln!("GNOME emergency stop: Ctrl+Super+Escape");
                         (Some(monitor), None)
                     } else {
-                        let (monitor, tx) = ChannelMonitor::new();
+                        let (mut monitor, tx) = ChannelMonitor::new();
                         match portal_dbus::start_shortcut_monitor(tx) {
-                            Ok(()) => (Some(monitor), None),
+                            Ok(binding) => {
+                                monitor.portal_shortcut = Some(binding);
+                                (Some(monitor), None)
+                            }
                             Err(err) => (None, Some(err)),
                         }
                     };
@@ -553,5 +575,16 @@ mod tests {
             }
             assert!(!c.stopped());
         }
+    }
+
+    #[test]
+    fn wayland_refuses_private_drive_while_allowing_background_fullscreen_and_x11() {
+        use crate::display::DisplayServer;
+
+        assert!(check_private_drive_policy(DisplayServer::Wayland, Mode::Drive, Some("gedit")).is_err());
+        assert!(check_private_drive_policy(DisplayServer::Wayland, Mode::Background, Some("gedit")).is_ok());
+        assert!(check_private_drive_policy(DisplayServer::Wayland, Mode::Drive, None).is_ok());
+        assert!(check_private_drive_policy(DisplayServer::X11, Mode::Drive, Some("gedit")).is_ok());
+        assert!(check_private_drive_policy(DisplayServer::X11, Mode::Background, Some("gedit")).is_ok());
     }
 }

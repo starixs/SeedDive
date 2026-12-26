@@ -61,6 +61,7 @@ struct QwenLiveReconnectTests {
         let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
         var sent: [Envelope] = []
         client.connection.sentTap = { sent.append($0) }
+        client.connection.mediaTap = { _ in }
         state.session = client
         state.wire(client)
         state.status = .connected

@@ -63,6 +63,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     s.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
     s.recordReadiness = { _ in }
     s.session = ClientSession(config: SessionConfig())
+    s.session?.connection.mediaTap = { _ in }
     s.session?.voice = SilentVoiceOutput()
     s.status = .connected
     return s
@@ -759,6 +760,7 @@ func islandTalkKeyStillSendsOneUtteranceWithoutStartingLive() {
     let state = island.state
     state.overlay.islandMode = true
     let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    session.connection.mediaTap = { _ in }
     state.session = session
     state.wire(session)
     session.bindOverlay()
@@ -871,6 +873,7 @@ func qwenDirectRebindsTheOpenMicOnReconnect(firstReady: Bool) async throws {
     state.liveReady = false
     state.session = nil
     let next = ClientSession(config: SessionConfig())
+    next.connection.mediaTap = { _ in }
     state.session = next
     state.wire(next)
     next.startLive(provider: state.selectedLiveProvider)

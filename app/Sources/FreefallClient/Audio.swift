@@ -4,6 +4,7 @@ import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
+import FreefallCore
 import FreefallObjCBridge
 import os
 
@@ -1136,21 +1137,23 @@ final class CoreAudioInputBackend: AudioInputBackend {
 /// callback must not hold up the audio engine's next tap.
 private final class MicRecording {
     private let lock = NSLock()
-    private let output = DispatchQueue(label: "com.starixs.StarDive.mic-output")
+    private let output: DispatchQueue
     private let onLevel: ((Double) -> Void)?
     private let onChunk: ((Data) -> Void)?
     let onFailure: ((Error) -> Void)?
     private var converter: PCMConverter?
     private var chunker = PCMChunker()
+    private var cancelled = false
 
     // An engine may deliver a buffer before start() returns. Hold its value
     // until success, so a failed attempt never publishes audio on a retry.
     private typealias Batch = (level: Double, packets: [Data])
     private var starting: [Batch]? = []
 
-    init(format: AVAudioFormat, onLevel: ((Double) -> Void)?, onChunk: ((Data) -> Void)?,
-         onFailure: ((Error) -> Void)?) {
+    init(format: AVAudioFormat, output: DispatchQueue, onLevel: ((Double) -> Void)?,
+         onChunk: ((Data) -> Void)?, onFailure: ((Error) -> Void)?) {
         converter = PCMConverter(from: format)
+        self.output = output
         self.onLevel = onLevel
         self.onChunk = onChunk
         self.onFailure = onFailure
@@ -1158,7 +1161,7 @@ private final class MicRecording {
 
     func receive(_ buffer: AVAudioPCMBuffer) {
         lock.withLock {
-            guard let converter else { return }
+            guard !cancelled, let converter else { return }
             let samples = converter.convert(buffer)
             guard !samples.isEmpty else { return }
             let batch = (AudioLevel.level(samples), chunker.push(samples))
@@ -1172,15 +1175,23 @@ private final class MicRecording {
 
     func started() {
         lock.withLock {
+            guard !cancelled else {
+                starting = nil
+                return
+            }
             starting?.forEach(enqueue)
             starting = nil
         }
     }
 
     private func enqueue(_ batch: Batch) {
-        output.async { [onLevel, onChunk] in
+        output.async { [weak self, onLevel, onChunk] in
+            guard let self, !self.lock.withLock({ self.cancelled }) else { return }
             onLevel?(batch.level)
-            for packet in batch.packets { onChunk?(packet) }
+            for packet in batch.packets {
+                if self.lock.withLock({ self.cancelled }) { return }
+                onChunk?(packet)
+            }
         }
     }
 
@@ -1196,6 +1207,7 @@ private final class MicRecording {
 
     func cancel() {
         lock.withLock {
+            cancelled = true
             converter = nil
             chunker = PCMChunker()
             starting = nil
@@ -1203,14 +1215,16 @@ private final class MicRecording {
     }
 
     func finish() {
-        let tail = lock.withLock {
+        let tail = lock.withLock { () -> Data? in
+            starting = nil
             converter = nil
-            return chunker.flush()
+            return cancelled ? nil : chunker.flush()
         }
         // Never wait for the consumer with the capture lock held. AppState
         // sends endAudio immediately after stop() returns.
         output.sync {}
-        if let tail { onChunk?(tail) }
+        if let tail, !lock.withLock({ cancelled }) { onChunk?(tail) }
+        lock.withLock { cancelled = true }
     }
 }
 
@@ -1221,24 +1235,71 @@ public final class MicStreamer: MicrophoneStreaming {
     private let backend: any AudioInputBackend
     private let lifecycle = NSLock()
     private let state = NSLock()
+    private let outputQueue = DispatchQueue(label: "com.starixs.StarDive.mic-output")
+    private let recoveryQueue = DispatchQueue(label: "com.starixs.StarDive.mic-recovery")
     private var recording: MicRecording?
     private var terminalFailure: Error?
+    private var pendingFailure: Error?
+    private var activeFailureHandler: ((Error) -> Void)?
+    private var _wantRunning = false
+    private var isRebuilding = false
+    private var pendingConfigChange = false
+    private var activeRoute: (deviceID: UInt32?, sampleRate: Double, channels: AVAudioChannelCount)?
+    private var lastRebuildFinishedAt: TimeInterval = -.infinity
+    private var routeChangeGeneration: UInt64 = 0
+    private var routeChangeWork: DispatchWorkItem?
+    private var _onChunk: ((Data) -> Void)?
+    private var _onLevel: ((Double) -> Void)?
+    private var _onFailure: ((Error) -> Void)?
+    private var _deviceID: UInt32?
+
+    /// Debounce window before rebuilding on route changes so Bluetooth A2DP<->HFP
+    /// bursts coalesce into one rebuild. Injectable for tests.
+    var routeChangeDebounceDelay: TimeInterval = 0.18
+    /// Initial exponential-backoff retry delay when transient hardware/format errors
+    /// occur during route switch (e.g. `sampleRate == 0` in Bluetooth HFP handoff).
+    var routeChangeRetryBaseDelay: TimeInterval = 0.2
+    /// Post-rebuild quiet window to ignore trailing self-triggered notifications
+    /// when device & format still match the active stream.
+    var selfNotificationQuietWindow: TimeInterval = 0.25
+    /// Monotonic clock for `selfNotificationQuietWindow`; injectable for tests.
+    var clockNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Maximum bounded retries after a failed route-change rebuild.
+    var maxRouteChangeRetries: Int = 4
+    var logger: ClientLogStore = .shared
+    lazy var scheduleRecovery: (TimeInterval, DispatchWorkItem) -> Void = { [recoveryQueue] delay, work in
+        recoveryQueue.asyncAfter(deadline: .now() + max(0, delay), execute: work)
+    }
+
     public var running: Bool { state.withLock { recording != nil } }
+    var wantRunning: Bool { state.withLock { _wantRunning } }
     public var lastFailure: Error? { state.withLock { terminalFailure } }
-    public var onChunk: ((Data) -> Void)?
-    public var onLevel: ((Double) -> Void)?
-    public var onFailure: ((Error) -> Void)?
-    public var deviceID: UInt32?
+    public var onChunk: ((Data) -> Void)? {
+        get { state.withLock { _onChunk } }
+        set { state.withLock { _onChunk = newValue } }
+    }
+    public var onLevel: ((Double) -> Void)? {
+        get { state.withLock { _onLevel } }
+        set { state.withLock { _onLevel = newValue } }
+    }
+    public var onFailure: ((Error) -> Void)? {
+        get { state.withLock { _onFailure } }
+        set { state.withLock { _onFailure = newValue } }
+    }
+    public var deviceID: UInt32? {
+        get { state.withLock { _deviceID } }
+        set { state.withLock { _deviceID = newValue } }
+    }
     public var hasInputDevice: Bool { backend.hasInputDevice(deviceID) }
 
     public convenience init() { self.init(backend: CoreAudioInputBackend()) }
     init(backend: any AudioInputBackend) {
         self.backend = backend
         self.backend.onConfigurationChange = { [weak self] in
-            self?.handleConfigurationChange()
+            self?.scheduleConfigurationChange()
         }
         self.backend.onGuardedConfigurationChange = { [weak self] isValid in
-            self?.handleConfigurationChange(ifValid: isValid)
+            self?.scheduleConfigurationChange(ifValid: isValid)
         }
         self.backend.onRuntimeFailure = { [weak self] error, isValid in
             self?.handleRuntimeFailure(error, ifValid: isValid)
@@ -1249,6 +1310,12 @@ public final class MicStreamer: MicrophoneStreaming {
         backend.onConfigurationChange = nil
         backend.onGuardedConfigurationChange = nil
         backend.onRuntimeFailure = nil
+        state.withLock {
+            _wantRunning = false
+            routeChangeGeneration &+= 1
+            routeChangeWork?.cancel()
+            routeChangeWork = nil
+        }
     }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
@@ -1282,99 +1349,296 @@ public final class MicStreamer: MicrophoneStreaming {
         lifecycle.lock()
         defer { lifecycle.unlock() }
         guard !running else { return }
-        state.withLock { terminalFailure = nil }
+        state.withLock {
+            terminalFailure = nil
+            pendingFailure = nil
+        }
         try Self.requireAccess(backend.permission, request: backend.requestAccess)
-        guard backend.hasInputDevice(deviceID) else { throw StartError.noInputDevice }
-        backend.selectDevice(deviceID)
+        let devID = deviceID
+        guard backend.hasInputDevice(devID) else { throw StartError.noInputDevice }
+        backend.selectDevice(devID)
         let format = backend.tapFormat()
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw backend.lastSelectionError ?? StartError.noInputDevice
         }
-        let current = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk, onFailure: onFailure)
+        let (levelCb, chunkCb, failureCb) = state.withLock { (_onLevel, _onChunk, _onFailure) }
+        let current = MicRecording(format: format, output: outputQueue, onLevel: levelCb, onChunk: chunkCb, onFailure: failureCb)
         try backend.installTap(format: format) { [weak current] in current?.receive($0) }
         do {
             try backend.start()
         } catch {
             // No started() call, so any early samples are discarded along
             // with this recording. Free bus 0 for a subsequent attempt.
+            current.cancel()
             backend.removeTap()
             Self.log.error("mic start failed: \(String(describing: error), privacy: .public)")
             throw error
         }
-        state.withLock { recording = current }
+        state.withLock {
+            routeChangeWork?.cancel()
+            routeChangeWork = nil
+            routeChangeGeneration &+= 1
+            isRebuilding = false
+            pendingConfigChange = false
+            activeRoute = (devID, format.sampleRate, format.channelCount)
+            lastRebuildFinishedAt = -.infinity
+            activeFailureHandler = failureCb
+            _wantRunning = true
+            recording = current
+        }
         current.started()
+    }
+
+    /// Debounced entry point triggered by hardware route notifications.
+    /// Coalesces rapid Bluetooth A2DP<->HFP transition bursts and suppresses
+    /// self-triggered notifications emitted while rebuilding.
+    func scheduleConfigurationChange(ifValid: @escaping () -> Bool = { true }) {
+        enum Decision {
+            case ignore
+            case checkQuietWindow(active: (deviceID: UInt32?, sampleRate: Double, channels: AVAudioChannelCount), currentDev: UInt32?)
+            case schedule(DispatchWorkItem)
+        }
+        let now = clockNow()
+        let first: Decision = state.withLock {
+            guard _wantRunning else { return .ignore }
+            if isRebuilding {
+                pendingConfigChange = true
+                return .ignore
+            }
+            if recording != nil, let active = activeRoute, now - lastRebuildFinishedAt < selfNotificationQuietWindow {
+                return .checkQuietWindow(active: active, currentDev: _deviceID)
+            }
+            routeChangeWork?.cancel()
+            routeChangeGeneration &+= 1
+            let gen = routeChangeGeneration
+            let work = DispatchWorkItem { [weak self] in
+                self?.recoverConfiguration(generation: gen, attempt: 0, ifValid: ifValid)
+            }
+            routeChangeWork = work
+            return .schedule(work)
+        }
+        let work: DispatchWorkItem
+        switch first {
+        case .ignore:
+            return
+        case .checkQuietWindow(let active, let currentDev):
+            let stillMatches: Bool
+            if backend.hasInputDevice(currentDev) {
+                let fmt = backend.tapFormat()
+                stillMatches = (currentDev == active.deviceID && fmt.sampleRate == active.sampleRate && fmt.channelCount == active.channels)
+            } else {
+                stillMatches = false
+            }
+            if stillMatches { return }
+            let next: DispatchWorkItem? = state.withLock {
+                guard _wantRunning, !isRebuilding else {
+                    if isRebuilding { pendingConfigChange = true }
+                    return nil
+                }
+                routeChangeWork?.cancel()
+                routeChangeGeneration &+= 1
+                let gen = routeChangeGeneration
+                let w = DispatchWorkItem { [weak self] in
+                    self?.recoverConfiguration(generation: gen, attempt: 0, ifValid: ifValid)
+                }
+                routeChangeWork = w
+                return w
+            }
+            guard let next else { return }
+            work = next
+        case .schedule(let scheduledWork):
+            work = scheduledWork
+        }
+        logger.log(.audio, "audio input configuration changed; debouncing rebuild (\(Int((routeChangeDebounceDelay * 1000).rounded()))ms)")
+        scheduleRecovery(routeChangeDebounceDelay, work)
     }
 
     /// Rebuilds the input capture and converter seamlessly when CoreAudio changes
     /// hardware route or sample rate (e.g. AirPods HFP switch or USB mic hot-plug).
+    /// Performs the initial attempt immediately and schedules bounded exponential
+    /// backoff retries if the hardware is still in a transient transition state.
     public func handleConfigurationChange() {
         handleConfigurationChange(ifValid: { true })
     }
 
-    func handleConfigurationChange(ifValid: () -> Bool) {
-        let report: (handler: ((Error) -> Void)?, error: Error)? = lifecycle.withLock {
+    func handleConfigurationChange(ifValid: @escaping () -> Bool) {
+        let gen: UInt64? = state.withLock {
+            guard _wantRunning else { return nil }
+            routeChangeWork?.cancel()
+            routeChangeWork = nil
+            pendingConfigChange = false
+            routeChangeGeneration &+= 1
+            return routeChangeGeneration
+        }
+        guard let gen else { return }
+        logger.log(.audio, "audio input configuration change rebuild requested")
+        recoverConfiguration(generation: gen, attempt: 0, ifValid: ifValid)
+    }
+
+    private func recoverConfiguration(generation: UInt64, attempt: Int, ifValid: @escaping () -> Bool) {
+        var shouldTriggerFollowUp = false
+        let terminalReport: (handler: ((Error) -> Void)?, error: Error)? = lifecycle.withLock {
             guard ifValid() else { return nil }
-            let previous = state.withLock { () -> MicRecording? in
-                defer { recording = nil }
-                return recording
+            let (shouldRun, previous, devID, levelCb, chunkCb, boundFailure): (Bool, MicRecording?, UInt32?, ((Double) -> Void)?, ((Data) -> Void)?, ((Error) -> Void)?) = state.withLock {
+                guard _wantRunning, routeChangeGeneration == generation else {
+                    return (false, nil, nil, nil, nil, nil)
+                }
+                isRebuilding = true
+                pendingConfigChange = false
+                let prev = recording
+                recording = nil
+                activeRoute = nil
+                let failureCb = prev?.onFailure ?? activeFailureHandler
+                return (true, prev, _deviceID, _onLevel, _onChunk, failureCb)
             }
-            guard let previous else { return nil }
-            let boundFailure = previous.onFailure
-            previous.cancel()
-            backend.stop()
-            backend.removeTap()
-            func fail(_ error: Error) -> (handler: ((Error) -> Void)?, error: Error) {
-                state.withLock { terminalFailure = error }
+            guard shouldRun else { return nil }
+            defer { state.withLock { isRebuilding = false } }
+
+            if let previous {
+                previous.cancel()
+                backend.stop()
+                backend.removeTap()
+            }
+            func failPermanently(_ error: Error, reason: String) -> (handler: ((Error) -> Void)?, error: Error) {
+                state.withLock {
+                    _wantRunning = false
+                    pendingFailure = nil
+                    terminalFailure = error
+                    routeChangeWork?.cancel()
+                    routeChangeWork = nil
+                    activeFailureHandler = nil
+                }
+                Self.log.error("mic route rebuild failed permanently: \(reason, privacy: .public)")
                 return (boundFailure, error)
             }
+            func retryOrFail(_ error: Error, reason: String) -> (handler: ((Error) -> Void)?, error: Error)? {
+                if scheduleRetryIfAllowed(generation: generation, attempt: attempt, error: error, reason: reason, ifValid: ifValid) {
+                    return nil
+                }
+                return failPermanently(error, reason: reason)
+            }
+
             guard backend.permission == .authorized else {
-                Self.log.error("mic route rebuild aborted: permission=\(self.backend.permission.rawValue)")
-                return fail(StartError.permission)
+                logger.log(.audio, level: .warning, "audio input rebuild aborted: microphone permission not authorized")
+                return failPermanently(StartError.permission, reason: "permission_denied")
             }
-            guard backend.hasInputDevice(deviceID) else {
-                Self.log.error("mic route rebuild aborted: no input device")
-                return fail(StartError.noInputDevice)
+            guard backend.hasInputDevice(devID) else {
+                return retryOrFail(StartError.noInputDevice, reason: "no_input_device")
             }
-            backend.selectDevice(deviceID)
+            backend.selectDevice(devID)
             let format = backend.tapFormat()
             guard format.sampleRate > 0, format.channelCount > 0 else {
                 let err = backend.lastSelectionError ?? StartError.noInputDevice
-                Self.log.error("mic route rebuild aborted: invalid format (\(String(describing: err), privacy: .public))")
-                return fail(err)
+                return retryOrFail(err, reason: "invalid_format(rate=\(Int(format.sampleRate)),ch=\(format.channelCount))")
             }
-            let fresh = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk, onFailure: boundFailure)
+            let fresh = MicRecording(format: format, output: outputQueue, onLevel: levelCb, onChunk: chunkCb, onFailure: boundFailure)
             do {
                 try backend.installTap(format: format) { [weak fresh] in fresh?.receive($0) }
                 try backend.start()
             } catch {
+                fresh.cancel()
+                backend.stop()
                 backend.removeTap()
-                Self.log.error("mic route rebuild failed: \(String(describing: error), privacy: .public)")
-                return fail(error)
+                return retryOrFail(error, reason: "start_error(\(error.localizedDescription))")
             }
-            state.withLock { recording = fresh }
+            let (committed, hadPending, currentDev): (Bool, Bool, UInt32?) = state.withLock {
+                isRebuilding = false
+                guard _wantRunning, routeChangeGeneration == generation else {
+                    pendingConfigChange = false
+                    return (false, false, _deviceID)
+                }
+                recording = fresh
+                pendingFailure = nil
+                activeRoute = (devID, format.sampleRate, format.channelCount)
+                lastRebuildFinishedAt = clockNow()
+                routeChangeWork = nil
+                let pending = pendingConfigChange
+                pendingConfigChange = false
+                return (true, pending, _deviceID)
+            }
+            guard committed else {
+                fresh.cancel()
+                backend.stop()
+                backend.removeTap()
+                return nil
+            }
+            // Start buffered delivery inside `lifecycle` so a concurrent `stop()`
+            // cannot race `fresh.started()` against `MicRecording.finish()`.
             fresh.started()
-            Self.log.info("mic route rebuild succeeded: rate=\(format.sampleRate, format: .fixed(precision: 0)) ch=\(format.channelCount)")
+            logger.log(.audio, "audio input rebuilt after route change attempt=\(attempt) rate=\(Int(format.sampleRate)) ch=\(format.channelCount)")
+            Self.log.info("mic route rebuild succeeded: attempt=\(attempt) rate=\(format.sampleRate, format: .fixed(precision: 0)) ch=\(format.channelCount)")
+            if hadPending {
+                if !backend.hasInputDevice(currentDev) {
+                    shouldTriggerFollowUp = true
+                } else {
+                    let liveFmt = backend.tapFormat()
+                    shouldTriggerFollowUp = (currentDev != devID || liveFmt.sampleRate != format.sampleRate || liveFmt.channelCount != format.channelCount)
+                }
+            }
             return nil
         }
-        if let report {
-            report.handler?(report.error)
+        if let terminalReport {
+            terminalReport.handler?(terminalReport.error)
+        } else if shouldTriggerFollowUp {
+            scheduleConfigurationChange()
         }
+    }
+
+    private func scheduleRetryIfAllowed(
+        generation: UInt64,
+        attempt: Int,
+        error: Error,
+        reason: String,
+        ifValid: @escaping () -> Bool
+    ) -> Bool {
+        let nextAttempt = attempt + 1
+        guard nextAttempt <= maxRouteChangeRetries else {
+            logger.log(.audio, level: .error, "audio input route recovery failed after \(attempt) retries reason=\(reason)")
+            return false
+        }
+        let delay = routeChangeRetryBaseDelay * pow(2.0, Double(attempt))
+        let item: DispatchWorkItem? = state.withLock {
+            guard _wantRunning, routeChangeGeneration == generation else { return nil }
+            pendingFailure = error
+            let work = DispatchWorkItem { [weak self] in
+                self?.recoverConfiguration(generation: generation, attempt: nextAttempt, ifValid: ifValid)
+            }
+            routeChangeWork = work
+            return work
+        }
+        guard let item else { return true }
+        logger.log(.audio, level: .warning, "audio input route recovery retry \(nextAttempt)/\(maxRouteChangeRetries) in \(Int((delay * 1000).rounded()))ms reason=\(reason)")
+        scheduleRecovery(delay, item)
+        return true
     }
 
     func handleRuntimeFailure(_ error: Error, ifValid: () -> Bool = { true }) {
         let boundFailure: ((Error) -> Void)? = lifecycle.withLock {
             guard ifValid() else { return nil }
-            let previous = state.withLock { () -> MicRecording? in
-                defer { recording = nil }
-                return recording
+            let (previous, failureCb): (MicRecording?, ((Error) -> Void)?) = state.withLock {
+                guard recording != nil || _wantRunning else { return (nil, nil) }
+                let prev = recording
+                let cb = prev?.onFailure ?? activeFailureHandler
+                recording = nil
+                _wantRunning = false
+                isRebuilding = false
+                pendingConfigChange = false
+                activeRoute = nil
+                pendingFailure = nil
+                terminalFailure = error
+                activeFailureHandler = nil
+                routeChangeGeneration &+= 1
+                routeChangeWork?.cancel()
+                routeChangeWork = nil
+                return (prev, cb)
             }
-            guard let previous else { return nil }
-            state.withLock { terminalFailure = error }
-            previous.cancel()
+            guard previous != nil || failureCb != nil else { return nil }
+            previous?.cancel()
             backend.stop()
             backend.removeTap()
+            logger.log(.audio, level: .error, "audio input runtime failure: \(String(describing: error))")
             Self.log.error("mic runtime failure: \(String(describing: error), privacy: .public)")
-            return previous.onFailure
+            return failureCb
         }
         boundFailure?(error)
     }
@@ -1400,7 +1664,19 @@ public final class MicStreamer: MicrophoneStreaming {
 
     public func stop() {
         let current: MicRecording? = lifecycle.withLock {
-            let rec = state.withLock {
+            let rec = state.withLock { () -> MicRecording? in
+                if recording == nil, terminalFailure == nil, let pendingFailure {
+                    terminalFailure = pendingFailure
+                }
+                _wantRunning = false
+                isRebuilding = false
+                pendingConfigChange = false
+                pendingFailure = nil
+                activeRoute = nil
+                activeFailureHandler = nil
+                routeChangeGeneration &+= 1
+                routeChangeWork?.cancel()
+                routeChangeWork = nil
                 defer { recording = nil }
                 return recording
             }

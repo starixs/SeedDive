@@ -165,6 +165,14 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # Resource / billing / OOM limits: a cloned repo must not blow up turn
+        # budgets, token budgets, timeouts, capture ring size, fps, or resolution.
+        "max_tokens",
+        "max_turns",
+        "max_seconds",
+        "ring_size",
+        "fps",
+        "max_edge",
     }
 )
 
@@ -511,9 +519,10 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     elif isinstance(current, int):
         expected, ok = "an integer", isinstance(value, int) and not isinstance(value, bool)
     elif isinstance(current, float):
-        expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
+        expected, ok = "a finite number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
             value = float(value)
+            ok = math.isfinite(value)
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):

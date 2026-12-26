@@ -11,10 +11,12 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import ssl
 import time
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
@@ -23,14 +25,23 @@ from websockets.asyncio.client import ClientConnection
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from ... import raixis_auth
-from ...config import ws_proxy
-from ...live.seed_realtime import _Connect as ws_connect
-from ...providers.base import ProviderError
-from ..audio import CHUNK_BYTES, wait_for_qwen_session
-from ..context import ContextManager
-from ..vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_image_cap
-from .base import ModelSessionAdapter, TurnTelemetry
+from freefall import raixis_auth
+from freefall.config import ws_proxy
+from freefall.live.seed_realtime import _Connect as ws_connect
+from freefall.providers._http import (
+    WS_CLOSE_TIMEOUT_S,
+    WS_SEND_TIMEOUT_S,
+    ws_close_bounded,
+    ws_send_bounded,
+)
+from freefall.providers.base import ProviderError
+from freefall.skydive.audio import CHUNK_BYTES, wait_for_qwen_session
+from freefall.skydive.context import ContextManager
+from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_image_cap
+from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
+
+_log = logging.getLogger(__name__)
+MAX_PRESTREAMED_BYTES = 32 * 1024 * 1024  # 32 MiB hard OOM safety cap (~16.6 min @ 16kHz PCM16)
 
 
 hosted_connect = ws_connect
@@ -302,6 +313,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         host: str = "dashscope.aliyuncs.com",
         timeout_s: float = 20.0,
         max_hot_ws_turns: int | None = None,
+        max_prestreamed_bytes: int = MAX_PRESTREAMED_BYTES,
+        send_timeout_s: float = WS_SEND_TIMEOUT_S,
+        close_timeout_s: float = WS_CLOSE_TIMEOUT_S,
     ) -> None:
         self.hosted_session = hosted_session
         self.api_key = api_key.strip()
@@ -309,6 +323,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self.host = host
         self.timeout_s = timeout_s
         self.max_hot_ws_turns = max_hot_ws_turns
+        self.max_prestreamed_bytes = max(CHUNK_BYTES, int(max_prestreamed_bytes))
+        self._send_timeout_s = float(send_timeout_s)
+        self._close_timeout_s = float(close_timeout_s)
         self.name = f"qwen_realtime:{model}"
         super().__init__()
         # Set before open. The callback must hand off raw data without blocking.
@@ -395,6 +412,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 raise
             raise HostedError(hosted_error(exc)) from None
 
+    async def _ws_send(self, ws: ClientConnection | _ObservedSocket, raw: str | bytes) -> None:
+        await ws_send_bounded(ws, raw, timeout_s=self._send_timeout_s)
+
     async def update_system_prompt(self, system_prompt: str) -> None:
         """Refresh instructions on an idle warm socket when session mode/capabilities change."""
         if system_prompt == self._system_prompt:
@@ -403,7 +423,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if self._ws is None or self._prestreamed:
             return
         try:
-            await self._ws.send(
+            await self._ws_send(
+                self._ws,
                 json.dumps(
                     {
                         "type": "session.update",
@@ -414,7 +435,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             "turn_detection": None,
                         },
                     }
-                )
+                ),
             )
             await wait_for_qwen_session(self._ws, "session.updated", 5)
         except Exception:
@@ -480,15 +501,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
         if self.wire_observer is not None:
             self._socket_ordinal += 1
-            self._ws = _ObservedSocket(raw, self._socket_ordinal, self.wire_observer)
+            ws: ClientConnection | _ObservedSocket = _ObservedSocket(raw, self._socket_ordinal, self.wire_observer)
         else:
-            self._ws = raw
+            ws = raw
+        self._ws = ws
         try:
             task = asyncio.current_task()
             if task and task.cancelling():
                 raise asyncio.CancelledError
-            await wait_for_qwen_session(self._ws, "session.created", 10, on_error=check)
-            await self._ws.send(
+            await wait_for_qwen_session(ws, "session.created", 10, on_error=check)
+            await self._ws_send(
+                ws,
                 json.dumps(
                     {
                         "type": "session.update",
@@ -499,11 +522,19 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             "turn_detection": None,
                         },
                     }
-                )
+                ),
             )
-            await wait_for_qwen_session(self._ws, "session.updated", on_error=check)
+            await wait_for_qwen_session(ws, "session.updated", on_error=check)
         except BaseException:
-            await self.retire_socket(abort=True)
+            if self._ws is ws:
+                await self.retire_socket(abort=True)
+            else:
+                transport = getattr(ws, "transport", None)
+                if transport is not None:
+                    with suppress(Exception):
+                        transport.abort()
+                else:
+                    await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
             raise
 
     async def close(self, *, abort: bool = False) -> None:
@@ -537,15 +568,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # waiting for the network, including the audio prefix owned by its socket.
         ws = self.detach_socket(abort=abort, preserve_goal=preserve_goal)
         if ws is not None:
-            transport = getattr(ws, "transport", None)
-            try:
-                await ws.close()
-            except asyncio.CancelledError:
-                if transport is not None:
-                    transport.abort()
-                raise
-            except Exception:
-                pass
+            await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
 
     async def push_live_audio(self, pcm_chunk: bytes) -> bool:
         """Stream 16 kHz mono PCM16 into DashScope in bounded <=200 ms frames.
@@ -563,8 +586,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if self._ws is not ws:
                     return False
                 part = pcm_chunk[off : off + step]
-                await ws.send(
-                    json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(part).decode("ascii")})
+                if len(self._prestreamed) + len(part) > self.max_prestreamed_bytes:
+                    _log.warning(
+                        "qwen_realtime_prestream_limit_exceeded current=%d incoming=%d limit=%d",
+                        len(self._prestreamed),
+                        len(part),
+                        self.max_prestreamed_bytes,
+                    )
+                    raise BufferError("prestreamed audio buffer limit exceeded")
+                await self._ws_send(
+                    ws,
+                    json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(part).decode("ascii")}),
                 )
                 if self._ws is not ws:
                     return False
@@ -578,7 +610,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
     async def clear_live_audio(self) -> None:
         if self._ws is not None:
-            await self._ws.send(json.dumps({"type": "input_audio_buffer.clear"}))
+            await self._ws_send(self._ws, json.dumps({"type": "input_audio_buffer.clear"}))
         self._prestreamed.clear()
 
     async def stream_turn(
@@ -684,7 +716,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         )
         if window_enabled and self._stale_pinned_ids:
             for stale_id in self._stale_pinned_ids:
-                await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
+                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
                 self._ws_pruned_items += 1
             self._stale_pinned_ids.clear()
         if has_audio:
@@ -693,12 +725,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 for turn in self._ws_turn_items:
                     turn.is_voice_source = False
                 if window_enabled and self._goal_item_id:
-                    await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
+                    await self._ws_send(
+                        ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id})
+                    )
                     self._ws_pruned_items += 1
                     self._goal_item_id = None
                 if window_enabled and self._pinned_audio_item_id:
-                    await ws.send(
-                        json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                    await self._ws_send(
+                        ws,
+                        json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id}),
                     )
                     self._ws_pruned_items += 1
                     self._pinned_audio_item_id = None
@@ -714,7 +749,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 for turn in self._ws_turn_items:
                     turn.is_voice_source = False
             if window_enabled and self._pinned_audio_item_id:
-                await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id}))
+                await self._ws_send(
+                    ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                )
                 self._ws_pruned_items += 1
                 self._pinned_audio_item_id = None
 
@@ -738,7 +775,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 for oid in old_turn.item_ids:
                     if keep_audio and oid == old_turn.audio_item_id:
                         continue
-                    await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
+                    await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
 
             goal_source = getattr(getattr(context, "primary_goal", None), "source", "voice")
@@ -752,10 +789,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 and (bool(self._ws_turn_items) or reopened)
             ):
                 if self._goal_item_id:
-                    await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
+                    await self._ws_send(
+                        ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id})
+                    )
                     self._ws_pruned_items += 1
                     self._goal_item_id = None
-                await ws.send(
+                await self._ws_send(
+                    ws,
                     json.dumps(
                         {
                             "type": "conversation.item.create",
@@ -765,7 +805,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                                 "content": [{"type": "input_text", "text": pin_text}],
                             },
                         }
-                    )
+                    ),
                 )
                 self._goal_pinned_text = pin_text
                 pending_pin_create = True
@@ -831,21 +871,22 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if cancel_event is not None and cancel_event.is_set():
                     tel.cancelled = True
                     return
-                await ws.send(
+                await self._ws_send(
+                    ws,
                     json.dumps(
                         {
                             "type": "input_audio_buffer.append",
                             "audio": base64.b64encode(replay_pinned_pcm[off : off + step]).decode("ascii"),
                         }
-                    )
+                    ),
                 )
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
             self._sent_any_audio = True
             replayed_as_goal_item = True
 
         async def _send_image(img: ScaledFrame) -> None:
             safe = ensure_realtime_image_cap(img, REALTIME_MAX_IMAGE_BYTES)
-            await ws.send(json.dumps({"type": "input_image_buffer.append", "image": safe.b64()}))
+            await self._ws_send(ws, json.dumps({"type": "input_image_buffer.append", "image": safe.b64()}))
 
         # DashScope requires at least one input_audio_buffer.append before input_image_buffer.append.
         if has_prestreamed:
@@ -859,7 +900,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if frame is not None:
                 await _send_image(frame)
             if user_text:
-                await ws.send(
+                await self._ws_send(
+                    ws,
                     json.dumps(
                         {
                             "type": "conversation.item.create",
@@ -869,17 +911,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                                 "content": [{"type": "input_text", "text": user_text}],
                             },
                         }
-                    )
+                    ),
                 )
             t0 = time.monotonic()
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-            await ws.send(json.dumps({"type": "response.create"}))
+            await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
+            await self._ws_send(ws, json.dumps({"type": "response.create"}))
         elif has_audio and audio_pcm:
             first_slice = audio_pcm[:CHUNK_BYTES]
-            await ws.send(
+            await self._ws_send(
+                ws,
                 json.dumps(
                     {"type": "input_audio_buffer.append", "audio": base64.b64encode(first_slice).decode("ascii")}
-                )
+                ),
             )
             self._sent_any_audio = True
             if recalled_frame is not None:
@@ -892,16 +935,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if cancel_event is not None and cancel_event.is_set():
                     tel.cancelled = True
                     return
-                await ws.send(
+                await self._ws_send(
+                    ws,
                     json.dumps(
                         {
                             "type": "input_audio_buffer.append",
                             "audio": base64.b64encode(audio_pcm[off : off + step]).decode("ascii"),
                         }
-                    )
+                    ),
                 )
             if user_text:
-                await ws.send(
+                await self._ws_send(
+                    ws,
                     json.dumps(
                         {
                             "type": "conversation.item.create",
@@ -911,20 +956,21 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                                 "content": [{"type": "input_text", "text": user_text}],
                             },
                         }
-                    )
+                    ),
                 )
             t0 = time.monotonic()
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-            await ws.send(json.dumps({"type": "response.create"}))
+            await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
+            await self._ws_send(ws, json.dumps({"type": "response.create"}))
         else:
             # Pure visual + text turn: on reconnect after a pure-audio task, natively replay
             # the pinned voice goal PCM (zero ASR) instead of dummy 40ms silence.
             if replay_pinned_pcm:
                 first_slice = replay_pinned_pcm[:CHUNK_BYTES]
-                await ws.send(
+                await self._ws_send(
+                    ws,
                     json.dumps(
                         {"type": "input_audio_buffer.append", "audio": base64.b64encode(first_slice).decode("ascii")}
-                    )
+                    ),
                 )
                 self._sent_any_audio = True
                 if recalled_frame is not None:
@@ -936,13 +982,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     if cancel_event is not None and cancel_event.is_set():
                         tel.cancelled = True
                         return
-                    await ws.send(
+                    await self._ws_send(
+                        ws,
                         json.dumps(
                             {
                                 "type": "input_audio_buffer.append",
                                 "audio": base64.b64encode(replay_pinned_pcm[off : off + step]).decode("ascii"),
                             }
-                        )
+                        ),
                     )
                 replayed_as_goal_item = True
                 anchor = (
@@ -952,10 +999,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 turn_text = f"{anchor}\n{base_text}"
             else:
                 silence = b"\x00" * (CHUNK_BYTES * 2)
-                await ws.send(
+                await self._ws_send(
+                    ws,
                     json.dumps(
                         {"type": "input_audio_buffer.append", "audio": base64.b64encode(silence).decode("ascii")}
-                    )
+                    ),
                 )
                 self._sent_any_audio = True
                 if recalled_frame is not None:
@@ -963,7 +1011,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if frame is not None:
                     await _send_image(frame)
                 turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
-            await ws.send(
+            await self._ws_send(
+                ws,
                 json.dumps(
                     {
                         "type": "conversation.item.create",
@@ -973,11 +1022,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             "content": [{"type": "input_text", "text": turn_text}],
                         },
                     }
-                )
+                ),
             )
             t0 = time.monotonic()
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-            await ws.send(json.dumps({"type": "response.create"}))
+            await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
+            await self._ws_send(ws, json.dumps({"type": "response.create"}))
 
         first_tok_at: float | None = None
         acc: list[str] = []
@@ -1000,7 +1049,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if cancel_event is not None and cancel_event.is_set():
                 tel.cancelled = True
                 try:
-                    await ws.send(json.dumps({"type": "response.cancel"}))
+                    await self._ws_send(ws, json.dumps({"type": "response.cancel"}))
                 except Exception:
                     pass
                 break

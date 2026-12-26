@@ -97,6 +97,7 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
     @Test func routeChangeWithNoRemainingInputDeviceStopsCleanlyWithoutCrashing() throws {
         let backend = FakeAudioBackend(rate: 48_000)
         let mic = MicStreamer(backend: backend)
+        mic.maxRouteChangeRetries = 0
         var failures: [MicStreamer.StartError] = []
         mic.onFailure = { error in
             if let startError = error as? MicStreamer.StartError {
@@ -117,6 +118,7 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
     @Test func routeChangeRestartFailureNotifiesOwnerAndStopsCleanly() throws {
         let backend = FakeAudioBackend(rate: 48_000)
         let mic = MicStreamer(backend: backend)
+        mic.maxRouteChangeRetries = 0
         var failures: [MicStreamer.StartError] = []
         mic.onFailure = { error in
             if let startError = error as? MicStreamer.StartError {
@@ -136,6 +138,7 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
     @Test func staleRouteChangeAndFailureCallbackNeverHitNextRecording() throws {
         let backend = FakeAudioBackend(rate: 48_000)
         let mic = MicStreamer(backend: backend)
+        mic.maxRouteChangeRetries = 0
         var failureA: [MicStreamer.StartError] = []
         var failureB: [MicStreamer.StartError] = []
 
@@ -357,6 +360,7 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
     @Test func stopWaitsForInFlightFailureTeardownAndExposesTerminalFailure() throws {
         let backend = FakeAudioBackend(rate: 48_000)
         let mic = MicStreamer(backend: backend)
+        mic.maxRouteChangeRetries = 0
         let enteredBackendStop = DispatchSemaphore(value: 0)
         let releaseBackendStop = DispatchSemaphore(value: 0)
         let callbackGate = DispatchSemaphore(value: 0)
