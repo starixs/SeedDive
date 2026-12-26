@@ -325,6 +325,12 @@ public enum BrainLaunch {
         (#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"#, "[redacted]", false),
     ]
 
+    // Cache only immutable rules, never the matched text or caller-supplied secrets.
+    private static let redactions = redactPatterns.map { pattern, replacement, insensitive in
+        let regex = try? NSRegularExpression(pattern: pattern, options: insensitive ? .caseInsensitive : [])
+        return (pattern, replacement, insensitive, regex)
+    }
+
     /// user:password@ in a URL (a proxy URL in a connection error): from the
     /// first "://" to the last "@" of the whitespace-free token, as the
     /// brain does (the password may hold "/" or "@"). The host stays.
@@ -362,8 +368,13 @@ public enum BrainLaunch {
             t = t.replacingOccurrences(of: s, with: "[redacted]")
         }
         t = scrubURLCredentials(t)
-        for (p, r, ci) in redactPatterns {
-            t = t.replacingOccurrences(of: p, with: r, options: ci ? [.regularExpression, .caseInsensitive] : .regularExpression)
+        for (p, r, ci, regex) in redactions {
+            if let regex {
+                let range = NSRange(location: 0, length: t.utf16.count)
+                t = regex.stringByReplacingMatches(in: t, range: range, withTemplate: r)
+            } else {
+                t = t.replacingOccurrences(of: p, with: r, options: ci ? [.regularExpression, .caseInsensitive] : .regularExpression)
+            }
         }
         return t
     }
