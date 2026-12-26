@@ -48,6 +48,60 @@ def test_cruise_jpeg_passes_through_unchanged():
         assert result.jpeg is jpeg and result.jpeg_quality == 0 and result.tiles == 748
 
 
+@pytest.mark.parametrize(
+    "region, scale, previous, inspect",
+    [
+        (None, 2, (1088, 704), (2048, 1330)),
+        (None, 1, (1152, 640), (1920, 1080)),
+        (None, 1, (1088, 672), (2048, 1280)),
+        ([0, 0, 1040, 570], 2, (1152, 640), (2048, 1122)),
+        ([0, 0, 400, 300], 2, (768, 576), (800, 600)),
+        ([0, 0, 400, 300], 2, (800, 600), (800, 600)),
+        ([0, 0, 544, 352], 2, (1088, 704), (1088, 704)),
+        (None, 2, (640, 400), (640, 400)),
+        (None, 1, (800, 600), (800, 600)),
+    ],
+)
+def test_inspect_skips_interleaved_cruise_unless_already_at_source_size(mac, region, scale, previous, inspect):
+    from test_qwen_direct_session import _StubAdapter
+
+    mac.capabilities.add("frame.inspect")
+    if region:
+        mac.capture_mode, mac.target_app = "app", "FixtureApp"
+
+    def push(seq, size):
+        mac.media(packet(seq, size))
+        frame = mac.ring.newest()
+        frame.meta.update(meta_received=True, display=1, scale=scale)
+        if region:
+            frame.meta.update(region=region, windows=1)
+        mac.ring.notify()
+        return frame
+
+    async def reply(raw):
+        msg = json.loads(raw)
+        if msg["type"] == "frame.request":
+            assert msg["data"]["max_edge"] == 2048
+            push(2, previous)
+            if inspect != previous:
+                asyncio.get_running_loop().call_later(0.04, push, 3, inspect)
+
+    async def run():
+        mac.ws.send.side_effect = reply
+        agent = qwen_direct.QwenDirectLiveAgent(mac, adapter=_StubAdapter([]), db_path=":memory:")
+        await agent.start()
+        try:
+            got = await agent._request_inspect_frame(push(1, previous))
+            assert got is not None
+            assert (got.width, got.height) == inspect
+            assert got.seq == (2 if inspect == previous else 3)
+            assert agent._last_hires_status == "ok"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_aligned_cruise_after_inspect_preserves_the_same_surface_only(mac):
     mac.media(packet(1, (2048, 1330)))
     mac.ring.newest().meta.update(meta_received=True, scale=2)
