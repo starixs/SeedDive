@@ -35,6 +35,47 @@ import Testing
         #expect(state.discoveryState(for: "OpenAI").phase == .verified(verdict: .valid, preselected: "gpt-6-luna"))
     }
 
+    @Test func keyStatusDistinguishesSavedFromVerified() async {
+        let state = onboardingState()
+        state.provider = Doubao.name
+        state.model = "ep-manual"
+        state.setCustomBaseURL("https://proxy.invalid/v1", for: Doubao.name)
+        let unchecked = tr("已保存，未验证", "Saved, not verified")
+        let limited = tr("调用受限或额度不足", "Rate or quota limited")
+        let refused = tr("密钥被拒绝", "Key refused")
+        let cases: [(Int?, KeyCheck.Verdict, String)] = [
+            (404, .notVerified, unchecked), (500, .notVerified, unchecked), (nil, .notVerified, unchecked),
+            (402, .limited, limited), (429, .limited, limited),
+            (401, .refused, refused), (403, .refused, refused),
+            (200, .valid, tr("密钥已验证", "Key verified"))
+        ]
+        for (code, expected, label) in cases {
+            var saves = 0
+            state.performHTTPCheck = { _ in .init(status: code) }
+            let (inspection, saved) = await state.verifyAndSaveKey(
+                provider: Doubao.name, keyAccount: Doubao.key, rawKey: "fixture",
+                save: { _ in saves += 1; return true }
+            )
+            let tag = state.discoveryState(for: Doubao.name).savedKeyTag
+            #expect(inspection.verdict == expected)
+            #expect(saved == expected.saves)
+            #expect(saves == (expected.saves ? 1 : 0))
+            #expect(state.model == "ep-manual")
+            #expect(tag.text == label)
+            #expect(tag.symbol == (expected == .valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"))
+        }
+    }
+
+    @Test func savingWithoutCheckingReplacesTheFailedCheck() {
+        let state = onboardingState()
+        state.modelDiscovery[Doubao.name] = ModelDiscoveryState(phase: .failed(.unreachable))
+        #expect(state.discoveryState(for: Doubao.name).savedKeyTag.text == tr("验证未通过", "Check failed"))
+        state.savedKeyWithoutChecking(for: Doubao.name)
+        let tag = state.discoveryState(for: Doubao.name).savedKeyTag
+        #expect(tag.text == tr("已保存，未验证", "Saved, not verified"))
+        #expect(tag.symbol == "exclamationmark.triangle.fill")
+    }
+
     @Test func refusedKeyDoesNotSaveOrReplaceModel() async {
         let state = onboardingState()
         state.provider = "Anthropic"

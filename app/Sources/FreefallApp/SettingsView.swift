@@ -788,21 +788,8 @@ struct SettingsView: View {
                     ProgressView().controlSize(.small)
                     Text(tr("正在检验密钥并获取可用模型…", "Checking key and available models…"))
                         .font(T.callout).foregroundStyle(P.ink2)
-                } else if let discovery, case .verified(let verdict, _) = discovery.phase {
-                    let count = discovery.models.count
-                    let label = count > 0
-                        ? tr("已验证 · \(count) 个可用模型", "Verified · \(count) models")
-                        : tr("密钥已验证", "Key verified")
-                    StatusTag(text: label,
-                              color: verdict == .limited ? P.hold : P.success,
-                              symbol: "checkmark",
-                              pillFill: verdict == .limited ? P.warning : P.positive)
-                } else if let discovery, case .failed(let verdict) = discovery.phase {
-                    StatusTag(text: verdict == .refused ? tr("密钥被拒绝", "Key refused") : tr("验证未通过", "Check failed"),
-                              color: P.danger, symbol: "exclamationmark.triangle.fill", pillFill: P.negative)
                 } else {
-                    StatusTag(text: tr("已存入钥匙串", "Saved in Keychain"),
-                              color: P.success, symbol: "checkmark", pillFill: P.positive)
+                    (discovery ?? ModelDiscoveryState()).savedKeyTag
                 }
                 Spacer()
                 if checkProvider != nil {
@@ -848,18 +835,19 @@ struct SettingsView: View {
         if case .done(let verdict) = keyCheckPhase {
             SeedCard(
                 padding: 12,
-                fill: verdict.saves ? P.positive : P.negative,
-                border: (verdict.saves ? P.success : P.danger).opacity(0.32)
+                fill: verdict.checkFill,
+                border: verdict.checkColor.opacity(0.32)
             ) {
                 HStack(spacing: 12) {
-                    Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    Label(verdict.message, systemImage: verdict.checkSymbol)
                         .font(T.callout.weight(.medium))
-                        .foregroundStyle(verdict.saves ? P.success : P.danger)
+                        .foregroundStyle(verdict.checkColor)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     if verdict == .unreachable && keyDraft.canSave {
                         Button(tr("不验证，直接保存", "Save without checking")) {
                             if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
+                                if let checkProvider { state.savedKeyWithoutChecking(for: checkProvider.name) }
                                 state.keySaved(account: keyAccount)
                                 keyCheckPhase = .done(.notVerified)
                             }

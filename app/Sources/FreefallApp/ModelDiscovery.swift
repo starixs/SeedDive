@@ -9,6 +9,7 @@ struct ModelDiscoveryState: Equatable {
         case idle
         case checking
         case verified(verdict: KeyCheck.Verdict, preselected: String?)
+        case savedUnchecked
         case failed(KeyCheck.Verdict)
         case localReady(preselected: String?)
         case localUnreachable
@@ -18,6 +19,35 @@ struct ModelDiscoveryState: Equatable {
     var models: [DiscoveredModel] = []
 
     var isChecking: Bool { phase == .checking }
+
+    @MainActor var savedKeyTag: StatusTag {
+        let verdict: KeyCheck.Verdict
+        switch phase {
+        case .verified(let result, _), .failed(let result): verdict = result
+        case .savedUnchecked: verdict = .notVerified
+        default:
+            return StatusTag(text: tr("已存入钥匙串", "Saved in Keychain"),
+                             color: P.success, symbol: "checkmark", pillFill: P.positive)
+        }
+        let text: String
+        switch verdict {
+        case .valid:
+            text = models.isEmpty ? tr("密钥已验证", "Key verified")
+                : tr("已验证 · \(models.count) 个模型", "Verified · \(models.count) models")
+        case .limited: text = tr("调用受限或额度不足", "Rate or quota limited")
+        case .notVerified: text = tr("已保存，未验证", "Saved, not verified")
+        case .refused: text = tr("密钥被拒绝", "Key refused")
+        case .unreachable: text = tr("验证未通过", "Check failed")
+        }
+        return StatusTag(text: text, color: verdict.checkColor, symbol: verdict.checkSymbol, pillFill: verdict.checkFill)
+    }
+}
+
+// A key may be saved even when the service could not verify it.
+extension KeyCheck.Verdict {
+    var checkColor: Color { self == .valid ? P.success : saves ? P.hold : P.danger }
+    var checkFill: Color { self == .valid ? P.positive : saves ? P.warning : P.negative }
+    var checkSymbol: String { self == .valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill" }
 }
 
 extension AppState {
@@ -39,6 +69,11 @@ extension AppState {
 
     func discoveryState(for providerName: String) -> ModelDiscoveryState {
         modelDiscovery[providerName] ?? ModelDiscoveryState()
+    }
+
+    func savedKeyWithoutChecking(for providerName: String) {
+        modelDiscoveryGeneration[providerName] = nil
+        modelDiscovery[providerName] = ModelDiscoveryState(phase: .savedUnchecked)
     }
 
     /// Verifies `rawKey` for `providerName`, discovers available models from the same
@@ -227,7 +262,7 @@ extension AppState {
             }
         }
         modelDiscovery[providerName] = ModelDiscoveryState(
-            phase: .verified(verdict: verdict, preselected: applied),
+            phase: verdict == .notVerified ? .savedUnchecked : .verified(verdict: verdict, preselected: applied),
             models: models
         )
         return applied
@@ -454,10 +489,10 @@ struct ModelSelectorControl: View {
                 if let picked = preselected, picked == state.model {
                     text += tr("，已预选 \(picked)", ", preselected \(picked)")
                 }
-                return (text, "checkmark.circle.fill", verdict == .limited ? P.hold : P.success, nil)
+                return (text, verdict.checkSymbol, verdict.checkColor, nil)
             }
             return nil
-        case .failed:
+        case .savedUnchecked, .failed:
             return nil
         case .localReady(let preselected):
             let count = discovery.models.count
