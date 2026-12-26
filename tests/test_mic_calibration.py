@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -126,6 +127,36 @@ def test_rising_onsets_across_windows(mode, start, delay):
     assert last["shadow_only_opens"] == last["calibrated_only_opens"] == 0
 
 
+def assert_private(path, mode):
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == mode
+        return
+    # Windows stat bits report the read-only attribute. Inspect the DACL
+    # instead, including inherited grants on the rotated and replaced files.
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    check = """
+        $ErrorActionPreference = 'Stop'
+        $acl = Get-Acl -LiteralPath $env:TEST_MIC_FILE
+        $sid = [System.Security.Principal.SecurityIdentifier]
+        $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $owner = $acl.GetOwner($sid).Value
+        # Current account, SYSTEM, built-in administrators and OWNER RIGHTS.
+        $private = @($current, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
+        if ($owner -notin $private) { throw 'unexpected file owner' }
+        $grants = @($acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.AccessControlType -eq 'Allow' })
+        if (-not $grants.Count) { throw 'missing access rules' }
+        foreach ($rule in $grants) {
+            if ($rule.IdentityReference.Value -notin $private) { throw 'access granted outside the private profile' }
+        }
+    """
+    subprocess.run(
+        [str(shell), "-NoProfile", "-NonInteractive", "-Command", check],
+        env={**os.environ, "TEST_MIC_FILE": str(path)},
+        check=True,
+        timeout=15,
+    )
+
+
 def test_profile_priority_and_recovery(tmp_path, monkeypatch):
     store = MicProfileStore(tmp_path / "data")
     monkeypatch.setenv("FREEFALL_MIC_UID", "env")
@@ -134,7 +165,8 @@ def test_profile_priority_and_recovery(tmp_path, monkeypatch):
     store.select_mic("second", "USB")
     assert store.get_profile().mic_uid == "second"
     assert store.get_profile("first").sensitivity_mode == "quiet"
-    assert store.path.parent.stat().st_mode & 0o777 == 0o700
+    assert_private(store.path.parent, 0o700)
+    assert_private(store.path, 0o600)
     doc = json.loads(store.path.read_text())
     doc["profiles"]["second"]["sensitivity_mode"] = "not-a-mode"
     store.path.write_text(json.dumps(doc))
@@ -186,7 +218,7 @@ def test_local_vad_and_pair():
 
 
 def test_eval(monkeypatch, tmp_path):
-    path = tmp_path / "audio-eval.jsonl"
+    path = tmp_path / "metrics" / "audio-eval.jsonl"
     secret = "不要把这句话写到评估里"
     log = AudioEvalLog(
         path,
@@ -235,7 +267,8 @@ def test_eval(monkeypatch, tmp_path):
     with path.open("ab") as f:
         f.write((raw.encode() * (2100000 // len(raw.encode()) + 1)))
     log.write("window", rows[0])
-    assert 1000000 < path.stat().st_size < 1200000 and path.stat().st_mode & 0o777 == 0o600
+    assert 1000000 < path.stat().st_size < 1200000
+    assert_private(path, 0o600)
     assert all(json.loads(x)["kind"] for x in path.read_text().splitlines())
 
 
@@ -271,7 +304,7 @@ def test_cli(monkeypatch, tmp_path, capsys):
     assert run("status")["sensitivity_mode"] == "quiet"
     assert not run("delete", "--mic-uid", "usb")["calibrated"]
     assert run("report", "--days", "1", "--json") == []
-    assert (tmp_path / "data/mic-profiles.json").stat().st_mode & 0o777 == 0o600
+    assert_private(tmp_path / "data/mic-profiles.json", 0o600)
 
 
 def test_session(monkeypatch, tmp_path):

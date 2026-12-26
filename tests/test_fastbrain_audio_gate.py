@@ -40,6 +40,15 @@ def test_overflow_and_discontinuity():
     assert g.state == "closed"
 
 
+def test_24khz_backlog_accepts_25_packets_and_rejects_the_next():
+    g = gate()
+    packet = bytes(960)
+    assert not any(event.kind == "overflow" for event in g.feed_packet(packet, pending_bytes=24 * len(packet)))
+    events = g.feed_packet(packet, pending_bytes=25 * len(packet))
+    assert [event.kind for event in events] == ["overflow"]
+    assert g.state == "closed"
+
+
 def test_exact_intervals_and_tail():
     g = gate()
     packets = [struct.pack("<320h", *([i] * 320)) for i in range(15)] + [tone(1200)] * 7
