@@ -47,6 +47,7 @@ class _WsTurn:
     live_context_key: str | None = None
     is_voice_source: bool = False
     audio_item_id: str = ""
+    preserve_audio_order: bool = False
 
 
 def _snapshot_memory_key(snapshot: str) -> str:
@@ -688,10 +689,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 or hydrated_recover
             )
         )
+        deleting: set[str] = set()
         if window_enabled and self._stale_pinned_ids:
             for stale_id in self._stale_pinned_ids:
                 await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
                 self._ws_pruned_items += 1
+                deleting.add(stale_id)
             self._stale_pinned_ids.clear()
         if has_audio:
             if not getattr(context, "steering", False):
@@ -701,13 +704,21 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if window_enabled and self._goal_item_id:
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
                     self._ws_pruned_items += 1
+                    deleting.add(self._goal_item_id)
                     self._goal_item_id = None
                 if window_enabled and self._pinned_audio_item_id:
                     await ws.send(
                         json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
                     )
                     self._ws_pruned_items += 1
+                    deleting.add(self._pinned_audio_item_id)
                     self._pinned_audio_item_id = None
+            elif self.prune_high_water:
+                # Keep the original item before a spoken correction. Moving it
+                # would reorder the utterances or clear the new audio prefix.
+                for turn in self._ws_turn_items:
+                    if turn.is_voice_source and turn.audio_item_id:
+                        turn.preserve_audio_order = True
         elif reopened and not self._active_voice_goal and (hydrated_recover or same_context):
             recovered_goal = getattr(context, "active_primary_goal_text", "")
             if recovered_goal:
@@ -722,6 +733,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if window_enabled and self._pinned_audio_item_id:
                 await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id}))
                 self._ws_pruned_items += 1
+                deleting.add(self._pinned_audio_item_id)
                 self._pinned_audio_item_id = None
 
         sent_snapshot_key = ""
@@ -746,7 +758,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 # DashScope binds the image to the committed audio. Move a complete
                 # goal onto the current frame at eviction; never replace a longer
                 # recording with the bounded recovery prefix.
-                if voice_source and self.prune_high_water and 0 < len(self._pinned_voice_pcm) < _MAX_GOAL_PCM:
+                if (
+                    voice_source
+                    and self.prune_high_water
+                    and not old_turn.preserve_audio_order
+                    and 0 < len(self._pinned_voice_pcm) < _MAX_GOAL_PCM
+                ):
                     refresh_audio = True
                 elif voice_source and old_turn.audio_item_id:
                     self._pinned_audio_item_id = old_turn.audio_item_id
@@ -757,6 +774,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         continue
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
+                    deleting.add(oid)
 
             goal_source = getattr(getattr(context, "primary_goal", None), "source", "voice")
             pin_prefix = "[Active text goal]:" if goal_source == "text" else "[Active voice goal]:"
@@ -771,6 +789,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if self._goal_item_id:
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
                     self._ws_pruned_items += 1
+                    deleting.add(self._goal_item_id)
                     self._goal_item_id = None
                 await ws.send(
                     json.dumps(
@@ -1144,10 +1163,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 raw_err = ev.get("error")
                 if self.hosted_session is not None:
                     _check_error(raw_err, "turn")
-                err_probe = str(raw_err or "realtime_error")
-                # Ignore benign delete-not-found races during pruning.
-                if "delete" in err_probe.lower() or "item_id" in err_probe.lower():
-                    continue
+                # A failed eviction leaves the peer's history different from ours.
+                # Only an already absent item from this turn is safe to ignore.
+                if isinstance(raw_err, dict) and raw_err.get("code") == "item_not_found":
+                    missing = raw_err.get("item_id")
+                    if isinstance(missing, str) and missing in deleting:
+                        deleting.remove(missing)
+                        continue
                 tel.error = _extract_error_code(raw_err)
                 break
 
