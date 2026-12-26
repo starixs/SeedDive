@@ -9,7 +9,6 @@ from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 from freefall import raixis_auth as auth
-from freefall.live import qwen_duplex
 from freefall.live.base import resample_pcm16
 from freefall.live.qwen_direct import _PendingConfirm
 from freefall.skydive.adapters import qwen_realtime as wire
@@ -398,28 +397,55 @@ def test_discarded_confirmation_does_not_block_next_command(monkeypatch, reply):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("frames, busy", [(10, True), (40, False)])
-def test_collecting_probe_wait_is_bounded_by_stop_eligibility(monkeypatch, frames, busy):
+def test_short_and_fast_stop_eligibility_belong_to_the_current_utterance():
+    lock = make_lock(lambda _: OWNER)
+    lock.begin_utterance(2, "current")
+    assert lock.too_short(2, "current")
+    assert lock.can_fast_stop(2, "current", duration_s=0.2)
+    for stale in [(1, "current"), (2, "previous")]:
+        assert not lock.too_short(*stale)
+        assert not lock.can_fast_stop(*stale, duration_s=0.2)
+
+
+@pytest.mark.parametrize("frames, delayed", [(10, False), (10, True), (40, False)])
+def test_collecting_probe_wait_is_bounded_by_stop_eligibility(monkeypatch, frames, delayed):
     async def run():
+        started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class Recognizer:
+            async def transcribe(self, pcm, rate):
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                return "停"
+
         lock = make_lock(lambda _: OWNER)
         peer = _Peer([_Turn("done ok")])
-        async with live(monkeypatch, [peer], lock) as (agent, _, mic, dial):
-            agent._busy = busy
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, dial):
+            agent.duplex.recognizer = Recognizer()
+            agent._busy = frames == 10
             await mic.feed(frames)
-            candidate = agent.duplex.current
-            candidate.probe = asyncio.create_task(asyncio.Event().wait())
-
-            wait = AsyncMock(return_value=None)
-            monkeypatch.setattr(qwen_duplex, "_await_probe_bounded", wait)
+            await mic.feed(10, SILENCE)  # A natural 200 ms pause starts the local probe.
+            await asyncio.wait_for(started.wait(), 2)
             agent.flush_audio()
+            loop = asyncio.get_running_loop()
+            if delayed:
+                # A short interruption gets the fast-stop window, never the 600 ms arbitration wait.
+                loop.call_later(0.3, release.set)
+            else:
+                # Only the short interruption should accept a next-tick stop.
+                loop.call_soon(release.set)
             await agent.duplex.events.join()
-            if busy:
-                wait.assert_awaited_once_with(candidate.probe, qwen_duplex.IDLE_PROBE_WAIT_S)
-                assert lock.state.reason == "too_short"
+            if frames == 10:
+                assert cancelled.is_set() == delayed
+                assert lock.state.reason == ("too_short" if delayed else "local_stop")
                 dial.assert_not_called()
             else:
-                wait.assert_not_awaited()
-                assert lock.state.verified
+                assert cancelled.is_set() and lock.state.verified
                 await until(lambda: agent.turn and agent.turn.done())
+                assert client.answers == ["ok"]
 
     asyncio.run(run())

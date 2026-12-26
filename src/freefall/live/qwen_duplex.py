@@ -201,6 +201,9 @@ class QwenDuplex:
         wire = self.agent._frame_wire_ts(f, f.t)
         return wire if wire is not None else max(0.0, float(f.t))
 
+    def _has_local_recognizer(self) -> bool:
+        return self.recognizer is not None or self.has_bundled_speech()
+
     def has_bundled_speech(self):
         try:
             return local_speech.is_bundled(local_speech.BUNDLED_DEFAULT)
@@ -279,8 +282,7 @@ class QwenDuplex:
                     a._speech_ready.clear()
                     if (
                         self.speaker.state.status == "disabled"
-                        and self.recognizer is None
-                        and not self.has_bundled_speech()
+                        and not self._has_local_recognizer()
                         and not a._authority_block_reason(speech.authority)
                     ):
                         # No local verdict can arrive. Keep recording for upstream
@@ -671,7 +673,7 @@ class QwenDuplex:
             return verification
         for action in actions:
             if action.kind == "probe_asr":
-                if self.recognizer is not None or self.has_bundled_speech():
+                if self._has_local_recognizer():
                     c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
                 else:
                     self.put("probe", (c, action.utterance_id, None))
@@ -745,15 +747,15 @@ class QwenDuplex:
             a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
         )
         duration_s = c.eou.voiced_ms / 1000
-        arbitrate = not self.speaker.too_short and (c.busy or self.rebind or paused_resume_eligible)
-        check_stop = self.speaker.can_fast_stop(duration_s)
+        arbitrate = not self.speaker.too_short(*c.key) and (c.busy or self.rebind or paused_resume_eligible)
+        check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
         wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
         if c.probe:
             if c.probe.done() or arbitrate or check_stop or self.speaker.state.status != "collecting":
                 c.transcript = await _await_probe_bounded(c.probe, wait_s)
             else:
                 c.probe.cancel()
-        elif (arbitrate or check_stop) and (self.recognizer is not None or self.has_bundled_speech()):
+        elif (arbitrate or check_stop) and self._has_local_recognizer():
             try:
                 async with asyncio.timeout(wait_s):
                     c.transcript = await self.transcribe(pcm)
