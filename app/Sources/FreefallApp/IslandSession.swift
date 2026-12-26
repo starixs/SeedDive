@@ -395,8 +395,12 @@ final class IslandSession: ObservableObject {
         refresh()
     }
 
+    var canRunStarter: Bool {
+        showsStarterRow && state.pendingDecision == nil && state.draft.isEmpty
+    }
+
     func runStarter(_ prompt: String) {
-        guard state.pendingDecision == nil else { return }
+        guard canRunStarter else { return }
         state.draft = prompt
         submit()
     }

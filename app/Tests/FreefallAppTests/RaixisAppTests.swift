@@ -672,6 +672,34 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
 }
 
 @MainActor
+@Test func expiredFirstRequestDoesNotConsumeActivationReport() {
+    let suite = "com.starixs.StarDive.raixis-funnel-queued"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.onboarded = true
+    state.quietSessions = true
+    state.status = .connecting
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
+    state.recordReadiness = { _ in }
+    state.raixisStatus = .signedIn(.init(email: "test@example.com", displayName: "Sample", credits: 30))
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    var calls: [[String]] = []
+    state.runRaixisCLI = { args, _, done in
+        calls.append(args)
+        done(0, Data(), Data(), false)
+        return {}
+    }
+    state.draft = "Pending"
+    state.ask(state.draft)
+    #expect(state.pendingText.count == 1)
+    state.expirePending(state.pendingTicket)
+    #expect(state.pendingText.isEmpty && state.draft == "Pending")
+    #expect(calls.isEmpty)
+    state.reportActivationFunnel("first_command_sent", mode: state.mode.rawValue)
+    #expect(calls == [["funnel", "first_command_sent", "--mode", state.mode.rawValue, "--json"]])
+}
+
+@MainActor
 @Test func activationFunnelDeduplicatesPerAccountAndRetriesAfterFailure() {
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-funnel")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-funnel") }
@@ -779,6 +807,14 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     island.send(.edit)
     #expect(island.phase == .typing)
     #expect(island.showsStarterRow)
+    #expect(island.canRunStarter)
+    state.draft = "Unsent draft"
+    #expect(!island.canRunStarter)
+    island.runStarter("Sample suggestion")
+    #expect(state.draft == "Unsent draft")
+    #expect(cliCalls.isEmpty)
+    state.draft = ""
+    #expect(island.canRunStarter)
     let expandedSize = island.size
     #expect(expandedSize.width >= 468)
     #expect(expandedSize.height >= IslandPhase.listening.size.height + 38)
