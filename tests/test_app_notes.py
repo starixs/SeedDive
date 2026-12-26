@@ -336,11 +336,11 @@ def test_a_working_folder_config_cannot_turn_notes_back_on(tmp_path, monkeypatch
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     local = tmp_path / "stardive.toml"
-    local.write_text("app_notes = true\nmax_turns = 3\njpeg_quality = 65\n", encoding="utf-8")
+    local.write_text("app_notes = true\nmax_turns = 3\njpeg_quality = 67\n", encoding="utf-8")
     cfg = config.load_config()
-    # Only trusted settings may change notes or the task budget.
-    assert cfg.app_notes is False and cfg.max_turns == 7
-    assert cfg.jpeg_quality == 65
+    # Prove the local file was read while both protected settings were ignored.
+    assert cfg.jpeg_quality == 67
+    assert cfg.max_turns == 7 and cfg.app_notes is False
     warning = capsys.readouterr().err
     assert "ignoring app_notes" in warning and "max_turns" in warning
     # An explicit --config path keeps full trust.

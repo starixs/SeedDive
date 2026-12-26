@@ -962,7 +962,12 @@ def test_completed_short_command_not_cancelled_by_short_noise_during_final_verif
                 await asyncio.sleep(0)
 
             # First command's inference finishes -> must NOT be cancelled by the 100ms noise
+            assert lock.state.status == "verifying" and first.permit is None
             release.set()
+            # The five noise packets arrived during verification. Drain that
+            # handoff before advancing the simulated mic by another 600 ms.
+            await agent.duplex.events.join()
+            assert first.permit is not None
             await mic.feed(30, SILENCE)
             await until(lambda: agent.turn and agent.turn.done())
             await agent.duplex.events.join()

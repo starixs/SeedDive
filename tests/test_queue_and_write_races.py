@@ -321,10 +321,14 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
         def __init__(self, name: str):
             self.name = name
             self.closed = False
+            self.closing = asyncio.Event()
+            self.finish = asyncio.Event()
             self.transport = None
 
         async def close(self):
-            await asyncio.sleep(0.02)
+            self.closing.set()
+            if self.name == "old":
+                await self.finish.wait()
             self.closed = True
 
     async def run():
@@ -360,15 +364,19 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
             assert active is not None and not active.done()
             s.set_memory("")
             assert active.cancelling() and adapter._ws is None
-            closing = agent._revoke_close_task
-            assert closing is not None
             # Immediately attach a brand-new WS as if a fresh turn opened one.
             new_ws = FakeWS("new")
             adapter._ws = new_ws
-            # Wait for both real tasks. asyncio.wait never cancels them on timeout.
-            _, pending = await asyncio.wait((active, closing), timeout=2.0)
-            assert not pending
-            assert adapter._ws is new_ws
+            async with asyncio.timeout(0.06):
+                await old_ws.closing.wait()
+                assert not old_ws.closed and adapter._ws is new_ws
+                old_ws.finish.set()
+                assert agent._revoke_close_task is not None
+                await agent._revoke_close_task
+                # Waiting must not itself cancel a still-active turn.
+                await asyncio.wait((active,))
+
+            assert active.done() and adapter._ws is new_ws
             assert old_ws.closed is True
             assert new_ws.closed is False, "stale revoke close task must not close replacement socket"
             assert agent._active_turn is None or agent._active_turn.done()
@@ -378,6 +386,43 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
                 if m["type"] in ("say", "live.transcript") and "操作中断" in m["data"].get("text", "")
             ]
             assert err_replies == []
+        finally:
+            old_ws.finish.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_revoked_socket_that_never_closes_cannot_strand_shutdown():
+    async def run():
+        session = Session(Config(stt="none", provider="fake:scripted", decider="local"))
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4, close_timeout_s=0.01)
+        agent = QwenDirectLiveAgent(session, adapter=adapter, db_path=":memory:", idle_disconnect_s=None)
+        events = []
+
+        async def blocked():
+            events.append("closing")
+            try:
+                await asyncio.Future()
+            finally:
+                events.append("drained")
+
+        async def replaced():
+            events.append("replacement closed")
+
+        # With a transport the adapter can abort immediately. Exercise the
+        # fallback case in which only the asynchronous close is available.
+        adapter._ws = SimpleNamespace(close=blocked, transport=None)
+        agent.revoke_memory()
+        closing = agent._revoke_close_task
+        assert closing is not None
+        replacement = SimpleNamespace(close=replaced, transport=None)
+        adapter._ws = replacement
+        try:
+            async with asyncio.timeout(0.5):
+                await closing
+            assert events == ["closing", "drained"]
+            assert adapter._ws is replacement and "replacement closed" not in events
         finally:
             await agent.close()
 

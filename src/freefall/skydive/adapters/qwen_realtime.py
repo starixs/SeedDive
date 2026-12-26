@@ -563,12 +563,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 return None
         return ws
 
+    async def close_detached_socket(self, ws) -> None:
+        """Finish only the detached connection, with the normal close budget."""
+        await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
+
     async def _retire_socket(self, *, abort: bool = False, preserve_goal: bool = False) -> None:
         # A second takeover can cancel close itself. Retire this session before
         # waiting for the network, including the audio prefix owned by its socket.
         ws = self.detach_socket(abort=abort, preserve_goal=preserve_goal)
         if ws is not None:
-            await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
+            await self.close_detached_socket(ws)
 
     async def push_live_audio(self, pcm_chunk: bytes) -> bool:
         """Stream 16 kHz mono PCM16 into DashScope in bounded <=200 ms frames.

@@ -72,6 +72,7 @@ def test_the_windows_prefilters_never_skip_a_match():
     skipped = []
     for case in fixture()["texts"]:
         for t in g.windows_deny_texts(case[0]):
+            assert g._has_windows_command_word(t) == bool(g.WIN_COMMAND_WORD.search(t))
             if g.WINDOWS_DENY_COMMAND.search(t) and not g.WIN_COMMAND_WORD.search(t):
                 skipped.append(("command", t))
             if g.WINDOWS_DENY_LAUNCH.search(t) and not (g.WIN_SHELL_WORD.search(t) and g.WIN_COMMAND_WORD.search(t)):

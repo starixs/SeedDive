@@ -510,13 +510,61 @@ def test_text_once_without_microphone(monkeypatch):
     asyncio.run(run())
 
 
+def test_speech_continues_while_speaker_verification_is_in_flight(monkeypatch):
+    import threading
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def verify(samples):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            return OWNER
+
+        peer = _Peer([_Turn("done ok")])
+        lock = make_lock(verify, upload_policy="strict_zero_upload")
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, dial):
+            first = asyncio.create_task(mic.feed(50))
+            extra = [tone(2000 + i * 50) for i in range(20)]
+            try:
+                async with asyncio.timeout(2):
+                    await entered.wait()
+                # Keep 400 ms of distinct speech queued behind a blocked
+                # verification. The true 500 ms overflow guard stays enabled.
+                for packet in extra:
+                    mic.now += 0.02
+                    agent.feed_audio_packet(packet, round(mic.now * 50), mic.now)
+                    await asyncio.sleep(0)
+                assert lock.state.status == "verifying"
+                assert not uploaded(peer) and not dial.called
+            finally:
+                release.set()
+                await first
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            await until(lambda: agent.turn and agent.turn.done())
+            expected = resample_pcm16(VOICE, 24000, 16000) * 50
+            expected += b"".join(resample_pcm16(packet, 24000, 16000) for packet in extra)
+            assert uploaded(peer) == expected
+            assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 1
+            assert dial.call_count == 1 and not client.commands
+
+    asyncio.run(run())
+
+
 def test_verified_long_prompt_survives_pause_and_correction(monkeypatch):
     async def run():
         peer = _Peer([_Turn("ask 继续吗", "第三张照片")])
         lock = make_lock(lambda _: OWNER, upload_policy="strict_zero_upload")
         async with live(monkeypatch, [peer], lock) as (a, client, mic, dial):
             mic.text = "帮我打开第二张，不对"
-            await mic.feed(2250)
+            # The mic advances a virtual clock. Let the verifier finish the
+            # first 1 s window rather than emitting another 44 s while a
+            # real thread is starting. All 2,250 packets still reach the gate.
+            await mic.feed(50)
+            assert lock.state.verified
+            await mic.feed(2200)
             await mic.feed(40, SILENCE)
             assert lock.state.verified and uploaded(peer)
             assert not any(e["type"] == "input_audio_buffer.commit" for e in peer.sent)
