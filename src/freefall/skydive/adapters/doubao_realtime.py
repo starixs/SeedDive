@@ -17,12 +17,19 @@ import time
 from typing import Any, AsyncIterator
 
 import certifi
-from websockets.asyncio.client import ClientConnection, connect as ws_connect
+from websockets.asyncio.client import ClientConnection
 
-from ..audio import CHUNK_BYTES, synthesize_mandarin_pcm
-from ..context import ContextManager
-from ..vision import ScaledFrame
-from .base import ModelSessionAdapter, TurnTelemetry
+from freefall.providers._http import (
+    WS_CLOSE_TIMEOUT_S,
+    WS_SEND_TIMEOUT_S,
+    no_redirect_ws_connect as ws_connect,
+    ws_close_bounded,
+    ws_send_bounded,
+)
+from freefall.skydive.audio import CHUNK_BYTES, synthesize_mandarin_pcm
+from freefall.skydive.context import ContextManager
+from freefall.skydive.vision import ScaledFrame
+from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
 
 _REALTIME_URL = "wss://openspeech.bytedance.com/api/v3/realtime"
 
@@ -107,7 +114,7 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
         }
         try:
             async with asyncio.timeout(8):
-                await self._ws.send(json.dumps(payload))
+                await ws_send_bounded(self._ws, json.dumps(payload), timeout_s=WS_SEND_TIMEOUT_S)
                 while True:
                     ev = json.loads(await self._ws.recv())
                     if ev.get("type") == "session.created":
@@ -128,28 +135,37 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
             transport.abort()
             return
         try:
-            await ws.send(json.dumps({"type": "session.close"}))
+            await ws_send_bounded(ws, json.dumps({"type": "session.close"}), timeout_s=WS_CLOSE_TIMEOUT_S)
         except Exception:
             pass
         finally:
-            try:
-                await ws.close()
-            except Exception:
-                pass
+            await ws_close_bounded(ws, timeout_s=WS_CLOSE_TIMEOUT_S)
 
     async def _stream_audio(self, pcm: bytes, frame: ScaledFrame | None, cancel_event: asyncio.Event | None) -> bool:
         assert self._ws is not None
         if frame is not None:
-            await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+            await ws_send_bounded(
+                self._ws,
+                json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}),
+                timeout_s=WS_SEND_TIMEOUT_S,
+            )
         step = CHUNK_BYTES * 5  # 100ms chunks (3200B @ 16kHz PCM16)
         sent_mid_frame = False
         for off in range(0, len(pcm), step):
             if cancel_event is not None and cancel_event.is_set():
                 return True
             b64 = base64.b64encode(pcm[off : off + step]).decode("ascii")
-            await self._ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": b64}))
+            await ws_send_bounded(
+                self._ws,
+                json.dumps({"type": "input_audio_buffer.append", "audio": b64}),
+                timeout_s=WS_SEND_TIMEOUT_S,
+            )
             if frame is not None and not sent_mid_frame and off >= len(pcm) // 2:
-                await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                await ws_send_bounded(
+                    self._ws,
+                    json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}),
+                    timeout_s=WS_SEND_TIMEOUT_S,
+                )
                 sent_mid_frame = True
             await asyncio.sleep(0.015)
         return False
@@ -199,15 +215,24 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
         recalled = context.latest_recalled_frame()
         if recalled is not None:
             # Keep the live screen last, both for tool receipts and audio turns.
-            await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled.b64()}))
+            await ws_send_bounded(
+                self._ws,
+                json.dumps({"type": "input_image_buffer.append", "image": recalled.b64()}),
+                timeout_s=WS_SEND_TIMEOUT_S,
+            )
         if self._pending_call_id and not audio_pcm:
             # Multi-step continuation via tool result + fresh frame.
             cid = self._pending_call_id
             self._pending_call_id = None
             if frame is not None:
-                await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+                await ws_send_bounded(
+                    self._ws,
+                    json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}),
+                    timeout_s=WS_SEND_TIMEOUT_S,
+                )
             receipt_text = user_text or context.latest_turn_text() or "Action executed; inspect the updated screen."
-            await self._ws.send(
+            await ws_send_bounded(
+                self._ws,
                 json.dumps(
                     {
                         "type": "conversation.item.create",
@@ -220,7 +245,8 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
                             }
                         ],
                     }
-                )
+                ),
+                timeout_s=WS_SEND_TIMEOUT_S,
             )
             t0 = time.monotonic()
         else:
@@ -248,7 +274,11 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
             if cancel_event is not None and cancel_event.is_set():
                 tel.cancelled = True
                 try:
-                    await self._ws.send(json.dumps({"type": "response.cancel"}))
+                    await ws_send_bounded(
+                        self._ws,
+                        json.dumps({"type": "response.cancel"}),
+                        timeout_s=WS_SEND_TIMEOUT_S,
+                    )
                 except Exception:
                     pass
                 break
