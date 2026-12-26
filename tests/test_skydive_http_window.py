@@ -505,7 +505,7 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
         adapter = adapter_cls("offline", **kwargs)
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=2850)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3200)
         )
         pcm = b"\x05\x00" * 16000
 

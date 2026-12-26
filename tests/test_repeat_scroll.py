@@ -38,6 +38,7 @@ def test_again_in_a_live_delegate(planner, tab):
                 await ack(ws, cmd)
                 if line.startswith("scroll"):
                     from test_server import frame
+
                     seq = s.ring.seq + 1
                     await ws.send(frame(seq, color="gray" if seq % 2 else "silver"))
 
@@ -69,7 +70,6 @@ def test_again_in_a_local_mcp_run(planner, tab):
     async def run():
         s = local_session(Config(provider="fake", decider="fake"))
         s.cfg.app_response_timeout_s = 0.01
-        orig_screen_moved = None
         async with asyncio.timeout(10), create_connected_server_and_client_session(build(s)) as mcp:
 
             async def task(text):
@@ -78,6 +78,7 @@ def test_again_in_a_local_mcp_run(planner, tab):
                 task_id = json.loads(started.content[0].text)["task_id"]
                 if text in ("scroll down", "again"):
                     from freefall.types import Frame
+
                     await asyncio.sleep(0.005)
                     s.ring.push(Frame(b"changed-" + str(s.ring.seq + 1).encode(), 64, 40, s.clock.now()))
                 await s.job

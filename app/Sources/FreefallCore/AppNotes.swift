@@ -40,6 +40,12 @@ public enum AppNotes {
     // "--" ends the options: an app name or note that starts with "-" is
     // still read as the app or the note, never as an option.
     public static func addArguments(app: String, note: String) -> [String] { module + ["add", "--", app, note] }
+    public static func updateArguments(app: String, index: Int, note: String) -> [String] {
+        module + ["update", "--", app, String(index), note]
+    }
+    public static func removeLineArguments(app: String, index: Int) -> [String] {
+        module + ["remove-line", "--", app, String(index)]
+    }
     public static func removeArguments(app: String) -> [String] { module + ["remove", "--", app] }
 
     /// The apps Settings offers: the names of the running apps exactly as

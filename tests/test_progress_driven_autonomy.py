@@ -122,7 +122,10 @@ class _SteppingWS:
                 self.commands.append(item["line"])
                 await self.session.receive(
                     json.dumps(
-                        {"type": "computer.command.results", "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True}]}}
+                        {
+                            "type": "computer.command.results",
+                            "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True}]},
+                        }
                     )
                 )
                 self._step += 1
@@ -227,9 +230,7 @@ def test_long_horizon_24_step_research_workflow_completes_with_milestones(monkey
             assert all("最后一步" not in txt for txt in adapter.seen_texts)
             # Soft milestone notice emitted as non-final live.transcript
             milestones = [
-                m["data"]
-                for m in ws.messages
-                if m.get("type") == "live.transcript" and m["data"].get("final") is False
+                m["data"] for m in ws.messages if m.get("type") == "live.transcript" and m["data"].get("final") is False
             ]
             assert len(milestones) >= 1 and "进展同步" in milestones[0]["text"]
             say_msgs = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
@@ -374,7 +375,9 @@ def test_anti_pseudo_progress_slow_cycle_page_revisit_and_observe_separation(mon
     # Return to f0 -> caught as cycle/oscillation immediately (+2.0)!
     v_cyc = p.evaluate_step(verbs=["click"], before_jpeg=f2, after_jpeg=f0, page_key=("Chrome", "SearchHub"))
     assert v_cyc.is_cycle is True and v_cyc.stall_score == pytest.approx(2.0)
-    assert p.evaluate_step(verbs=["click"], before_jpeg=f0, after_jpeg=f3, page_key=("Chrome", "Doc3")).progressed is True
+    assert (
+        p.evaluate_step(verbs=["click"], before_jpeg=f0, after_jpeg=f3, page_key=("Chrome", "Doc3")).progressed is True
+    )
 
     # B. Pure observe steps (`inspect`, `load_history`) do NOT consume action budget,
     #    but >2 consecutive observe steps penalize stall_score!

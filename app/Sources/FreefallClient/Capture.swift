@@ -135,8 +135,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var gate = FrameGate()
     // Point samples are comparable only within the cruise stream. A snapshot
     // can also show a transient popup that disappears back to the cruise baseline.
-    private var lastSurfaceGrid: FrameLumaGrid?
-    private var awaitingCruise = false
+    var lastSurfaceGrid: FrameLumaGrid?
+    var awaitingCruise = false
     let tileDiffer = MetalTileDiffer()
     var pacer = FramePacer(minInterval: 0.25)
     var seq: UInt32 = 0
@@ -1232,14 +1232,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if (inspect || awaitingCruise), let previous = lastSurfaceGrid {
             var transition = FrameGate()
             if previous.width != w || previous.height != h {
-                guard let before = previous.filtered, let filtered = filteredGrid(pb) else { return }
-                transitionGrid = filtered
-                transition.threshold = 16
-                transition.commit(before)
+                if let before = previous.filtered, let filtered = filteredGrid(pb) {
+                    transitionGrid = filtered
+                    transition.threshold = 16
+                    transition.commit(before)
+                    changed = transition.diff(filtered, width: w, height: h)
+                } else {
+                    transitionGrid = filteredGrid(pb)
+                    changed = [0, 0, w, h]
+                }
             } else {
                 transition.commit(previous.samples)
+                changed = transition.diff(grid, width: w, height: h)
             }
-            changed = transition.diff(transitionGrid ?? grid, width: w, height: h)
         }
         if inspect && lastSurfaceGrid == nil {
             changed = [0, 0, w, h]
@@ -1306,11 +1311,22 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// True when normal cruise, Skydive tile-aligned cruise, and inspect snapshots
+    /// can emit different pixel dimensions for `area`.
+    func canChangeScale(for area: DisplayGeometry) -> Bool {
+        let normal = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt,
+                                       scale: area.scale, maxEdge: options.maxEdge)
+        let maxInspect = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt,
+                                           scale: area.scale, maxEdge: max(options.maxEdge, 4096))
+        if normal != maxInspect { return true }
+        let skydive = Mapping.alignedFrameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale)
+        return skydive != normal
+    }
+
     private func emitCommitted(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int],
                                area: DisplayGeometry, captured: Double?, grid: [UInt8],
                                filtered: [UInt8]? = nil, inspect: Bool = false) {
-        // Small surfaces already travel at native resolution in both tiers.
-        let canScale = max(area.widthPt, area.heightPt) * area.scale > Double(options.maxEdge)
+        let canScale = canChangeScale(for: area)
         let filtered = filtered ?? (canScale ? filteredGrid(pb) : nil)
         guard !canScale || filtered != nil else { return }
         let quality = inspect ? max(options.jpegQuality, options.inspectJPEGQuality) : options.jpegQuality
@@ -1330,10 +1346,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func heartbeatIfDue(_ pb: CVPixelBuffer, area: DisplayGeometry, captured: Double? = nil) {
         let currentTime = now()
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let matchingGrid = lastSurfaceGrid.flatMap { $0.width == w && $0.height == h ? $0 : nil }
         if !skydiveSampling {
             guard currentTime - lastSent >= options.heartbeat else { return }
             lastEmitAttempt = currentTime
-            emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: lastSurfaceGrid)
+            emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: matchingGrid)
             return
         }
         if pacer.consumeIdleBoundary(now: currentTime, captured: captured) {
@@ -1343,7 +1360,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
             } else {
                 lastEmitAttempt = currentTime
-                emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: lastSurfaceGrid)
+                emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: matchingGrid)
             }
             return
         }
@@ -1367,7 +1384,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         guard currentTime - lastSent >= options.heartbeat else { return }
         lastEmitAttempt = currentTime
-        emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: lastSurfaceGrid)
+        emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: matchingGrid)
     }
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil,

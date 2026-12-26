@@ -376,7 +376,14 @@ async def test():
     args = bridge.task_args("drive", "Sample", "test", island=True)
     assert args == ["--island-task", "--private", "Sample", "--mode", "drive", "--seconds", "150", "--yes"]
     assert "--private" not in bridge.task_args("drive", None, "test", island=True)
-    for mode, text in (("drive", ""), ("background", "  "), ("guide", "test"), ("dry-run", "test"), ("drive", "bad\nline"), ("background", "x\ty")):
+    for mode, text in (
+        ("drive", ""),
+        ("background", "  "),
+        ("guide", "test"),
+        ("dry-run", "test"),
+        ("drive", "bad\nline"),
+        ("background", "x\ty"),
+    ):
         try:
             bridge.task_args(mode, "Sample", text, island=True)
         except bridge.Failure:

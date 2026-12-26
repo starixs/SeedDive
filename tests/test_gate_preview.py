@@ -45,6 +45,7 @@ async def run_task(mode="drive", approve=True, stop_when=None):
                         await ack(ws, c)
                         if c["line"].startswith("click"):
                             from test_server import frame
+
                             seq = s.ring.seq + 1
                             await ws.send(frame(seq, color="gray"))
                 elif e["type"] == "confirm.request":

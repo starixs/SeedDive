@@ -141,6 +141,11 @@ def test_windows_live_open_and_drive_input_survive_pixel_blink(monkeypatch, line
 
     async def run():
         s = desktop()
+        if line.startswith("open "):
+            s.owner_proof = "verified"
+            s.capabilities.add("input.open_app")
+            if not fg_changes:
+                s.desktop = None
         monkeypatch.setattr(windows_ui, "send", Mock())
         fg_state = [1]
         monkeypatch.setattr(windows_click, "foreground", lambda point=None: fg_state[0])

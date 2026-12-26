@@ -403,6 +403,20 @@ fn unique_lookup(targets: Vec<ResolvedTarget>) -> CatalogLookup {
     }
 }
 
+/// Native foreground open accepts only the installed display label, never
+/// an executable stem, package id, or default-browser alias.
+#[cfg(any(windows, test))]
+pub(crate) fn lookup_display_name(query: &str, catalog: &[CatalogEntry]) -> CatalogLookup {
+    let q = normalize_exact(query);
+    unique_lookup(
+        catalog
+            .iter()
+            .filter(|entry| exact_eq(&entry.display_name, &q))
+            .filter_map(entry_target)
+            .collect(),
+    )
+}
+
 /// Resolve a query against the dynamic `shell:AppsFolder` catalog and system
 /// default browser (`http\UserChoice`), distinguishing `Ambiguous` from `NotFound`
 /// while strictly following Mac `ApplicationNames.swift`:
@@ -532,6 +546,32 @@ mod tests {
                 aumid: Some("Example.SampleNotes_8wekyb3d8bbwe!App".into()),
             },
         ]
+    }
+
+    #[test]
+    fn native_open_requires_one_exact_installed_display_name() {
+        let mut entries = sample_catalog();
+        assert!(matches!(
+            lookup_display_name("样例聊天", &entries),
+            CatalogLookup::Found(ResolvedTarget::Desktop(_))
+        ));
+        assert!(matches!(
+            lookup_display_name("样例记事", &entries),
+            CatalogLookup::Found(ResolvedTarget::Packaged(_))
+        ));
+        for invalid in [
+            "SampleChat",
+            "SampleChat.exe",
+            "browser",
+            "Example.SampleNotes_8wekyb3d8bbwe!App",
+            "样例聊天 --flag",
+            r"C:\Apps\SampleChat\SampleChat.exe",
+            "https://example.org",
+        ] {
+            assert_eq!(lookup_display_name(invalid, &entries), CatalogLookup::NotFound);
+        }
+        entries[1].display_name = "样例聊天".into();
+        assert_eq!(lookup_display_name("样例聊天", &entries), CatalogLookup::Ambiguous);
     }
 
     fn sample_browser() -> DefaultBrowser {

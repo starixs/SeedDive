@@ -49,6 +49,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
+from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.ark import ArkConversation
 from ..live.local_wake import VoiceContext
 from ..live.seed_agent import SeedRealtimeAgent, current_action
@@ -1351,8 +1352,7 @@ class Session:
                             validated_tiles == []
                             and f.meta.get("diff_tile_overflow") is False
                             and not (
-                                f.meta.get("tile_diff_ratio", 0.0) > 0.0
-                                or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
+                                f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
                             )
                         ):
                             # Client explicitly confirmed lossless zero change and adjacent
@@ -1866,14 +1866,7 @@ class Session:
                     )
                     b.hints.append(hint)
                     b.private_hints.append(hint)
-        if (
-            planning
-            and self.desktop
-            and self.owner
-            and self.platform == "windows"
-            and self.mode == "drive"
-            and not self.private_capture
-        ):
+        if planning and windows_desktop_open(self):
             b.hints.append(
                 'To launch or activate an installed Windows app, use open "Exact display name" alone, '
                 "using the app's exact Start menu name in this computer's display language (never translate it: "
@@ -2033,13 +2026,8 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.desktop_memory is not None:
-            try:
-                self.desktop_memory.record(safe_title)
-            except (OSError, ValueError):
-                pass
-            else:
-                self.memory = self.desktop_memory.context()
+        if self.desktop_memory is not None and outcome == "done":
+            self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
         await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
@@ -2056,15 +2044,19 @@ class Session:
         # A newly enabled Windows store can still be empty on the first voice turn.
         return bool(self.memory) or self.desktop_memory is not None
 
+    def _record_desktop_memory(self, title: str) -> None:
+        if self.desktop_memory is None:
+            return
+        try:
+            self.desktop_memory.record(title)
+        except (OSError, ValueError):
+            if self.desktop is not None:
+                self.desktop.send("status", label="本机记忆写入失败")
+        else:
+            self.memory = self.desktop_memory.context()
+
     def mark_user_task(self, task):
         self.user_tasks.add(task.id)
-        if self.desktop_memory is not None:
-            try:
-                self.desktop_memory.record(task.title)
-            except (OSError, ValueError):
-                self.desktop.send("status", label="本机记忆写入失败")
-            else:
-                self.memory = self.desktop_memory.context()
 
     @property
     def history(self):
@@ -2407,10 +2399,11 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A named provider normally forces planning. Only the owner's active
         # gateway turn may take the local app/scroll path after transcription.
+        can_open = windows_desktop_open(self, target_mode)
         local_voice = (
             linked_voice
             and self.owner
-            and self.desktop is not None
+            and (self.desktop is not None or can_open)
             and self.platform == "windows"
             and target_mode == ExecutionMode.DRIVE
             and not self.private_capture
@@ -2436,18 +2429,11 @@ class Session:
                 intent = None
             self.idle()  # another task may have started during the table read
             validate_voice()
-            if intent and local_voice and intent.kind not in ("open", "scroll", "repeat"):
-                intent = None
-            if intent and intent.kind == "open" and self.platform == "windows" and self.desktop:
-                # Leave links, paths, private and background interactions to the
-                # regular planner. Never launch outside the selected desktop.
-                if (
-                    not self.owner
-                    or self.private_capture
-                    or target_mode != ExecutionMode.DRIVE
-                    or any(c in intent.text for c in (":", "/", "\\"))
-                ):
+            if intent and intent.kind == "open" and self.platform == "windows":
+                if not can_open or not windows_app_name(intent.text):
                     intent = None
+            elif intent and local_voice and (self.desktop is None or intent.kind not in ("scroll", "repeat")):
+                intent = None
             # Linux Background acts on elements only, so pointer/key instant
             # lines are always refused there. Let the planner use type #N /
             # press #N instead; `open` keeps its instant path.
@@ -3008,6 +2994,8 @@ class Session:
                     )
             self.remember(t, outcome)
             if self.desktop_memory is not None:
+                if result.status == "done" and t.id in self.user_tasks:
+                    self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -3315,6 +3303,8 @@ class Session:
             outcome = "done" if status == "done" else f"not finished ({status}); {reason}"
             self.remember(t, outcome)
             if self.desktop_memory is not None:
+                if status == "done" and t.id in self.user_tasks:
+                    self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
         self.tasks.done(t.id)
         self.current = None
@@ -3361,16 +3351,27 @@ class Session:
 
     def _make_windows_audio_gate(self, settings):
         """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
-        from ..audio.silero import SileroDetector
-        from ..skydive.audio_gate import AudioGate
+        from freefall.audio.silero import SileroDetector
+        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
+            _log.warning(
+                "session_windows_firered_vad_unavailable session_id=%s mode=%s reason=%s",
+                self.id,
+                getattr(self.mode, "value", self.mode),
+                detector.reason or detector.backend,
+            )
             raise LiveStartError(
                 f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
                 "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
             )
-        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
+        return AudioGate(
+            detector=detector,
+            profile=settings,
+            allow_fallback=False,
+            max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
+        )
 
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
@@ -3384,6 +3385,14 @@ class Session:
                 return
             if self.live is not None:
                 if not getattr(self.live, "audio_paused", False):
+                    await self.emit(
+                        "live.state",
+                        on=True,
+                        provider=getattr(getattr(self.live, "backend", None), "name", None)
+                        or (provider or self.cfg.live_provider),
+                        fps=getattr(getattr(self.live, "backend", None), "max_fps", None),
+                        audio_rate=24000,
+                    )
                     return
                 resuming_paused = True
             else:
@@ -3556,14 +3565,19 @@ class Session:
                     ):
                         from pathlib import Path
 
-                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
-                        from ..live.speaker_lock import SpeakerExecutionLock
+                        from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from freefall.live.speaker_lock import SpeakerExecutionLock
 
                         try:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
                             )
-                        except Exception:
+                        except Exception as exc:
+                            _log.warning(
+                                "session_windows_speaker_init_failed session_id=%s path=skydive exc_type=%s",
+                                self.id,
+                                type(exc).__name__,
+                            )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._skydive_start != opening:
                             return
@@ -3631,14 +3645,23 @@ class Session:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
                             )
-                        except Exception:
+                        except Exception as exc:
+                            _log.warning(
+                                "session_windows_speaker_init_failed session_id=%s path=ark exc_type=%s",
+                                self.id,
+                                type(exc).__name__,
+                            )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if loaded:
-                            from ..audio.speaker_profile import WindowsVoiceFilter
+                            from freefall.audio.speaker_profile import WindowsVoiceFilter
 
                             profile, encoder = loaded
                             agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
-                    if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
+                    if (
+                        cand_vendor == "raixis"
+                        and (self.desktop or (self.owner and resolve_platform(self.platform) == "windows"))
+                        and os.environ.get("STARDIVE_LIVE") == "1"
+                    ):
                         agent.vad.guard_quiet_onsets = True
                         if "STARDIVE_WINDOWS_ASR" in os.environ:
                             from .windows_ui import take_asr

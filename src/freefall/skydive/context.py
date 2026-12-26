@@ -27,7 +27,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -857,20 +857,25 @@ class ColdMemoryStore:
                 except OSError:
                     pass
         self.db = sqlite3.connect(self.path, timeout=15.0 if self.path != ":memory:" else 5.0, check_same_thread=False)
-        if self.path == ":memory:":
-            self.db.execute("PRAGMA auto_vacuum=FULL;")
-            self.db.execute("PRAGMA cache_size=-4096;")
-            self.db.execute("PRAGMA journal_mode=WAL;")
-        else:
-            self.db.execute("PRAGMA busy_timeout=5000;")
-            self.db.execute("PRAGMA synchronous=NORMAL;")
-            cur_mode = self.db.execute("PRAGMA journal_mode;").fetchone()
-            if not cur_mode or str(cur_mode[0]).lower() != "wal":
+        try:
+            if self.path == ":memory:":
+                self.db.execute("PRAGMA auto_vacuum=FULL;")
+                self.db.execute("PRAGMA cache_size=-4096;")
                 self.db.execute("PRAGMA journal_mode=WAL;")
-            self.db.execute("PRAGMA journal_size_limit=16777216;")
+            else:
+                self.db.execute("PRAGMA busy_timeout=5000;")
+                self.db.execute("PRAGMA synchronous=NORMAL;")
+                cur_mode = self.db.execute("PRAGMA journal_mode;").fetchone()
+                if not cur_mode or str(cur_mode[0]).lower() != "wal":
+                    self.db.execute("PRAGMA journal_mode=WAL;")
+                self.db.execute("PRAGMA journal_size_limit=16777216;")
+                self._harden_db_files()
+            self._init_schema()
             self._harden_db_files()
-        self._init_schema()
-        self._harden_db_files()
+        except BaseException:
+            with suppress(Exception):
+                self.db.close()
+            raise
 
     def _harden_db_files(self) -> None:
         """Tighten POSIX file permissions on the SQLite DB and its WAL/SHM sidecars without TOCTOU."""
