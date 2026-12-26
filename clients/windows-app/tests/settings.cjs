@@ -106,6 +106,7 @@ const assets=path.resolve(__dirname,"../ui");
       }
       if(req.op==="funnel")return {ok:true,stage:req.stage};
       if(req.op==="whoami"){
+        if(window.pendingWhoami)await window.pendingWhoami;
         if(window.offline)throw new Error("服务暂不可用");
         return window.account||{signed:true,name:"示例账号",credits:123,debt:0};
       }
@@ -662,6 +663,31 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('[data-provider="ollama"]');
   assert.equal(await page.inputValue("#ollamaModel"),"my-local-vision:latest");
   assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
+  // While the optional account check is pending, switch back to Ark and keep typing without blur.
+  await page.click('[data-provider="ark"]');
+  for(const [field,draft,offline] of [
+    ["#providerBaseUrl","https://new.example.test/ark/v3",false],
+    ["#providerModel","ep-new",true],
+  ]){
+    await page.evaluate(()=>{
+      window.pendingWhoami=new Promise((resolve,reject)=>{
+        window.finishWhoami=offline=>offline?reject(Error("offline")):resolve();
+      });
+    });
+    await page.click('#connectionMode [data-provider="raixis"]');
+    assert.equal(await page.isDisabled("#whoami"),true);
+    await page.click('#connectionMode [data-connection="custom"]');
+    await page.fill(field,draft);
+    await page.evaluate(offline=>{finishWhoami(offline);delete window.pendingWhoami;},offline);
+    await page.waitForFunction(()=>!document.getElementById("whoami").disabled);
+    assert.equal(await page.inputValue(field),draft);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),field.slice(1));
+    await page.press(field,"Tab");
+  }
+  await page.reload();
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.inputValue("#providerBaseUrl"),"https://new.example.test/ark/v3");
+  assert.equal(await page.inputValue("#providerModel"),"ep-new");
   await page.click('#connectionMode [data-provider="raixis"]');
   assert.equal(await page.isVisible("#raixisPanel"),true);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),true);
