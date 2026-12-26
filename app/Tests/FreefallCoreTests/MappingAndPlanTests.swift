@@ -12,6 +12,30 @@ import Testing
         #expect(w2 == 800 && h2 == 600)
     }
 
+    @Test func cruiseSizeMatchesPythonTileGrid() {
+        for (width, height, scale, w, h) in [
+            (1512, 982, 2, 1088, 704), (1920, 1080, 1, 1152, 640),
+            (2560, 1440, 2, 1152, 640), (1440, 900, 2, 1088, 672),
+            (800, 600, 1, 768, 576), (80, 60, 2, 256, 192),
+        ] {
+            let size = Mapping.alignedFrameSize(widthPt: Double(width), heightPt: Double(height), scale: Double(scale))
+            #expect(size == (w, h))
+        }
+    }
+
+    @Test func inspectRoundingDoesNotSetTheCruiseGrid() {
+        let cases: [(Double, Double, Double, (Int, Int), (Int, Int))] = [
+            (1040, 570, 2, (2048, 1122), (1152, 640)),
+            (992, 1170, 2, (1736, 2048), (800, 928)),
+            (2064, 444, 1, (2048, 441), (1824, 384)),
+            (321, 303, 1.5, (482, 455), (576, 544)),
+        ]
+        for (width, height, scale, inspect, cruise) in cases {
+            #expect(Mapping.frameSize(widthPt: width, heightPt: height, scale: scale, maxEdge: 2048) == inspect)
+            #expect(Mapping.alignedFrameSize(widthPt: width, heightPt: height, scale: scale) == cruise)
+        }
+    }
+
     @Test func toGlobalAndBack() {
         let m = Mapping(shotW: 1280, shotH: 831, display: main)
         let p = m.toGlobal(640, 415)

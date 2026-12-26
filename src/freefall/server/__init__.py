@@ -577,7 +577,9 @@ def _cleanup_stale_unix_socket(path: Path) -> None:
 async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None = None):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port) if port else None
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()) as listener:
+    async with listen(
+        hub.websocket, host, port, max_size=8 << 20, compression=None, origins=[None], logger=ws_logger()
+    ) as listener:
         if not listener.sockets:
             raise OSError(errno.EADDRNOTAVAIL, "no listening socket")
         if path is None:
