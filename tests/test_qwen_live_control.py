@@ -147,6 +147,136 @@ def test_live_owns_and_closes_one_history_connection(monkeypatch):
         opened[0].execute("SELECT 1")
 
 
+def test_cancel_before_first_text_turn_shares_one_nonblocking_disk_close(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    async def run():
+        s = Client("success").session
+        agent = s._qwen_text_agent = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), db_path=":memory:")
+        original = agent.context.store
+        loop = asyncio.get_running_loop()
+        owner = threading.get_ident()
+        entered, release = asyncio.Event(), threading.Event()
+        calls, closing = [], []
+
+        def close_disk():
+            calls.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            if calls[-1] != owner:
+                assert release.wait(5)
+
+        monkeypatch.setattr(agent.context, "store", SimpleNamespace(path="synthetic.db", close=close_disk))
+        try:
+            job = s.job = asyncio.create_task(agent.run_text_once("synthetic"))
+            await s.stop(False)
+            assert job.cancelled() and agent._write_worker is None
+            closing.append(asyncio.create_task(s._close_qwen_text_agent()))
+            await asyncio.wait_for(entered.wait(), 5)
+            assert calls[0] != owner
+            closing.append(asyncio.create_task(agent.close()))
+            await asyncio.sleep(0)
+            for _ in range(2):
+                closing[0].cancel()
+                await asyncio.sleep(0)
+                assert not any(task.done() for task in closing)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await closing[0]
+            await closing[1]
+            assert len(calls) == 1 and agent.context.writes.empty()
+        finally:
+            release.set()
+            await asyncio.gather(*closing, return_exceptions=True)
+            await s.close()
+            original.close()
+
+    asyncio.run(run())
+
+
+def test_unstarted_disk_close_failure_still_releases_the_adapter(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    async def run():
+        s = Client("success").session
+        adapter = _StubAdapter([])
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        original = agent.context.store
+        failed = Mock(side_effect=OSError("synthetic close failure"))
+        monkeypatch.setattr(agent.context, "store", SimpleNamespace(path="synthetic.db", close=failed))
+        monkeypatch.setattr(adapter, "close", AsyncMock())
+        try:
+            with pytest.raises(OSError, match="synthetic close failure"):
+                await agent.close()
+            failed.assert_called_once()
+            adapter.close.assert_awaited_once()
+        finally:
+            await s.close()
+            original.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_retired_writer_reports_only_the_error_type_once_and_preserves_close(monkeypatch, typed, cancel):
+    from unittest.mock import AsyncMock, Mock
+
+    from freefall.live import qwen_direct
+
+    async def run():
+        session = Client("success").session
+        agent = QwenDirectLiveAgent(session, adapter=_StubAdapter([]), db_path=":memory:")
+        entered, release = asyncio.Event(), asyncio.Event()
+        failure = OSError("synthetic history detail /fixture/store")
+        warning = Mock()
+
+        async def finish():
+            entered.set()
+            await release.wait()
+            raise failure
+
+        monkeypatch.setattr(qwen_direct, "proxy_passwords", lambda: ())
+        monkeypatch.setattr(agent.context, "close_after_writes", finish)
+        monkeypatch.setattr(agent, "_try_live_strategy", AsyncMock(return_value=True))
+        if typed:
+            await agent.run_text_once("synthetic")
+        else:
+            await agent.start()
+        writer = agent._write_worker
+        assert writer is not None
+        monkeypatch.setattr(qwen_direct._log, "warning", warning)
+        try:
+            await agent.stop_stream(session._live_writes)
+            await agent.stop_stream(session._live_writes)
+            await asyncio.wait_for(entered.wait(), 5)
+            assert writer in session._live_writes and not writer.done()
+            if cancel:
+                writer.cancel()
+            release.set()
+            await asyncio.wait([writer])  # Let the callbacks run without retrieving the exception.
+            assert not session._live_writes
+            if cancel:
+                warning.assert_not_called()
+                with pytest.raises(asyncio.CancelledError):
+                    await agent.close()
+            else:
+                warning.assert_called_once_with("qwen_direct_writer_failed exc_type=%s", "OSError")
+                with pytest.raises(OSError) as observed:
+                    await agent.close()
+                assert observed.value is failure
+        finally:
+            release.set()
+            if not writer.done():
+                writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+            await session.close()
+            agent.context.store.close()
+
+    asyncio.run(run())
+
+
 def test_stop_acknowledges_before_locked_history_and_disconnect_drains(tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing
