@@ -418,7 +418,7 @@ extension SettingsView {
                 state.clearMemory()
                 memoryContents = state.memory.load()
                 memoryDraftError = nil
-            }.disabled(memoryContents.isEmpty)
+            }.disabled(memoryContents.isEmpty && !state.companion.memoryEnabled)
         }.onAppear { if !preview { memoryContents = state.memory.load() } }
     }
 

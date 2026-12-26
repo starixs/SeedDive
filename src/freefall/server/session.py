@@ -555,6 +555,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self._client_memory_enabled: bool | None = None
         self.desktop_memory = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
@@ -1407,7 +1408,13 @@ class Session:
                     raise ValueError("routines unavailable")
                 self.routines = routines.catalog(d)
             case "memory.set":
-                self.set_memory(d.get("text"))
+                enabled = d.get("enabled")
+                clear = d.get("clear", False)
+                if enabled is not None and not isinstance(enabled, bool):
+                    raise ValueError("invalid memory")
+                if not isinstance(clear, bool):
+                    raise ValueError("invalid memory")
+                self.set_memory(d.get("text"), enabled=enabled, clear=clear)
             case "answer.insert":
                 await self.acknowledge_manual_input()
                 await self.insert_answer(d.get("text"))
@@ -1732,7 +1739,9 @@ class Session:
         if not db_path.exists() or db_path.is_symlink():
             self._pending_fastbrain_purge = False
             return
+        import sqlite3
         from ..skydive.context import ColdMemoryStore
+        from ..skydive.memory_policy import _unlink_corrupt_sqlite_files
 
         def _vacuum_disk() -> None:
             st = ColdMemoryStore(db_path, encrypt=False)
@@ -1747,6 +1756,11 @@ class Session:
                 store.purge_scope("", vacuum=False)
             finally:
                 store.close()
+        except sqlite3.DatabaseError as exc:
+            _unlink_corrupt_sqlite_files(db_path)
+            self._pending_fastbrain_purge = False
+            log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
+            return
         except Exception as exc:
             self._pending_fastbrain_purge = True
             log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
@@ -1775,13 +1789,21 @@ class Session:
         self._live_writes.add(task)
         task.add_done_callback(self._live_writes.discard)
 
-    def set_memory(self, text):
+    def set_memory(self, text, *, enabled: bool | None = None, clear: bool = False):
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
             raise ValueError("invalid memory")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("invalid memory")
+        if not isinstance(clear, bool):
+            raise ValueError("invalid memory")
         updated = text.strip()
+        prev_enabled = self.memory_on
+        memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
-        if not updated:
-            had_memory = bool(self.memory)
+        enabled_changed = prev_enabled != memory_enabled
+        should_revoke = clear or not memory_enabled
+        if should_revoke:
+            had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
                 self.voice_session_id = "s_" + uuid.uuid4().hex
             self.voice_context.reset_history()
@@ -1791,24 +1813,31 @@ class Session:
             if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
                 self.live.revoke_memory()
             elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False):
+                if getattr(self.live, "_managed_disk_db", False) and not getattr(
+                    self.live, "_writer_closing_store", False
+                ):
                     revoked_disk = True
                 self.live.revoke_memory()
             if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False):
+                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
+                    self._qwen_text_agent, "_writer_closing_store", False
+                ):
                     revoked_disk = True
                 self._qwen_text_agent.revoke_memory()
             for retiring in list(self._retiring_live_agents):
                 if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False):
+                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
+                        retiring, "_writer_closing_store", False
+                    ):
                         revoked_disk = True
                     retiring.revoke_memory()
             if not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
-        self.memory = updated
-        if updated and changed:
+        self.memory = updated if memory_enabled else ""
+        self._client_memory_enabled = memory_enabled
+        if memory_enabled and not clear and (changed or enabled_changed):
             if self.live is not None and hasattr(self.live, "refresh_user_context"):
                 self.live.refresh_user_context()
             if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
@@ -1841,6 +1870,8 @@ class Session:
 
     @property
     def memory_on(self):
+        if self._client_memory_enabled is not None:
+            return self._client_memory_enabled
         # A newly enabled Windows store can still be empty on the first voice turn.
         return bool(self.memory) or self.desktop_memory is not None
 
@@ -3969,12 +4000,18 @@ class Session:
         if self._local_retry is not None:
             self._local_retry.cancel()
             self._local_retry = None
+
+        async def _drain_all_live_writes() -> None:
+            while self._live_writes:
+                pending = list(self._live_writes)
+                await asyncio.gather(*(asyncio.shield(w) for w in pending), return_exceptions=True)
+
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
             cleanup.callback(self.tasks.close)
-            for writer in self._live_writes:
-                cleanup.push_async_callback(asyncio.shield, writer)
+            # LIFO: drain writers AFTER _close_qwen_text_agent and live_stop enqueue them.
+            cleanup.push_async_callback(_drain_all_live_writes)
             cleanup.callback(self._stop_local_capture)
             cleanup.push_async_callback(self._close_qwen_text_agent)
             cleanup.push_async_callback(self.live_stop, notify=False)

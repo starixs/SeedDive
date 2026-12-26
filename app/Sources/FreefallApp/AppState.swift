@@ -3862,17 +3862,27 @@ final class AppState: ObservableObject {
         sendMemory()
     }
 
+    /// Tracks an offline Clear Memory request so the brain purges fastbrain-memory.sqlite on next connect.
+    var pendingMemoryClear = false
+
     /// The planner context for the brain: the memory when on, else "".
     var memoryContext: String { companion.memoryEnabled ? memory.context() : "" }
 
     func sendMemory() {
         guard status == .connected else { return }
-        session?.setMemory(memoryContext)
+        let clear = pendingMemoryClear ? true : nil
+        pendingMemoryClear = false
+        session?.setMemory(memoryContext, enabled: companion.memoryEnabled, clear: clear)
     }
 
     func clearMemory() {
         try? memory.clear()
-        sendMemory()
+        if status == .connected {
+            pendingMemoryClear = false
+            session?.setMemory("", enabled: companion.memoryEnabled, clear: true)
+        } else {
+            pendingMemoryClear = true
+        }
         objectWillChange.send()
     }
 
