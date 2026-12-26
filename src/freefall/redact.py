@@ -296,8 +296,7 @@ def _scrub_patterns(text: str) -> str:
     if "://" in text:
         text = _TOKEN.sub(_scrub_url_credentials, text)
     for pattern, repl in _PATTERNS:
-        if pattern.search(text):
-            text = pattern.sub(repl, text)
+        text = pattern.sub(repl, text)
     return text
 
 
