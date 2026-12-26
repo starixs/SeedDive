@@ -129,7 +129,7 @@ with (
         emit.assert_any_call("live", stream=req["stream"], kind="route", hosted=True)
         assert not live.reply_voice
         env = spawn.call_args_list[-2].kwargs["env"]
-        assert env["STARDIVE_GATEWAY_MIC"] == env["STARDIVE_FILTER_MIC"] == "1"
+        assert env["STARDIVE_GATEWAY_MIC"] == "1"
         assert "STARDIVE_WINDOWS_ASR" not in env
     for spec in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b"):
         os.environ["STARDIVE_ISLAND_INPUT"] = "1"
@@ -201,12 +201,11 @@ def check_local_voice():
 
     with (
         patch.dict(os.environ, FREEFALL_WHISPER_LOCAL_BASE_URL="https://example.invalid/v1"),
-        patch("freefall.audio.windows_frontend.Microphone") as microphone,
+        patch.object(bridge, "filter_voice_pcm", side_effect=lambda audio: audio),
         patch.object(LocalWhisper, "_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond))),
         patch.object(bridge, "allowed_account", side_effect=AssertionError("unexpected gateway call")),
     ):
         pcm = b"\x00\x20" * 9600
-        microphone.return_value.process.return_value = pcm
         req = {"speech": "whisper-local", "speechLanguage": "zh", "pcm": base64.b64encode(pcm).decode()}
         assert bridge.transcribe_voice(req, Mock())["text"] == "测试"
         assert len(requests) == 1
@@ -229,13 +228,12 @@ def check_raixis_voice_no_confirm_popup():
         return "打开计算器"
 
     with (
-        patch("freefall.audio.windows_frontend.Microphone") as microphone,
+        patch.object(bridge, "filter_voice_pcm", side_effect=lambda audio: audio),
         patch("freefall.server.windows_ui.transcribe", side_effect=fake_transcribe),
         patch.object(bridge, "allowed_account", return_value={"signed": True}) as acct,
         patch.object(bridge, "confirm", side_effect=AssertionError("unexpected confirm popup")),
     ):
         pcm = b"\x00\x20" * 9600
-        microphone.return_value.process.return_value = pcm
         req = {"speech": "raixis", "pcm": base64.b64encode(pcm).decode()}
         assert bridge.transcribe_voice(req, Mock())["text"] == "打开计算器"
         acct.assert_called_once()

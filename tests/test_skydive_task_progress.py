@@ -9,6 +9,7 @@ import pytest
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.skydive.adapters import qwen_realtime
 from freefall.skydive.dsl import ActionCommand
+from freefall.skydive.progress import TaskProgress
 from test_qwen_direct_session import _jpeg
 from test_qwen_live_control import Client
 from test_skydive_wire_observer import CREATED, UPDATED, Socket
@@ -83,7 +84,7 @@ def test_a_changed_frame_does_not_authorize_retyping_the_same_text(monkeypatch):
     client, requests = asyncio.run(exercise(monkeypatch, replies))
     assert client.commands == ['type "7"']
     assert len(requests) == 3
-    assert client.answers == ["操作未确认，已停止。"]
+    assert client.answers == ["无法核实上一步是否生效，为防重复执行已停止。"]
 
 
 def test_new_utterance_can_request_the_same_text_again(monkeypatch):
@@ -174,8 +175,6 @@ def test_last_observation_reports_a_limit_without_claiming_success(monkeypatch):
 
 
 def test_visible_change_resets_waits_but_compression_noise_does_not():
-    from freefall.skydive.progress import TaskProgress
-
     progress = TaskProgress()
     wait = ActionCommand("wait", {"ms": 100}, raw="wait 100")
     source = _jpeg(320, 200, (34, 34, 34))
@@ -189,4 +188,97 @@ def test_visible_change_resets_waits_but_compression_noise_does_not():
 def test_unconfirmed_input_takes_priority_over_progress_hints(monkeypatch, outcome):
     client, requests = asyncio.run(exercise(monkeypatch, ["scroll 500 500 0 5"] * 6, limit=1, outcome=outcome))
     assert client.commands == ["scroll 320 200 0 5"] and len(requests) == 1
-    assert client.answers == ["操作未确认，已停止。"]
+    expected = {
+        "refused": "操作前目标画面发生变化，未执行该动作，已停止。",
+        "missing": "未收到客户端执行回执，无法核实动作是否生效，为防误操作已停止。",
+        "frozen": "无法核实上一步是否生效，为防重复执行已停止。",
+    }[outcome]
+    assert client.answers == [expected]
+
+
+def test_small_key_updates_are_distinct_but_a_real_return_is_a_cycle():
+    progress = TaskProgress()
+    states = []
+    for i in range(8):
+        grid = bytearray([96] * 1024)
+        grid[8 * i : 8 * i + 8] = bytes([109] * 8)
+        states.append(bytes(grid))
+    progress.seed_initial_state(None, frame_luma=states[0])
+    for before, after in zip(states, states[1:]):
+        verdict = progress.evaluate_step(verbs=["key"], before_luma=before, after_luma=after)
+        assert verdict.progressed and not verdict.is_cycle
+        assert not progress.consume_inspect_flag()
+    back = progress.evaluate_step(verbs=["key"], before_luma=states[-1], after_luma=states[0])
+    assert back.is_cycle and back.stall_reason == "oscillation"
+
+
+def test_key_updates_with_equal_luma_and_distinct_rgb_do_not_revisit():
+    progress = TaskProgress()
+    luma = bytes([76]) * 1024
+    red, green = bytes((255, 0, 0)), bytes((0, 130, 0))
+    before = red * 1024
+    progress.seed_initial_state(None, frame_luma=luma, frame_rgb=before)
+    for i in range(5, 31, 5):
+        after = green * i + red * (1024 - i)
+        verdict = progress.evaluate_step(
+            verbs=["key"], before_luma=luma, after_luma=luma, before_rgb=before, after_rgb=after
+        )
+        assert verdict.progressed and not verdict.is_cycle
+        before = after
+
+
+def test_watchdog_inspects_once_per_stall_and_still_halts():
+    progress = TaskProgress(stall_limit=6)
+    a, b = bytes(1024), bytes([255]) * 1024
+    for screen in (a, b):
+        requests = []
+        for _ in range(5):
+            progress.evaluate_step(verbs=["key"], before_luma=screen, after_luma=screen)
+            if request := progress.consume_inspect_flag():
+                requests.append(request)
+        assert requests == [("watchdog", None)]
+        if screen == a:
+            assert progress.evaluate_step(verbs=["key"], before_luma=a, after_luma=b).progressed
+    assert progress.evaluate_step(verbs=["key"], before_luma=b, after_luma=b).should_halt
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+def test_page_revisit_beyond_short_ring_tolerates_low_bit_and_clock_noise(channels):
+    def grid(seed):
+        return bytes((seed * 37 + i * 13) % 256 for i in range(1024 * channels))
+
+    progress = TaskProgress(stall_limit=10, max_revisits_without_artifact=3)
+    hub = ("Chrome", "Hub")
+    before = grid(0)
+
+    click = ActionCommand("click", {"x": 200, "y": 200}, raw="click 200 200")
+    progress.seed_initial_state(
+        None, page_key=hub, frame_luma=before[::channels], frame_rgb=before if channels == 3 else None
+    )
+    for visit in range(2):
+        for k in range(1, 19):
+            if k < 18:
+                page = ("Chrome", f"Doc{visit}-{k}")
+                after = grid(18 * visit + k)
+            else:
+                page = hub
+                noisy = bytearray(grid(0))
+                noisy[0] ^= 1
+                if visit:
+                    noisy[500 * channels] ^= 1
+                    noisy[31 * channels] ^= 128
+                after = bytes(noisy)
+            progress.observe(click, b"", frame_luma=before[::channels])
+            verdict = progress.evaluate_step(
+                verbs=["click"],
+                before_luma=before[::channels],
+                after_luma=after[::channels],
+                before_rgb=before if channels == 3 else None,
+                after_rgb=after if channels == 3 else None,
+                page_key=page,
+            )
+            before = after
+            if visit == 0 or k < 18:
+                assert verdict.progressed and not verdict.is_cycle
+    assert verdict.is_cycle and verdict.stall_reason == "page_revisit"
+    assert progress.consume_inspect_flag() == ("watchdog", None)

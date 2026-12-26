@@ -5,11 +5,13 @@
 ## 边界
 
 - **快脑默认 Audio In Only 且原生音频直推零上屏**：全部 Skydive 快脑后端默认纯音频输入，关闭下行语音播报，改由灵动岛状态与助手回复/叠加层提供视觉反馈。macOS 客户端在 `live.start` 对所有快脑后端固定发送 `speak: false`，并在快脑会话期间丢弃下行 `.voice` PCM 帧且不驱动本地朗读；本地 Python 网关在快脑路径固定 `speak=False`，上游 `QwenRealtimeAdapter` 的 `session.update` 锁定原生 `modalities: ["text"]`、`input_audio_format: "pcm16"`、`turn_detection: None`，**不开启** `input_audio_transcription`（`gummy-realtime-v1`），不在派发前用 `asr_gate` 等待转写，也不向客户端发送任何 `live.transcript(role="user")` 或空闲停麦转写草稿。macOS 客户端灵动岛与屏幕叠加层全链路（含 `QwenDirect`、`SeedRealtime`、`Ark` 及按住说话）统一屏蔽用户转写文字与语音任务标题回显，开源版选择千问时直接收敛到 `qwen-direct:qwen3.8-omni-flash-realtime`（不再分流旧 `qwen:` 后端）。官方版 macOS「设置 → 语音」不再提供本机离线转写入口，且启动与运行期忽略残留的 `speechModel` / `voiceLocal` 偏好，避免关闭托管实时语音后陷入无按住说话兜底的状态；开源自编译版保留本机转写能力。语音播报与 `PlaybackEcho` 仅保留给显式开启播音的非快脑会话（如 Seed-Realtime 或陪聊模式）。
-- **保 48 kHz A2DP 蓝牙音质**：macOS 采麦继续通过 `AVAudioEngine` 硬件输入格式采集并经 `PCMConverter` 重采样为 24 kHz 单声道 PCM16，不启用 `VoiceProcessingIO`，避免强制触发蓝牙 HFP 降采样与回声自打断。
+- **保 48 kHz A2DP 蓝牙音质**：macOS 采麦通过纯输入 CoreAudio `AUHAL`（启用输入总线 1、禁用输出总线 0）按硬件原生格式采集并经 `PCMConverter` 重采样为 24 kHz 单声道 PCM16，不启用 `VoiceProcessingIO`，也不使用会创建 `CADefaultDeviceAggregate` 的 `AVAudioEngine` 输入链路，避免系统默认输出与所选麦克风分离时触发蓝牙 HFP 降采样、设备抢占重启循环与静默断流。
 - **端侧与本地网关职责切分**：macOS Swift 客户端负责采麦、20 ms 固定分包、13 字节二进制帧头封装（`>BdI`）、`CGEventTap` 物理接管、叠加层绘制及落键前本地终审闸；Python 本地网关负责音频门控、VAD、声纹校验、语义 EOU、双轨仲裁、快脑 WS 会话与上下文冷热存储。同一职责不跨端重复维护。
 - **PCMChunker 统一 20 ms 分包**：`PCMChunker` 默认 `chunkMs = 20`（24 kHz 下 480 samples / 960 bytes little-endian PCM16），与 Python 侧 16 kHz 20 ms（640 bytes）音频分帧 1:1 对齐，消除原 40 ms 默认分包带来的额外首包缓冲。`PlaybackEcho` 维持 480..960 samples 兼容窗口，不破坏非快脑回声扣减路径。
 - **协议 v1 动作控制字段（向后兼容）**：`protocol/freefall-protocol.v1.json` 在 `Commands` 与 `WireCommand` 增补可选控制字段 `frame_ts`（源画面时间戳，用于本地 `frame_ts < last_interrupt_ts` 过期拦截）、`epoch`（单调递增仲裁代际，丢弃过时代际回包）、`elapsed_credit_ms`（`wait` 扣除已经过耗时）与 `readonly_mode`（只读能力锁，客户端硬拒绝可变键鼠动作）。旧客户端可忽略这些可选字段；严格守卫的 `private_click_seq`、`single_window` 与 Windows `after_click` 路径禁止混入上述字段，保留原有白名单与零降级约束。
 - **快脑链路 100% 收敛 `0..1000` 坐标系**：发往快脑模型的系统提示、每步元信息、指针坐标与历史回执严禁暴露物理像素宽高（如 `1088x704`），全程仅使用 `0..1000` 归一化网格。协议 `ink.draw` 增补可选 `coord_space`（`"pixels"` | `"norm_1000"`）、`frame_ts` 与 `epoch`，并新增能力位 `ink.norm1000`；声明该能力的客户端直接接收 `0..1000` 标注坐标并由客户端单次映射到全局显示坐标，旧客户端保留像素坐标回退。快脑向共享执行通道 `computer.commands` 下发动作时，仅在网关边界单次转换以兼容共享安全闸与跨端执行器，像素值不回流给模型。
+
+**巡航尺寸是端侧与网关分工的例外。** macOS Skydive 巡航时，客户端用 `Mapping.alignedFrameSize` 直接采集按 32×32 像素分块对齐的画面，网关可复用尺寸和字节数均合规的 JPEG，避免整帧重编码。显式指定长边上限的高清请求仍按 `Mapping.frameSize` 采集。[Swift 测试](../../app/Tests/FreefallCoreTests/MappingAndPlanTests.swift)和 [Python 测试](../../tests/test_fastbrain_codec_ipc_fastpath.py)用[同一组尺寸样例](../../tests/fixtures/tile_grid_parity.json)逐项核对输出宽高。
 
 ## 本机个人声纹
 
@@ -36,7 +38,7 @@
 ## 验收与尚未覆盖
 
 - 跨端协议契约：`make test-protocol`（[test_protocol_spec.py](../../tests/test_protocol_spec.py)、[ProtocolSpecTests.swift](../../app/Tests/FreefallCoreTests/ProtocolSpecTests.swift)、[core spec.rs](../../clients/core/tests/spec.rs)、[protocol spec.rs](../../clients/protocol/tests/spec.rs)）、`make test-lines-parity` 与 `make test-gate-parity`。
-- 20 ms 分包与纯音频输入：[ClientTests.swift](../../app/Tests/FreefallClientTests/ClientTests.swift)、[RecordingLifecycleTests.swift](../../app/Tests/FreefallClientTests/RecordingLifecycleTests.swift)、[HeadlessLiveTests.swift](../../app/Tests/FreefallClientTests/HeadlessLiveTests.swift) 与 [ListeningAudioWatchTests.swift](../../app/Tests/FreefallAppTests/ListeningAudioWatchTests.swift)。
+- 20 ms 分包、纯输入 AUHAL 采集与路由故障上报：[ClientTests.swift](../../app/Tests/FreefallClientTests/ClientTests.swift)、[RecordingLifecycleTests.swift](../../app/Tests/FreefallClientTests/RecordingLifecycleTests.swift)、[MicRouteChangeTests.swift](../../app/Tests/FreefallClientTests/MicRouteChangeTests.swift)、[HeadlessLiveTests.swift](../../app/Tests/FreefallClientTests/HeadlessLiveTests.swift) 与 [ListeningAudioWatchTests.swift](../../app/Tests/FreefallAppTests/ListeningAudioWatchTests.swift)。
 - 快脑 `0..1000` 坐标收敛与控制字段透传：[test_fastbrain_f0_contract.py](../../tests/test_fastbrain_f0_contract.py)、[test_skydive_core.py](../../tests/test_skydive_core.py)、[test_qwen_direct_session.py](../../tests/test_qwen_direct_session.py) 与 [GuideTests.swift](../../app/Tests/FreefallClientTests/GuideTests.swift)。
 - Phase F1 的离线测试覆盖[音频门控与静默零上传](../../tests/test_fastbrain_audio_gate.py)、[按需连接与空闲释放](../../tests/test_lazy_transport.py)、[托管拨号和临时拒绝](../../tests/test_hosted_dial.py)及 [Mac 声纹执行锁](../../tests/test_mac_speaker_lock.py)。
 - Phase F2 的离线测试覆盖[动态语句结束判定](../../tests/test_fastbrain_eou.py)、[停止、纠正、追加与吸收四分支仲裁](../../tests/test_fastbrain_arbiter.py)和[全双工端到端行为](../../tests/test_fastbrain_full_duplex_e2e.py)。

@@ -20,17 +20,20 @@ from dataclasses import dataclass, field
 
 from .context import FailureRecord
 from .dsl import ActionCommand
-from .vision import TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
+from .vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
 
 AVOID_RADIUS_PX = 16
 AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
+_CLICK_CYCLE_NORM_RADIUS = 16
+_CLICK_CYCLE_NORM_RADIUS_SQ = _CLICK_CYCLE_NORM_RADIUS * _CLICK_CYCLE_NORM_RADIUS
+_CLICK_TRAIL_LIMIT = 16
 _SAME_SCREEN_RATIO_LIMIT = 0.08
-_CYCLE_CHANGE_RATIO_LIMIT = 0.015
 _CYCLE_MEAN_LUMA_LIMIT = 2.0
 _STATE_RING_LIMIT = 16
 _NOTE_HISTORY_LIMIT = 24
 _NOTE_DUP_JACCARD = 0.75
 _PAGE_VISIT_LIMIT = 64
+_VISIT_QUANTIZATION = bytes(b >> 2 for b in range(256))
 
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
 _INTERNAL_VERBS = frozenset({"note", "task"})
@@ -38,7 +41,7 @@ _PURE_OBSERVE_VERBS = frozenset({"inspect", "load_history"})
 
 DEFAULT_STALL_LIMIT = 5.0
 DEFAULT_WATCHDOG_THRESHOLD = 3.0
-DEFAULT_MAX_PRODUCTIVE_SCROLLS = 6
+DEFAULT_MAX_PRODUCTIVE_SCROLLS = 12
 DEFAULT_MAX_CONSECUTIVE_OBS = 2
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 
@@ -70,6 +73,8 @@ class StateFingerprint:
     luma: bytes | None
     page_key: tuple[str, str]
     artifact_rev: int
+    rgb: bytes | None = None
+    fine_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -131,19 +136,6 @@ def _resolve_luma(jpeg: bytes | None, luma: bytes | None) -> bytes | None:
     return None
 
 
-def _luma_similar(a: bytes | None, b: bytes | None) -> bool:
-    """Zero-decode similarity check over 1024-byte 32x32 luma tile grids."""
-    if a is None or b is None or len(a) != TILE_GRID_LUMA_BYTES or len(b) != TILE_GRID_LUMA_BYTES:
-        return False
-    if a == b:
-        return True
-    detector = TileDiffDetector()
-    if detector._change_ratio(a, b) < _CYCLE_CHANGE_RATIO_LIMIT:
-        return True
-    mean_diff = sum(abs(x - y) for x, y in zip(a, b)) / TILE_GRID_LUMA_BYTES
-    return mean_diff <= _CYCLE_MEAN_LUMA_LIMIT
-
-
 def _rgb_changed(before_rgb: bytes | None, after_rgb: bytes | None) -> bool:
     if (
         before_rgb is None
@@ -183,22 +175,34 @@ def _screen_changed(
     if la is not None and lb is not None:
         if la == lb:
             return False
-        detector = TileDiffDetector()
-        if detector._change_ratio(la, lb) >= detector.changed_tile_ratio:
-            return True
-        mean_diff = sum(abs(x - y) for x, y in zip(la, lb)) / TILE_GRID_LUMA_BYTES
-        return mean_diff > _CYCLE_MEAN_LUMA_LIMIT
+        # Match the RGB path's five-tile floor for small local edits. A caret
+        # or a lone noisy tile is insufficient evidence of forward progress.
+        total = changed = 0
+        for x, y in zip(la, lb):
+            delta = abs(x - y)
+            total += delta
+            if delta >= 8:
+                changed += 1
+                if changed >= 5:
+                    return True
+        return total > _CYCLE_MEAN_LUMA_LIMIT * TILE_GRID_LUMA_BYTES
     if before_jpeg is None or after_jpeg is None:
         return False
     return before_jpeg != after_jpeg
 
 
-def _coarse_luma_hash(luma: bytes | None) -> str:
-    """Quantize 32x32 luma (>> 4) to tolerate tiny compression jitter in page visit keys."""
-    if luma is None or len(luma) != TILE_GRID_LUMA_BYTES:
+def _fine_frame_hash(jpeg: bytes | None) -> str:
+    """Zero-decode fine-grained frame digest for distinguishing small progressive UI edits."""
+    if not jpeg:
         return ""
-    quant = bytes(b >> 4 for b in luma)
-    return hashlib.sha256(quant).hexdigest()[:16]
+    return hashlib.sha256(jpeg).hexdigest()[:16]
+
+
+def _click_pts_near(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    dx = a[0] - b[0]
+    dy = a[1] - b[1]
+    return dx * dx + dy * dy <= _CLICK_CYCLE_NORM_RADIUS_SQ
+
 
 
 def _normalize_page_key(page_key: tuple[str, str] | None) -> tuple[str, str]:
@@ -231,12 +235,22 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
     if reason == "oscillation":
         return (
             "[Watchdog] 检测到界面在最近几步之间来回震荡且未产生新进展。"
-            "禁止重复刚才的来回操作；请切高清核对界面状态、换一条路径/关键词，或直接说明卡点。"
+            "禁止重复刚才的来回操作，请核对界面状态、换一条路径或关键词，或直接说明卡点。"
+        )
+    if reason == "click_cycle":
+        return (
+            "[Watchdog] 检测到正在反复点击同一组按键/区域且未推进目标。"
+            "请对照高清画面重新核对目标坐标，或改用键盘直接输入/换一条路径，禁止继续重复相同点击序列。"
         )
     if reason == "page_revisit":
         return (
             "[Watchdog] 检测到当前页面在无新产出的情况下已重复访问多次。"
             "请不要继续原地兜圈：换新关键词/新来源，或汇总已有笔记直接交付。"
+        )
+    if reason == "scroll_no_displacement":
+        return (
+            "[Watchdog] 连续滚轮滚动但画面未产生位移（可能已触底或当前控件不响应滚轮）。"
+            "请停止机械滚动：核对滚动条或改用点击内容区聚焦 + key pagedown / key down / 页内搜索。"
         )
     if reason == "scroll_no_progress":
         return (
@@ -262,10 +276,7 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
             "如无加载迹象，请换一条操作路径、检查是否被弹窗阻挡，或向用户说明现状。"
         )
     if reason == "action_failed":
-        return (
-            "[Watchdog] 连续操作未生效或被拒。"
-            "请重新核对当前高清画面、焦点或权限状态，切勿重复同一失败动作。"
-        )
+        return "[Watchdog] 连续操作未生效或被拒。请重新核对当前画面、焦点或权限状态，切勿重复同一失败动作。"
     return (
         "[Watchdog] 连续多步未见实质进展。"
         "请停下来对照原目标核对当前画面，换一条有依据的路径，或整理已完成内容后询问用户。"
@@ -282,7 +293,8 @@ class TaskProgress:
     last_delta: tuple[int, int] = (0, 0)
     wait_source: bytes | None = None
     wait_source_luma: bytes | None = None
-    needs_inspect: bool = False
+    _pending_inspect: tuple[str, tuple[int, int] | None] | None = None
+    _click_focus: tuple[int, int] | None = None
     click_zones: list[ClickZoneState] = field(default_factory=list)
     _blocked_zone_hits: int = 0
 
@@ -303,9 +315,10 @@ class TaskProgress:
     consecutive_obs: int = 0
     consecutive_internal: int = 0
     had_external_since_note: bool = True
-    _last_watchdog_score: float = 0.0
+    _watchdog_fired: bool = False
     _pending_watchdog_hint: str = ""
     _state_ring: deque[StateFingerprint] = field(default_factory=lambda: deque(maxlen=_STATE_RING_LIMIT))
+    _small_click_trail: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=_CLICK_TRAIL_LIMIT))
     _page_visits: dict[str, list[int]] = field(default_factory=dict)
     _recent_note_tokens: deque[frozenset[str]] = field(default_factory=lambda: deque(maxlen=_NOTE_HISTORY_LIMIT))
     _last_page_key: tuple[str, str] = ("", "")
@@ -316,6 +329,7 @@ class TaskProgress:
         jpeg: bytes | None,
         *,
         frame_luma: bytes | None = None,
+        frame_rgb: bytes | None = None,
         page_key: tuple[str, str] | None = None,
     ) -> None:
         """Record the starting screen state so an immediate A -> B -> A return is caught."""
@@ -323,19 +337,46 @@ class TaskProgress:
             return
         luma = _resolve_luma(jpeg, frame_luma)
         pkey = _normalize_page_key(page_key)
+        fhash = _fine_frame_hash(jpeg)
         self._last_page_key = pkey
         if luma is None and not pkey[0]:
             return
-        self._state_ring.append(StateFingerprint(step_id=0, luma=luma, page_key=pkey, artifact_rev=self.artifact_rev))
-        sig = self._visit_signature(luma, pkey)
+        self._state_ring.append(
+            StateFingerprint(
+                step_id=0,
+                luma=luma,
+                page_key=pkey,
+                artifact_rev=self.artifact_rev,
+                rgb=frame_rgb,
+                fine_hash=fhash,
+            )
+        )
+        sig = self._visit_signature(frame_rgb or luma, pkey)
         if sig:
             self._page_visits[sig] = [self.artifact_rev]
 
-    def _visit_signature(self, luma: bytes | None, page_key: tuple[str, str]) -> str:
-        lhash = _coarse_luma_hash(luma)
+    def _visit_signature(
+        self,
+        grid: bytes | None,
+        page_key: tuple[str, str],
+        *,
+        fine_hash: str = "",
+        small_local_change: bool = False,
+    ) -> str:
+        fingerprint = ""
+        if grid:
+            # Mask the clock corners but retain the rest of both edge rows:
+            # keyboard navigation can make progress entirely within one row.
+            stride = 3 if len(grid) == TILE_GRID_RGB_BYTES else 1
+            row = TILE_GRID_COLS * stride
+            corner = 4 * stride
+            body = grid[corner : row - corner] + grid[row:-row] + grid[-row + corner : -corner]
+            fingerprint = hashlib.sha256(body.translate(_VISIT_QUANTIZATION)).hexdigest()[:16]
+        if small_local_change and fine_hash:
+            fingerprint = f"{fingerprint}:{fine_hash}" if fingerprint else fine_hash
         if page_key[0] or page_key[1]:
-            return f"{page_key[0]}|{page_key[1]}|{lhash}"
-        return lhash
+            return f"{page_key[0]}|{page_key[1]}|{fingerprint}"
+        return fingerprint
 
     def record_artifact_progress(self) -> None:
         """Record verified durable output (e.g. verified field write or completed milestone)."""
@@ -366,7 +407,11 @@ class TaskProgress:
     def _matches_earlier_cycle(
         self,
         luma: bytes | None,
+        rgb: bytes | None,
         page_key: tuple[str, str],
+        *,
+        fine_hash: str = "",
+        small_local_change: bool = False,
     ) -> bool:
         """True when returning to a state >= 2 steps back with ZERO new artifact output."""
         if len(self._state_ring) < 2:
@@ -378,19 +423,32 @@ class TaskProgress:
                 # Returning to a hub page after recording new research/output is legitimate!
                 continue
             if luma is not None and prev.luma is not None:
-                if _luma_similar(luma, prev.luma):
-                    if not page_key[0] or not prev.page_key[0] or page_key == prev.page_key:
-                        return True
+                if page_key[0] and prev.page_key[0] and page_key != prev.page_key:
+                    continue
+                # A difference that counted as progress must also distinguish states here.
+                if not _screen_changed(
+                    None, None, before_luma=prev.luma, after_luma=luma, before_rgb=prev.rgb, after_rgb=rgb
+                ):
+                    if small_local_change and fine_hash and prev.fine_hash and fine_hash != prev.fine_hash:
+                        # Small verified UI update (e.g. Calculator digit progression) keeps
+                        # coarse 32x32 tiles similar while changing the exact frame digest.
+                        continue
+                    return True
             elif page_key[0] and page_key[1] and page_key == prev.page_key:
+                if small_local_change and fine_hash and prev.fine_hash and fine_hash != prev.fine_hash:
+                    continue
                 return True
         return False
 
     def _record_visit_and_check_revisit_loop(
         self,
-        luma: bytes | None,
+        grid: bytes | None,
         page_key: tuple[str, str],
+        *,
+        fine_hash: str = "",
+        small_local_change: bool = False,
     ) -> bool:
-        sig = self._visit_signature(luma, page_key)
+        sig = self._visit_signature(grid, page_key, fine_hash=fine_hash, small_local_change=small_local_change)
         if not sig:
             return False
         visits = self._page_visits.get(sig)
@@ -404,6 +462,33 @@ class TaskProgress:
             del visits[:-12]
         same_rev_count = sum(1 for rev in visits if rev == self.artifact_rev)
         return same_rev_count >= self.max_revisits_without_artifact
+
+    def _record_small_click_and_check_cycle(self, click_points: Sequence[tuple[int, int]]) -> bool:
+        """Detect short repeating click coordinate loops (k=1..4) across small local UI updates.
+
+        Full-screen JPEG hashes vary on every live desktop frame due to cursor position,
+        clock ticks, or overlay animations; tracking the normalized click trajectory catches
+        misclick-and-clear loops (e.g. Calculator 1 -> 2 -> C -> 1 -> 2 -> C) directly.
+        """
+        if not click_points:
+            return False
+        for pt in click_points:
+            self._small_click_trail.append((int(pt[0]), int(pt[1])))
+        trail = list(self._small_click_trail)
+        n = len(trail)
+        # Period k=1: 4+ consecutive clicks at the same button (allows 11, 100, 1000).
+        if n >= 4 and all(_click_pts_near(trail[-1], trail[-1 - i]) for i in range(1, 4)):
+            return True
+        # Period k=2..4: a multi-button sequence repeated twice back-to-back.
+        for period in (2, 3, 4):
+            if n < period * 2:
+                continue
+            head = trail[n - period * 2 : n - period]
+            tail = trail[n - period : n]
+            if all(_click_pts_near(a, b) for a, b in zip(head, tail, strict=True)):
+                if not all(_click_pts_near(tail[0], pt) for pt in tail[1:]):
+                    return True
+        return False
 
     def evaluate_step(
         self,
@@ -419,6 +504,8 @@ class TaskProgress:
         page_key: tuple[str, str] | None = None,
         novel_note_written: bool = False,
         verified_write: bool = False,
+        verified_pixel_change: bool = False,
+        click_points: Sequence[tuple[int, int]] = (),
         had_failure: bool = False,
         is_pure_observe: bool = False,
     ) -> StepOutcomeVerdict:
@@ -454,11 +541,8 @@ class TaskProgress:
                 self.consecutive_internal = 1
                 self.had_external_since_note = False
                 self.stall_score = 0.0
-                self._last_watchdog_score = 0.0
                 self.stall_reason = ""
-                return self._finalize_verdict(
-                    progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False
-                )
+                return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             self.consecutive_internal += 1
             stall_delta = 1.5
             self.stall_score += stall_delta
@@ -489,15 +573,12 @@ class TaskProgress:
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
             if changed or page_changed:
                 self.stall_score = 0.0
-                self._last_watchdog_score = 0.0
                 self.stall_reason = ""
                 self.consecutive_internal = 0
                 self.had_external_since_note = True
                 if pkey[0]:
                     self._last_page_key = pkey
-                return self._finalize_verdict(
-                    progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False
-                )
+                return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             stall_delta = 1.0
             self.stall_score += stall_delta
             self.stall_reason = "wait_no_change"
@@ -517,17 +598,12 @@ class TaskProgress:
         is_cycle = False
 
         if verified_write:
+            self._small_click_trail.clear()
             self.stall_score = 0.0
-            self._last_watchdog_score = 0.0
             self.stall_reason = ""
             progressed = True
-        elif self.scrolls > self.max_productive_scrolls and not novel_note_written:
-            # Anti-pseudo-progress Defense A: monotonic infinite scroll decay.
-            stall_delta = 1.0
-            self.stall_score += stall_delta
-            self.stall_reason = "scroll_no_progress"
         else:
-            changed = _screen_changed(
+            coarse_changed = _screen_changed(
                 before_jpeg,
                 after_jpeg,
                 before_luma=before_luma,
@@ -535,27 +611,56 @@ class TaskProgress:
                 before_rgb=before_rgb,
                 after_rgb=after_rgb,
             )
+            changed = verified_pixel_change or coarse_changed
+            small_local_change = bool(verified_pixel_change and not coarse_changed)
+            fine_hash = _fine_frame_hash(after_jpeg)
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
-            if not changed and not page_changed and not novel_note_written:
+            if coarse_changed or page_changed or novel_note_written or not any(v in _CLICK_VERBS for v in norm_verbs):
+                self._small_click_trail.clear()
+            if norm_verbs == ("scroll",) and not changed and not page_changed and not novel_note_written:
+                # Zero-displacement scrolling (bottom of page or wheel-ignoring control):
+                # fail fast instead of burning full scroll budget.
+                stall_delta = 1.5
+                self.stall_score += stall_delta
+                self.stall_reason = "scroll_no_displacement"
+            elif self.scrolls > self.max_productive_scrolls and not novel_note_written:
+                # Anti-pseudo-progress Defense A: bounded cap on monotonic infinite scrolling.
                 stall_delta = 1.0
                 self.stall_score += stall_delta
-                self.stall_reason = (
-                    "same_zone_click" if any(v in _CLICK_VERBS for v in norm_verbs) else "no_progress"
-                )
+                self.stall_reason = "scroll_no_progress"
+            elif not changed and not page_changed and not novel_note_written:
+                stall_delta = 1.0
+                self.stall_score += stall_delta
+                self.stall_reason = "same_zone_click" if any(v in _CLICK_VERBS for v in norm_verbs) else "no_progress"
             else:
-                if self._matches_earlier_cycle(resolved_after_luma, pkey):
+                if small_local_change and self._record_small_click_and_check_cycle(click_points):
+                    stall_delta = 2.0
+                    self.stall_score += stall_delta
+                    self.stall_reason = "click_cycle"
+                    is_cycle = True
+                elif self._matches_earlier_cycle(
+                    resolved_after_luma,
+                    after_rgb,
+                    pkey,
+                    fine_hash=fine_hash,
+                    small_local_change=small_local_change,
+                ):
                     stall_delta = 2.0
                     self.stall_score += stall_delta
                     self.stall_reason = "oscillation"
                     is_cycle = True
-                elif self._record_visit_and_check_revisit_loop(resolved_after_luma, pkey):
+                elif self._record_visit_and_check_revisit_loop(
+                    after_rgb or resolved_after_luma,
+                    pkey,
+                    fine_hash=fine_hash,
+                    small_local_change=small_local_change,
+                ):
                     stall_delta = 2.0
                     self.stall_score += stall_delta
                     self.stall_reason = "page_revisit"
                     is_cycle = True
                 else:
                     self.stall_score = 0.0
-                    self._last_watchdog_score = 0.0
                     self.stall_reason = ""
                     progressed = True
                 if resolved_after_luma is not None or pkey[0]:
@@ -563,8 +668,10 @@ class TaskProgress:
                         StateFingerprint(
                             step_id=self._ring_step_seq,
                             luma=resolved_after_luma,
+                            rgb=after_rgb,
                             page_key=pkey,
                             artifact_rev=self.artifact_rev,
+                            fine_hash=fine_hash,
                         )
                     )
         if pkey[0]:
@@ -589,6 +696,11 @@ class TaskProgress:
         halt_reason = ""
         watchdog_hint = ""
 
+        if progressed:
+            self._watchdog_fired = False
+        if is_cycle:
+            # A click can open a different page even if most tiles are unchanged.
+            self._pending_inspect = None
         if self.stall_limit > 0:
             if self.stall_score >= self.stall_limit:
                 should_halt = True
@@ -597,8 +709,7 @@ class TaskProgress:
                 # Cycles trigger Watchdog reflection immediately on the 1st cycle;
                 # linear stalls fire at `watchdog_threshold` (default 3.0).
                 trigger_score = 2.0 if is_cycle else self.watchdog_threshold
-                if self.stall_score >= trigger_score and self.stall_score > self._last_watchdog_score:
-                    self._last_watchdog_score = self.stall_score
+                if self.stall_score >= trigger_score and not self._watchdog_fired:
                     msg = _watchdog_message(
                         self.stall_reason,
                         scrolls=self.scrolls,
@@ -607,7 +718,10 @@ class TaskProgress:
                     )
                     if msg:
                         self.watchdog_fires += 1
-                        self.needs_inspect = True
+                        self._watchdog_fired = True
+                        if self._pending_inspect is None:
+                            focus = self._click_focus if self.stall_reason == "same_zone_click" else None
+                            self._pending_inspect = ("watchdog", focus)
                         self._pending_watchdog_hint = msg
                         watchdog_hint = msg
 
@@ -696,6 +810,9 @@ class TaskProgress:
         return None
 
     def observe(self, action: ActionCommand | None, jpeg: bytes, *, frame_luma: bytes | None = None) -> None:
+        self._click_focus = (
+            (int(action.args["x"]), int(action.args["y"])) if action and action.verb in _CLICK_VERBS else None
+        )
         self.wait_source = jpeg if action and action.verb == "wait" else None
         self.wait_source_luma = frame_luma if self.wait_source is not None else None
         if self.wait_source is None:
@@ -722,6 +839,7 @@ class TaskProgress:
         after_jpeg: bytes | None = None,
         frame_luma: bytes | None = None,
         after_luma: bytes | None = None,
+        verified_pixel_change: bool = False,
     ) -> ClickZoneState | None:
         """Track click/double_click/right_click outcomes inside a 16px pixel radius."""
         if action.verb not in _CLICK_VERBS:
@@ -732,10 +850,12 @@ class TaskProgress:
         x_px, y_px = _norm_to_px(x_norm, y_norm, frame_w, frame_h)
 
         # If a non-failed click genuinely moved the screen forward, drop stale dead zones.
-        if (
-            not failed
-            and after_jpeg is not None
-            and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
+        if not failed and (
+            verified_pixel_change
+            or (
+                after_jpeg is not None
+                and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
+            )
         ):
             self.click_zones.clear()
             return None
@@ -771,7 +891,7 @@ class TaskProgress:
                 zone.failed_hits += 1
             zone.last_reason = receipt or zone.last_reason
             if zone.hits >= 2:
-                self.needs_inspect = True
+                self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
                 zone.prompted = False
             return zone
 
@@ -818,13 +938,12 @@ class TaskProgress:
             self.click_zones.remove(zone)
             return None
         self._blocked_zone_hits += 1
-        self.needs_inspect = True
+        self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
         return zone
 
-    def consume_inspect_flag(self) -> bool:
-        flag = self.needs_inspect
-        self.needs_inspect = False
-        return flag
+    def consume_inspect_flag(self) -> tuple[str, tuple[int, int] | None] | None:
+        request, self._pending_inspect = self._pending_inspect, None
+        return request
 
     def limit_message(
         self,
@@ -842,7 +961,9 @@ class TaskProgress:
             sub = reason.split(":", 1)[1]
             cause_map = {
                 "oscillation": "界面在历史状态间来回循环且无新产出",
+                "click_cycle": "反复点击同一组按键/区域循环未推进目标",
                 "page_revisit": "重复访问同一页面且无新产出",
+                "scroll_no_displacement": "连续滚动但画面未产生位移（可能已触底或当前控件不响应滚轮）",
                 "scroll_no_progress": f"连续同向滚动 {self.scrolls} 次未产生新进展",
                 "wait_no_change": "连续等待画面仍无变化",
                 "internal_loop": "连续仅记录笔记未推进外部操作",
@@ -911,11 +1032,12 @@ class TaskProgress:
                 continue
             if zone.hits >= 2 and not zone.prompted:
                 zone.prompted = True
-                self.needs_inspect = True
+                if self.stall_reason not in ("oscillation", "page_revisit"):
+                    self._pending_inspect = ("click_loop", (zone.x_norm, zone.y_norm))
                 reason = f"（原因：{zone.last_reason}）" if zone.last_reason else ""
                 hints.append(
-                    f"连续 {zone.hits} 次在 ({zone.x_norm}, {zone.y_norm}) 同一区域点击无进展或失败{reason}。"
-                    "禁止继续重复点击该区域或原地打转；已切换高分画面 inspect，请核对当前界面或弹窗后换路、改用快捷键或询问用户。"
+                    f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击无进展或失败{reason}。"
+                    "禁止继续重复点击该区域或原地打转；请核对当前界面或弹窗后换路、改用快捷键或询问用户。"
                 )
         if self._pending_watchdog_hint:
             hints.append(self._pending_watchdog_hint)

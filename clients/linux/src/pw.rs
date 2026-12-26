@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use pipewire as pw;
@@ -24,11 +25,12 @@ use pw::spa::pod::Pod;
 
 use crate::pixels::PixelFormat;
 use crate::portal::{
-    FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, publish_frame, stream_failed, wait_for_first_frame,
+    FIRST_FRAME_TIMEOUT, LatestFrame, Link, RemoteNode, Stream, link_target, publish_frame_state, read_frame_state,
+    stream_failed, terminate_frame_state, wait_for_first_frame,
 };
 use crate::portal_dbus::{FrameSource, RawFrame};
 
-type Latest = Arc<Mutex<Option<RawFrame>>>;
+type Latest = Arc<Mutex<LatestFrame<RawFrame>>>;
 
 // Spelled out: the `pw::keys` constants for these sit behind newer
 // pipewire-rs version features than this crate enables.
@@ -47,16 +49,18 @@ const VIDEO_FLAG_MODIFIER: u32 = 1 << 2;
 pub struct PipeWireFrames {
     latest: Latest,
     stop: pw::channel::Sender<()>,
+    stop_requested: Arc<AtomicBool>,
 }
 
 impl FrameSource for PipeWireFrames {
-    fn latest(&self) -> Option<RawFrame> {
-        self.latest.lock().ok()?.clone()
+    fn latest(&self) -> Result<Option<RawFrame>, String> {
+        read_frame_state(&self.latest)
     }
 }
 
 impl Drop for PipeWireFrames {
     fn drop(&mut self) {
+        self.stop_requested.store(true, Ordering::Release);
         let _ = self.stop.send(());
     }
 }
@@ -228,10 +232,12 @@ impl PipeWireFrames {
     pub fn start(fd: zbus::zvariant::OwnedFd, portal_stream: &Stream) -> Result<PipeWireFrames, String> {
         let portal_stream = portal_stream.clone();
         let fd: std::os::fd::OwnedFd = fd.into();
-        let latest: Latest = Arc::new(Mutex::new(None));
+        let latest: Latest = Arc::new(Mutex::new(LatestFrame::Pending));
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let (stop, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel();
         let shared = latest.clone();
+        let stop_worker = Arc::clone(&stop_requested);
         std::thread::Builder::new()
             .name("freefall-pipewire".into())
             .spawn(move || {
@@ -284,19 +290,47 @@ impl PipeWireFrames {
                     Ok(s) => s,
                     Err(e) => return fail(&ready_tx, e),
                 };
+                let had_first_frame = Arc::new(AtomicBool::new(false));
                 let first_frame = ready_tx.clone();
+                let first_seen_proc = Arc::clone(&had_first_frame);
                 let failed = ready_tx.clone();
+                let state_cb = Arc::clone(&shared);
+                let stop_cb = Arc::clone(&stop_worker);
+                let first_cb = Arc::clone(&had_first_frame);
+                let quit_cb = mainloop.clone();
+                let shared_proc = Arc::clone(&shared);
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
                         format: None,
                         size: [0, 0],
                         linear: false,
                     })
-                    .state_changed(move |_, _, _, new| {
-                        // Format negotiation failing ("no more input formats",
-                        // public #1495) ends here; no frame would ever come.
-                        if let pw::stream::StreamState::Error(e) = new {
-                            let _ = failed.send(Err(stream_failed(&e)));
+                    .state_changed(move |_, _, old, new| {
+                        // Format negotiation failure or mid-session stream error / disconnect:
+                        // surface terminal state immediately so PortalCapture::grab never
+                        // keeps serving a frozen old frame.
+                        match new {
+                            pw::stream::StreamState::Error(e) => {
+                                let msg = stream_failed(&e);
+                                eprintln!("ERROR stardive pipewire_state state=error old={old:?} detail={msg}");
+                                terminate_frame_state(&state_cb, msg, &failed);
+                                quit_cb.quit();
+                            }
+                            pw::stream::StreamState::Unconnected
+                                if !stop_cb.load(Ordering::Acquire)
+                                    && (first_cb.load(Ordering::Acquire)
+                                        || matches!(
+                                            old,
+                                            pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
+                                        )) =>
+                            {
+                                let msg =
+                                    "pipewire: the capture stream disconnected (Unconnected); capture stopped".into();
+                                eprintln!("ERROR stardive pipewire_state state=unconnected old={old:?}");
+                                terminate_frame_state(&state_cb, msg, &failed);
+                                quit_cb.quit();
+                            }
+                            _ => {}
                         }
                     })
                     .param_changed(|_, n, id, param| {
@@ -351,7 +385,8 @@ impl PipeWireFrames {
                             format,
                             data,
                         };
-                        publish_frame(&shared, frame, &first_frame);
+                        first_seen_proc.store(true, Ordering::Release);
+                        publish_frame_state(&shared_proc, frame, &first_frame);
                     })
                     .register();
                 let _listener = match listener {
@@ -379,10 +414,21 @@ impl PipeWireFrames {
                     return fail(&ready_tx, e);
                 }
                 mainloop.run();
+                if !stop_worker.load(Ordering::Acquire) {
+                    terminate_frame_state(
+                        &shared,
+                        "pipewire: capture loop ended unexpectedly; capture stopped".into(),
+                        &ready_tx,
+                    );
+                }
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
         // Construct before waiting so Drop also stops the loop on timeout.
-        let frames = PipeWireFrames { latest, stop };
+        let frames = PipeWireFrames {
+            latest,
+            stop,
+            stop_requested,
+        };
         wait_for_first_frame(&ready_rx, FIRST_FRAME_TIMEOUT)?;
         Ok(frames)
     }

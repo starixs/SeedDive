@@ -1,8 +1,9 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
-import base64
 import asyncio
+import base64
 import json
+import math
 import os
 import re
 import sys
@@ -15,7 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops
 from .. import draw
 from ..windows_timing import mark as timeline_mark
 from ..act.quartz import RecordingBackend
@@ -44,6 +45,7 @@ from ..commands import (
 from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
+from ..skydive import vision
 from ..act.keys import normalize_key
 from freefall.safety.gate import (
     AX_FOCUS_FAILED,
@@ -216,14 +218,25 @@ _COPY_MAPPING = ("display", "scale", "region")
 
 
 def _copy_view_changed(frame, latest):
-    return (
-        latest is None
-        or (frame.width, frame.height) != (latest.width, latest.height)
-        or any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
-    )
+    if latest is None or any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING):
+        return True
+    if (frame.width, frame.height) == (latest.width, latest.height):
+        return False
+    # Same shared surface across inspect (2048px) and cruise (1280px or 32px-aligned)
+    # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
+    if not vision.matches_capture_sizes(frame, latest):
+        return True
+    from ..skydive.progress import _frame_stalled
+
+    fl = vision.frame_tile_grid_luma(frame)
+    ll = vision.frame_tile_grid_luma(latest)
+    if fl is None or ll is None:
+        return True
+    return not _frame_stalled(frame.jpeg, latest.jpeg, before_luma=fl, after_luma=ll)
 
 
 _STALE_CHANNEL_THRESHOLD = 16
+_STALE_THRESHOLD_LUT = [255 if i > _STALE_CHANNEL_THRESHOLD else 0 for i in range(256)]
 _CARET_MAX_WIDTH = 4
 _CARET_MAX_PIXELS = 68
 
@@ -232,33 +245,50 @@ def _patch_changed(a_img, b_img, *, single_point: bool) -> bool:
     w, h = a_img.size
     if w <= 0 or h <= 0 or b_img.size != (w, h):
         return True
-    a = a_img.convert("RGB").tobytes()
-    b = b_img.convert("RGB").tobytes()
-    if a == b:
+    diff = ImageChops.difference(a_img.convert("RGB"), b_img.convert("RGB"))
+    if diff.getbbox() is None:
         return False
-    min_x, max_x = w, -1
-    changed = 0
-    threshold = _STALE_CHANNEL_THRESHOLD
-    for idx in range(0, len(a), 3):
-        if (
-            abs(a[idx] - b[idx]) > threshold
-            or abs(a[idx + 1] - b[idx + 1]) > threshold
-            or abs(a[idx + 2] - b[idx + 2]) > threshold
-        ):
-            changed += 1
-            px = (idx // 3) % w
-            if px < min_x:
-                min_x = px
-            if px > max_x:
-                max_x = px
-    if changed == 0:
+    r, g, b = diff.split()
+    level = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    mask = level.point(_STALE_THRESHOLD_LUT)
+    bbox = mask.getbbox()
+    if bbox is None:
         return False
     # A blinking vertical text caret inside an input box toggles a narrow bar
     # (<= 4 px wide including JPEG edge halo) without moving the target control.
     # Never exempt drags or wider UI changes.
-    if single_point and changed <= _CARET_MAX_PIXELS and (max_x - min_x + 1) <= _CARET_MAX_WIDTH:
-        return False
+    if single_point and (bbox[2] - bbox[0]) <= _CARET_MAX_WIDTH:
+        changed = mask.histogram()[255]
+        if changed <= _CARET_MAX_PIXELS:
+            return False
     return True
+
+
+def _stale_needs_decode(cmd, frame, latest, now) -> bool:
+    if cmd.verb == "copy":
+        return (
+            latest is not None
+            and not any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
+            and (frame.width, frame.height) != (latest.width, latest.height)
+            and vision.matches_capture_sizes(frame, latest)
+        )
+    if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in READS_ITS_FRAME:
+        return False
+    point = target(cmd, frame)
+    if not point or latest is frame or latest is None:
+        return False
+    if (frame.width, frame.height) != (latest.width, latest.height):
+        return False
+    if any(frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
+        return False
+    return now - frame.t > 1.5 and frame.jpeg != latest.jpeg
+
+
+async def _stale_async(cmd, frame, latest, now) -> bool:
+    """Offload JPEG decode + ImageChops diff off the event loop when pixel comparison is needed."""
+    if _stale_needs_decode(cmd, frame, latest, now):
+        return await asyncio.to_thread(stale, cmd, frame, latest, now)
+    return stale(cmd, frame, latest, now)
 
 
 def stale(cmd, frame, latest, now):
@@ -372,7 +402,7 @@ def _bind_windows_field(cmd, table, previous):
     return (table, n) if cmd.verb == "el_focus" else None
 
 
-def _approval_mismatch(frame, latest, now):
+def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
         or latest is None
@@ -381,9 +411,11 @@ def _approval_mismatch(frame, latest, now):
         or "display" not in latest.meta
     ):
         return "age"
-    if (frame.width, frame.height) != (latest.width, latest.height) or any(
-        frame.meta.get(k) != latest.meta.get(k) for k in ("display", "region", "scale", "windows", "hold_generation")
-    ):
+    if not vision.same_surface_geometry(frame, latest):
+        return "geometry"
+    if (frame.width, frame.height) != (latest.width, latest.height):
+        if allow_scaled_surface and vision.matches_capture_sizes(frame, latest):
+            return "pixels"
         return "geometry"
     if latest.jpeg != frame.jpeg:
         return "pixels"
@@ -984,8 +1016,12 @@ class LiveStep:
     elapsed_credit_ms: float | None = None
     readonly_mode: bool | None = None
     sensitive_intent: bool | None = None
+    confirm_handoff: bool | None = None
+    confirm_token: str | None = None
+    confirm_pending: tuple[str, str] | None = None
     text_target: str | WindowsField | None = None
     text_verified: bool = False
+    clipboard_verified: bool = False
     sent: bool = False
     not_executed: bool = False
     acknowledged_at: float | None = None
@@ -1003,6 +1039,16 @@ class LiveStep:
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
+        if (
+            reply
+            and reply.get("ok") is False
+            and error_code(reply.get("error")) == "local_ax_guard_confirm"
+            and isinstance(observed, dict)
+        ):
+            token = observed.get("confirm_token")
+            summary = observed.get("confirm_summary")
+            if isinstance(token, str) and token and isinstance(summary, str) and summary:
+                self.confirm_pending = (token, summary)
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
@@ -1030,7 +1076,12 @@ class LiveStep:
         # A caret blink elsewhere need not invalidate a click. The native
         # client checks the target region and process just before posting.
         latest = session.ring.newest()
-        mismatch = _approval_mismatch(self.source, latest, session.clock.now())
+        mismatch = _approval_mismatch(
+            self.source,
+            latest,
+            session.clock.now(),
+            allow_scaled_surface=session.direct_live_client,
+        )
         if self.after_click is not None and session.platform == "windows":
             return (
                 typing
@@ -1122,6 +1173,13 @@ class WireSink(Executor):
                 self.held.keys.append(key)
 
     async def execute(self, cmd, frame):
+        result = await self._execute(cmd, frame)
+        step = self.live_step
+        if step is not None and not step.sent and result.error and step.error == "not_dispatched":
+            step.error = error_code(result.error)
+        return result
+
+    async def _execute(self, cmd, frame):
         s = self.s
         # Only a Background field write can use the proof. Even a refused line expires it.
         check_field = cmd.verb == "el_type" and s.mode == "background" and bool(s.target_app)
@@ -1166,7 +1224,7 @@ class WireSink(Executor):
         if approved:
             s.desktop_approval = None
         if desktop_draw and not self.stopping():
-            if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+            if await _stale_async(cmd, frame, s.ring.newest(), s.clock.now()):
                 if approved:
                     return _expired_approval(s, cmd, "point")
                 return ExecResult(cmd, error="stale_target")
@@ -1257,11 +1315,19 @@ class WireSink(Executor):
             # intervening frame. Do not give it a second, shorter deadline.
             if not await action.check_target(cmd):
                 return ExecResult(cmd, error="stale_target")
-            outdated = stale(cmd, frame, s.ring.newest(), s.clock.now())
+            outdated = await _stale_async(cmd, frame, s.ring.newest(), s.clock.now())
         else:
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
-            outdated = not check_approval and await self._stale_target(cmd, frame)
+            # A direct live client (macOS Skydive) performs native sub-millisecond
+            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll/move;
+            # skip redundant server-side Pillow JPEG decoding only for those natively guarded verbs.
+            skip_server_pixel_stale = bool(
+                self.live_step is not None
+                and s.direct_live_client
+                and cmd.verb in ("click", "double", "drag", "scroll", "move")
+            )
+            outdated = not check_approval and not skip_server_pixel_stale and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
             if resolve_platform(s.platform) != "macos":
                 return ExecResult(cmd, error="focus_unverified")
@@ -1574,10 +1640,24 @@ class WireSink(Executor):
                     item["readonly_mode"] = step.readonly_mode
                 if step.sensitive_intent is not None:
                     item["sensitive_intent"] = step.sensitive_intent
+                if step.confirm_handoff is not None:
+                    item["confirm_handoff"] = step.confirm_handoff
+                if step.confirm_token is not None:
+                    item["confirm_token"] = step.confirm_token
             step.sent = True
             step.error = "no_ack"
             if self.gate is not None:
                 self.gate.ordinary_allow = None
+        if (
+            cmd.verb == "wait"
+            and "elapsed_credit_ms" not in item
+            and verified_private is None
+            and self.strategy_guard is None
+            and not (step and step.after_click and s.platform == "windows")
+        ):
+            raw_elapsed = (s.clock.now() - frame.t) * 1000.0
+            if math.isfinite(raw_elapsed) and raw_elapsed > 0.0:
+                item["elapsed_credit_ms"] = round(raw_elapsed, 1)
         s.sent_cmd_id = s.cmd_id
         if desktop:
             # Record only dispatched steps, with the checked target and no typed content.
@@ -1641,11 +1721,17 @@ class WireSink(Executor):
             if step and reply:
                 step.error = error_code(error)
                 observed_err = reply.get("observed")
-                if (
-                    reply.get("ok") is False
-                    and isinstance(observed_err, dict)
-                    and observed_err.get("via") == "none"
-                    and observed_err.get("posted", "0") == "0"
+                if reply.get("ok") is False and (
+                    (
+                        isinstance(observed_err, dict)
+                        and observed_err.get("via") == "none"
+                        and observed_err.get("posted", "0") == "0"
+                    )
+                    or (
+                        observed_err is None
+                        and step.error
+                        in ("readonly_mode", "stale_context", "local_ax_guard_cancelled", "local_ax_guard_timeout")
+                    )
                 ):
                     step.not_executed = True
             if _windows_desktop(s):
@@ -1801,6 +1887,13 @@ class WireSink(Executor):
             elif step.after_click and s.direct_live_client and resolve_platform(s.platform) == "macos":
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
+            elif (
+                cmd.verb == "copy"
+                and isinstance(observed, dict)
+                and observed.get("via") == "clipboard"
+                and observed.get("copied") == "picture"
+            ):
+                step.clipboard_verified = True
             step.acknowledged_at = s.clock.now()
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
@@ -1824,7 +1917,7 @@ class WireSink(Executor):
                 delay = {"0": 0.65, "1": 0.2}.get(os.getenv("STARDIVE_PACE"), 0)
                 if delay:
                     await asyncio.sleep(delay)
-        if cmd.verb == "copy" and not self.clipboard_said:
+        if cmd.verb == "copy" and not self.clipboard_said and step is None:
             # The picture replaced whatever the user had copied: say so, once per task.
             self.clipboard_said = True
             await s.emit("say", text=CLIPBOARD_NOTICE)
@@ -1870,7 +1963,7 @@ class WireSink(Executor):
             pending = latest if frame.meta.get("meta_received") else frame
             if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
                 return True
-        return stale(cmd, frame, latest, s.clock.now())
+        return await _stale_async(cmd, frame, latest, s.clock.now())
 
 
 # Client refusals the planner can work around. Nothing was posted for any of
@@ -1885,8 +1978,9 @@ RECOVERY_HINTS = {
     "or notification area button. Never repeat open or guess between icons. Verify the foreground after activation.",
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
-    "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
-    "in an app that is already open.",
+    "open_not_found": "no app or folder has that name on this computer. Nothing was posted. Use the exact "
+    "installed app name as shown in the Start menu in the computer's display language, never a translation: "
+    "on a Chinese Windows write the Chinese name. Or do the job in an app that is already open.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -1908,11 +2002,14 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if mode == "drive" and error == "open_needs_location":
-        return RECOVERY_HINTS[error]
+    base = error.split(":")[0].strip() if isinstance(error, str) else None
+    # Both are refused during lookup, before any input is posted: letting the
+    # planner try again (capped by MAX_RECOVERIES) is safe even in Drive mode.
+    if mode == "drive" and base in ("open_needs_location", "open_not_found"):
+        return RECOVERY_HINTS[base]
     if not isinstance(error, str) or mode != "background":
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    return RECOVERY_HINTS.get(base)
 
 
 def client_to_session(at, frame):
@@ -2189,9 +2286,7 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.trace_receipt = self._progress
-            self.executor.folder_context = lambda: (
-                (self.task, self.table) if self._navigation else (None, None)
-            )
+            self.executor.folder_context = lambda: (self.task, self.table) if self._navigation else (None, None)
             self.executor.releasing = lambda: self._releasing
 
     @contextmanager
@@ -3031,8 +3126,8 @@ class SessionBrain(Brain):
         table = None
         commands = parse()
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
-        direct = self.executor.live_action is not None
-        if self.elements and not direct and not spoken:
+        live_batch = self.executor.live_action is not None or self.executor.live_step is not None
+        if self.elements and not live_batch and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
             if table is not None:
                 commands = parse(table)
@@ -3044,14 +3139,14 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements and spoken and not direct:
+                    if self.elements and spoken and not live_batch:
                         # Let a queued Stop run before the next line is announced.
                         await asyncio.sleep(0)
                     elif (
                         self.elements
                         and not self.gate.direct
                         and (
-                            not direct
+                            self.executor.live_action is None
                             or (
                                 self.executor.s.mode in ("drive", "background")
                                 and cmd.verb in ("click", "double", "drag")
@@ -3070,8 +3165,10 @@ class SessionBrain(Brain):
                         # On timeout wait_for may return the previous table.
                         # Never clear a potential Send click using an old label.
                         # A canvas that never provided tables still uses pixels.
+                        # LiveStep has its own target checks, including the Windows
+                        # private-click refusal when the latest table is missing.
                         if (
-                            direct
+                            self.executor.live_action is not None
                             and self.elements.received
                             and (self.table is None or self.table.frame_seq < newest.seq)
                         ):

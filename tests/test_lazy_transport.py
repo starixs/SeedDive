@@ -299,3 +299,48 @@ def test_cancel_never_closes_replacement_socket(setup):
         await transport.close()
 
     run_virtual(run)
+
+
+def test_revoke_mid_burst_stops_before_next_chunk(monkeypatch):
+    """Revoking authorization during a large buffered burst must stop before the next 200ms slice."""
+
+    class PausingPeer(Peer):
+        def __init__(self):
+            super().__init__()
+            self.first_sent = asyncio.Event()
+            self.unblock = asyncio.Event()
+
+        async def send(self, raw):
+            await super().send(raw)
+            if self.sent[-1]["type"] == "input_audio_buffer.append" and not self.first_sent.is_set():
+                self.first_sent.set()
+                await self.unblock.wait()
+
+    async def run():
+        peer = PausingPeer()
+
+        async def dial(*args, **kwargs):
+            return peer
+
+        monkeypatch.setattr(wire, "ws_connect", dial)
+        context = ContextManager()
+        adapter = wire.QwenRealtimeAdapter("test")
+        allow = [True]
+        transport = LazyTransport(adapter, context, allowed=lambda epoch, uid: allow[0])
+        try:
+            burst = b"\x01\x02" * (16000 * 5)  # 160,000 B = 25 chunks of 6,400 B
+            await transport.send(1, 1, 0, burst)
+            await asyncio.wait_for(peer.first_sent.wait(), 3)
+            allow[0] = False
+            peer.unblock.set()
+            with pytest.raises(PermissionError, match="audio scope expired"):
+                await transport.commit(1, 1, audio_pcm=burst)
+            appends = [e for e in peer.sent if e["type"] == "input_audio_buffer.append"]
+            assert len(appends) == 1
+            assert len(peer.audio) == 6400
+            assert not any(e["type"] == "input_audio_buffer.commit" for e in peer.sent)
+        finally:
+            await transport.close()
+            context.store.close()
+
+    asyncio.run(run())

@@ -35,21 +35,36 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import ssl
 import time
+from collections import deque
 from contextlib import suppress
 from io import BytesIO
 from typing import Any, AsyncIterator, Callable, Sequence
 
 import certifi
-from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from ..config import ws_proxy
-from ..providers.base import ProviderError
-from ..redact import redact
-from ..types import Frame, ToolSpec
-from .base import LiveEvent, MissingLiveKey, Usage, resample_pcm16
+from freefall.config import ws_proxy
+from freefall.live.base import LiveEvent, MissingLiveKey, Usage, resample_pcm16
+from freefall.providers._http import (
+    WS_CLOSE_TIMEOUT_S,
+    WS_SEND_TIMEOUT_S,
+    is_unrecoverable_ws_close_code,
+    no_redirect_ws_connect as connect,
+    ws_aexit_bounded,
+    ws_send_bounded,
+)
+from freefall.providers.base import ProviderError
+from freefall.redact import redact
+from freefall.types import Frame, ToolSpec
+
+_log = logging.getLogger(__name__)
+RECONNECT_STORM_WINDOW_S = 60.0
+RECONNECT_STORM_LIMIT = 5
+RECONNECT_BACKOFF_BASE_S = 0.5
+RECONNECT_BACKOFF_MAX_S = 4.0
 
 DEFAULT_MODEL = "gemini-live-duplex-1"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -151,6 +166,15 @@ class GeminiInteractionsBackend:
         self._keepalive: asyncio.Task | None = None
         self._last_audio = -1e9
         self._closed = False
+        self._closed_event = asyncio.Event()
+        self._disconnect_times: deque[float] = deque()
+        self._reconnect_window_s: float = RECONNECT_STORM_WINDOW_S
+        self._max_rapid_disconnects: int = RECONNECT_STORM_LIMIT
+        self._reconnect_backoff_base_s: float = RECONNECT_BACKOFF_BASE_S
+        self._reconnect_backoff_max_s: float = RECONNECT_BACKOFF_MAX_S
+        self._send_timeout_s: float = WS_SEND_TIMEOUT_S
+        self._close_timeout_s: float = WS_CLOSE_TIMEOUT_S
+        self._requires_reconnection = False
         self._system = ""
         self._tools: tuple[ToolSpec, ...] = ()
         self.interaction_id: str | None = None
@@ -197,13 +221,17 @@ class GeminiInteractionsBackend:
         except BaseException:
             self._pending.clear()
             with suppress(Exception):  # preserve the setup failure or cancellation
-                await cm.__aexit__(None, None, None)
+                await ws_aexit_bounded(cm, ws, timeout_s=self._close_timeout_s)
             raise
+        # Backoff and lock contention belong to the old transport, not the
+        # new socket's idle interval. Start its budget at acknowledgement.
+        self._last_audio = self._clock()
         self._cm, self._ws = cm, ws
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self._system, self._tools = system, tuple(tools)
         self._closed = False
+        self._closed_event.clear()
         async with self._lock:
             await self._attach(create_event(self.model, system, tools, thinking=self.thinking, voice=self.voice))
         self._keepalive = asyncio.create_task(self._keep_alive())
@@ -227,8 +255,19 @@ class GeminiInteractionsBackend:
                         return
                     self._pending.append(ev)  # early output, delivered by events()
 
-    async def _reconnect(self) -> bool:
+    async def _wait_backoff(self, delay_s: float) -> bool:
+        if delay_s <= 0:
+            return not self._closed
+        with suppress(TimeoutError):
+            async with asyncio.timeout(delay_s):
+                await self._closed_event.wait()
+        return not self._closed
+
+    async def _reconnect(self, *, close_code: int | None = None, proactive: bool = False) -> bool:
         """Server drained the stream leg: attach again to the same interaction."""
+        if is_unrecoverable_ws_close_code(close_code):
+            _log.warning("gemini_interactions_reconnect_aborted_unrecoverable code=%s", close_code)
+            return False
         # A send can still own the lock when the reader starts reconnecting.
         # Writers behind us must count this time even while _ws is still set.
         self._pending_reconnects += 1
@@ -236,14 +275,44 @@ class GeminiInteractionsBackend:
             async with self._lock:
                 if not self.interaction_id or self._closed:
                     return False
-                old, self._cm, self._ws = self._cm, None, None
+                old, old_ws, self._cm, self._ws = self._cm, self._ws, None, None
                 if old is not None:
-                    try:
-                        await old.__aexit__(None, None, None)
-                    except Exception:
-                        pass
+                    await ws_aexit_bounded(old, old_ws, timeout_s=self._close_timeout_s)
                 if self._closed:  # close() may have run while the old socket was exiting
                     return False
+                now = self._clock()
+                cutoff = now - self._reconnect_window_s
+                while self._disconnect_times and self._disconnect_times[0] < cutoff:
+                    self._disconnect_times.popleft()
+                self._disconnect_times.append(now)
+                recent = len(self._disconnect_times)
+                if recent >= self._max_rapid_disconnects:
+                    _log.warning(
+                        "gemini_interactions_reconnect_storm_stopped disconnects=%d window_s=%.1f",
+                        recent,
+                        self._reconnect_window_s,
+                    )
+                    raise ProviderError(
+                        f"Gemini Live Interactions stopped reconnecting after {recent} rapid disconnects within "
+                        f"{int(self._reconnect_window_s)}s"
+                    )
+                if proactive and recent == 1:
+                    delay_s = 0.0
+                else:
+                    step = (recent - 1) if proactive else recent
+                    delay_s = min(
+                        self._reconnect_backoff_max_s,
+                        self._reconnect_backoff_base_s * (2 ** max(0, step - 1)),
+                    )
+                if delay_s > 0:
+                    _log.info(
+                        "gemini_interactions_reconnect_backoff attempt=%d delay_s=%.2f code=%s",
+                        recent,
+                        delay_s,
+                        close_code,
+                    )
+                    if not await self._wait_backoff(delay_s):
+                        return False
                 try:
                     await self._attach({"event_type": "interaction.connect", "id": self.interaction_id})
                 except Exception:
@@ -291,14 +360,21 @@ class GeminiInteractionsBackend:
             self._lock.release()
 
     async def _write(self, ws, payload: dict) -> None:
-        await ws.send(json.dumps(payload, separators=(",", ":")))
+        await ws_send_bounded(ws, json.dumps(payload, separators=(",", ":")), timeout_s=self._send_timeout_s)
         self.last_send_at = self._clock()
 
     async def _keep_alive(self) -> None:
         silence = base64.b64encode(bytes(int(IN_RATE * KEEPALIVE_S) * 2)).decode()
         while not self._closed:
             await asyncio.sleep(KEEPALIVE_S)
-            if self._clock() - self._last_audio >= KEEPALIVE_S and self._ws is not None:
+            # A keepalive is expendable. Never queue it behind a real write
+            # or let an old socket's timer wait across a reconnect.
+            if (
+                self._ws is not None
+                and not self._pending_reconnects
+                and not self._lock.locked()
+                and self._clock() - self._last_audio >= KEEPALIVE_S
+            ):
                 try:
                     await self._send({"event_type": "input.audio.append", "data": silence})
                 except Exception:
@@ -353,8 +429,18 @@ class GeminiInteractionsBackend:
                 try:
                     raw = await ws.recv()
                 except ConnectionClosed as exc:
-                    if not self._closed and await self._reconnect():
-                        continue
+                    close = exc.rcvd or exc.sent
+                    code = close.code if close is not None else None
+                    proactive = self._requires_reconnection
+                    self._requires_reconnection = False
+                    if not self._closed:
+                        try:
+                            if await self._reconnect(close_code=code, proactive=proactive):
+                                continue
+                        except ProviderError as storm_exc:
+                            yield LiveEvent("error", text=str(storm_exc))
+                            yield LiveEvent("closed")
+                            return
                     if not self._closed:
                         yield LiveEvent("error", text=str(self._closed_error(exc)))
                     yield LiveEvent("closed")
@@ -368,6 +454,9 @@ class GeminiInteractionsBackend:
 
     def _map(self, ev: dict, sources: dict[str, str]) -> list[LiveEvent]:
         kind = ev.get("event_type", "")
+        if kind == "interaction.requires_reconnection":
+            self._requires_reconnection = True
+            return []
         if kind == "output.audio.append":
             data = ev.get("data")
             return [LiveEvent("audio_out", audio=base64.b64decode(data))] if data else []
@@ -449,22 +538,21 @@ class GeminiInteractionsBackend:
 
     async def close(self) -> None:
         self._closed = True
+        self._closed_event.set()
         if self._keepalive is not None:
             self._keepalive.cancel()
             await asyncio.gather(self._keepalive, return_exceptions=True)
             self._keepalive = None
         if self._ws is not None:
-            try:
-                async with asyncio.timeout(2):
-                    await self._ws.send(json.dumps({"event_type": "interaction.complete"}))
-            except Exception:
-                pass
-        cm, self._cm, self._ws = self._cm, None, None
+            with suppress(Exception):
+                await ws_send_bounded(
+                    self._ws,
+                    json.dumps({"event_type": "interaction.complete"}),
+                    timeout_s=self._close_timeout_s,
+                )
+        cm, ws, self._cm, self._ws = self._cm, self._ws, None, None
         if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+            await ws_aexit_bounded(cm, ws, timeout_s=self._close_timeout_s)
 
 
 def create(model: str, config, **kw) -> GeminiInteractionsBackend:

@@ -445,3 +445,91 @@ def test_planner_brain_emits_sanitized_per_turn_and_end_traces():
     assert "verbs=inspect" in traces[0] and "zooms=0" in traces[0]
     assert "turn=2" in traces[1] and "zooms=1" in traces[1] and "done" in traces[1] and "type" in traces[1]
     assert "ev=turn_end" in traces[2] and "outcome=done" in traces[2] and "turns=2" in traces[2]
+
+
+def test_agent_trace_preserves_ws_code_and_speaker_rejected_fields():
+    err_line = format_agent_trace(
+        ts="2026-12-26T05:00:00Z",
+        agent="skydive",
+        sid="abcd1234",
+        turn=1,
+        step=1,
+        idx=0,
+        ev="step",
+        **{"in": "voice"},
+        mode="drive",
+        ctrl="failed",
+        rcpt=["error"],
+        err="ConnectionClosedError",
+        code=4400,
+    )
+    assert "err=ConnectionClosedError code=4400" in err_line
+    assert sanitize_agent_trace_line(err_line) == err_line
+
+    spk_line = format_agent_trace(
+        ts="2026-12-26T05:00:01Z",
+        agent="skydive",
+        sid="abcd1234",
+        ev="speaker_rejected",
+        **{"in": "voice"},
+        mode="drive",
+        voiced_ms=600,
+        speaker_reason="mismatch",
+        speaker_similarity=0.25,
+    )
+    assert "ev=speaker_rejected" in spk_line
+    assert "voiced_ms=600 speaker_reason=mismatch speaker_similarity=0.250" in spk_line
+    assert sanitize_agent_trace_line(spk_line) == spk_line
+
+    kept, left = filter_diagnostic_log_lines("\n".join([err_line, spk_line]))
+    assert kept == [err_line, spk_line] and left == 0
+
+    for bad in (
+        "agent.trace ts=2026-12-26T05:00:00Z agent=skydive ev=step code=abc",
+        "agent.trace ts=2026-12-26T05:00:00Z agent=skydive ev=speaker_rejected speaker_reason=secret",
+        "agent.trace ts=2026-12-26T05:00:00Z agent=skydive ev=speaker_rejected speaker_similarity=1.500",
+    ):
+        assert sanitize_agent_trace_line(bad) is None, bad
+
+
+def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400(monkeypatch, capsys):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+    from test_fastbrain_full_duplex_e2e import OTHER, OWNER, VOICE, _Peer, _Turn, live, make_lock
+
+    async def run():
+        # 1. Speaker rejection emits sanitized ev=speaker_rejected to stderr (brain.log) even without flywheel.
+        bystander = OWNER * 0.25 + OTHER * (1 - 0.25**2) ** 0.5
+        async with live(monkeypatch, [], make_lock(lambda _: bystander)) as (a, _c, mic, _d):
+            assert a.flywheel is None
+            await mic.say(None, 30)
+
+        # 2. Live push_live_audio 4400 error emits sanitized ev=step err=ConnectionClosedError code=4400 to stderr.
+        class _FailAppendPeer(_Peer):
+            async def send(self, raw):
+                await super().send(raw)
+                if self.sent[-1].get("type") == "input_audio_buffer.append":
+                    raise ConnectionClosedError(Close(4400, "private-secret-marker"), None, None)
+
+        async with live(monkeypatch, [_FailAppendPeer([_Turn("done ok")])], make_lock(lambda _: OWNER)) as (
+            a2,
+            _c2,
+            mic2,
+            _d2,
+        ):
+            for _ in range(56):
+                mic2.now += 0.02
+                a2.feed_audio_packet(VOICE, round(mic2.now * 50), mic2.now)
+                await asyncio.sleep(0.005)
+            await a2.duplex.events.join()
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    traces = [ln for ln in err.splitlines() if ln.startswith("agent.trace ")]
+    spk = [ln for ln in traces if "ev=speaker_rejected" in ln]
+    ws4400 = [ln for ln in traces if "err=ConnectionClosedError" in ln and "code=4400" in ln]
+    assert spk and "speaker_reason=mismatch" in spk[0] and "speaker_similarity=0.250" in spk[0]
+    assert ws4400
+    for ln in (*spk, *ws4400):
+        assert sanitize_agent_trace_line(ln) == ln, ln
+        assert "private-secret-marker" not in ln

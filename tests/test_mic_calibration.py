@@ -226,6 +226,12 @@ def test_eval(monkeypatch, tmp_path):
     assert "影子独开" in format_eval_report(summary)
     log.write("utterance", dict(rows[1], close_reason="speaker_rejected", outcome="discarded"))
     assert sum(g["speaker_rejections"] for g in summarize_eval_log(path)) == 1
+    for spk_reason in ("buffer_limit", "invalid_pcm"):
+        log.write(
+            "utterance",
+            dict(rows[1], close_reason="speaker_rejected", outcome="discarded", speaker_reason=spk_reason),
+        )
+        assert json.loads(path.read_text().splitlines()[-1])["speaker_reason"] == spk_reason
     with path.open("ab") as f:
         f.write((raw.encode() * (2100000 // len(raw.encode()) + 1)))
     log.write("window", rows[0])
@@ -414,3 +420,47 @@ def test_detector_warmup_after_early_close():
         g.feed_packet(tone(3000))
     assert g.state == "open"
     assert g.noise_floor == g.shadow_noise_floor == 0
+
+
+def test_cancelled_queued_utterance_never_inherits_prior_speaker_verdict(monkeypatch, tmp_path):
+    """A newly opened utterance cancelled before speaker.begin_utterance must not inherit the prior mismatch."""
+    from test_fastbrain_full_duplex_e2e import OTHER, OWNER, SILENCE, VOICE, live, make_lock
+
+    path = tmp_path / "audio-eval.jsonl"
+    log = AudioEvalLog(
+        path,
+        meta=dict(
+            mic_uid="mic-1",
+            device_name="MacBook Mic",
+            calibrated=False,
+            sensitivity_mode="auto",
+            vad_backend="injected",
+            speaker_lock_enabled=True,
+        ),
+    )
+    bystander = OWNER * 0.25 + OTHER * np.sqrt(1 - 0.25**2)
+
+    async def run():
+        async with live(monkeypatch, [], make_lock(lambda _: bystander)) as (a, _client, mic, _dial):
+            a.duplex.audio_eval = log
+            await mic.say(None, 52)
+            for _ in range(5):
+                mic.now += 0.02
+                a.feed_audio_packet(SILENCE, round(mic.now * 50), mic.now)
+            # Open utterance 2 synchronously without yielding so speaker.begin_utterance has not run yet.
+            for _ in range(6):
+                mic.now += 0.02
+                a.feed_audio_packet(VOICE, round(mic.now * 50), mic.now)
+            assert a.duplex.gate.state == "open" and a.duplex.gate.utterance_id == 2
+            # Stale packet cancels utterance 2 before process() runs begin_utterance.
+            mic.now += 0.02
+            a.feed_audio_packet(VOICE, round(mic.now * 50), mic.now - 0.6)
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+    rows = [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+    utts = [r for r in rows if r["kind"] == "utterance"]
+    assert len(utts) == 2
+    assert utts[0]["close_reason"] == "speaker_rejected" and utts[0]["speaker_reason"] == "mismatch"
+    assert utts[1]["close_reason"] == "cancelled"
+    assert "speaker_reason" not in utts[1] and "speaker_similarity" not in utts[1]

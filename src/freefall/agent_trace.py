@@ -11,9 +11,10 @@ from __future__ import annotations
 import re
 import sys
 from datetime import datetime, timezone
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
-from .modes import VALID_MODES
+from freefall.modes import VALID_MODES
+from freefall.redact import batch_redactor, redact
 
 PREFIX = "agent.trace"
 MAX_LINE_LEN = 400
@@ -21,7 +22,23 @@ DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
 
 AGENTS = frozenset({"skydive", "planner", "seed"})
-EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end"})
+EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"})
+SPEAKER_REASONS = frozenset(
+    {
+        "too_short",
+        "mismatch",
+        "insufficient_speech",
+        "model_error",
+        "profile_revoked",
+        "invalid_embedding",
+        "borderline_deferred",
+        "local_stop",
+        "cancelled",
+        "buffer_limit",
+        "invalid_pcm",
+        "other",
+    }
+)
 INPUT_KINDS = frozenset({"voice", "text", "wake", "routine", "other"})
 MODES = VALID_MODES | {"other"}
 CAPTURES = frozenset({"screen", "app", "other"})
@@ -91,6 +108,7 @@ RECEIPTS = frozenset(
     {
         "ok",
         "dispatched",
+        "dispatched_no_visual_change",
         "verified",
         "waited",
         "scheduled_inspect",
@@ -107,8 +125,13 @@ RECEIPTS = frozenset(
         "skipped_stale_context",
         "stale_target",
         "stale_view",
+        "not_dispatched",
         "no_ack",
         "effect_unknown",
+        "local_ax_guard_confirm",
+        "local_ax_guard_cancelled",
+        "local_ax_guard_timeout",
+        "confirm_target_changed",
         "rejected",
         "blocked_readonly",
         "open_not_found",
@@ -137,8 +160,13 @@ ERROR_CODES = frozenset(
         "cancelled",
         "stale_target",
         "stale_view",
+        "not_dispatched",
         "no_ack",
         "effect_unknown",
+        "local_ax_guard_confirm",
+        "local_ax_guard_cancelled",
+        "local_ax_guard_timeout",
+        "confirm_target_changed",
         "loop_blocked_same_zone",
         "skipped_roi_mutated",
         "open_not_found",
@@ -191,6 +219,10 @@ _KEY_ORDER: tuple[str, ...] = (
     "ctrl",
     "rcpt",
     "err",
+    "code",
+    "voiced_ms",
+    "speaker_reason",
+    "speaker_similarity",
     "effect",
     "outcome",
     "steps",
@@ -248,6 +280,8 @@ _INT_KEYS = frozenset(
         "jpeg_sub",
         "downgraded",
         "roi",
+        "code",
+        "voiced_ms",
     }
 )
 _ENUM_KEYS: dict[str, frozenset[str]] = {
@@ -263,12 +297,14 @@ _ENUM_KEYS: dict[str, frozenset[str]] = {
     "effect": EFFECTS,
     "outcome": OUTCOMES,
     "tool": TOOLS,
+    "speaker_reason": SPEAKER_REASONS,
 }
 
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _SID_RE = re.compile(r"^[0-9a-f]{4,16}$")
 _TASK_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 _DIM_RE = re.compile(r"^[1-9]\d{0,4}x[1-9]\d{0,4}$")
+_SIM_RE = re.compile(r"^-?(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,63}$")
 _EXC_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9]{1,39}(?:Error|Exception|Warning|Timeout|Cancelled)$")
 _SAFE_TOKEN_VAL_RE = re.compile(r"^[A-Za-z0-9_.:/+,-]{1,80}$")
@@ -302,6 +338,7 @@ _GENERIC_SECRET_RE = re.compile(
 _RECEIPT_ALIASES: dict[str, str] = {
     "dispatched_check_new_frame": "dispatched",
     "field_value_verified": "verified",
+    "clipboard_copied": "verified",
     "note_in_session": "note_saved",
     "note_duplicate": "note_saved",
 }
@@ -432,6 +469,15 @@ def _sanitize_field(key: str, value: object) -> str | None:
         return _normalize_list(value, CAPS, lambda x: str(x).strip().lower(), max_items=6)
     if key == "err":
         return normalize_error(value)
+    if key == "speaker_similarity":
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            clamped = max(-1.0, min(1.0, float(value)))
+            return f"{clamped:.3f}"
+        if isinstance(value, str) and _SIM_RE.fullmatch(value.strip()):
+            return value.strip()
+        return None
     return None
 
 
@@ -516,6 +562,8 @@ def sanitize_agent_trace_line(line: str) -> str | None:
             return None
         if key == "err" and val not in ERROR_CODES and not _EXC_NAME_RE.fullmatch(val):
             return None
+        if key == "speaker_similarity" and not _SIM_RE.fullmatch(val):
+            return None
         seen_keys.add(key)
         clean_tokens.append(f"{key}={val}")
     if "agent" not in seen_keys or "ev" not in seen_keys:
@@ -529,11 +577,13 @@ def _scrub_diagnostic_line(
     secrets: Sequence[str] = (),
     home: str = "",
     line_limit: int = DEFAULT_LINE_LIMIT,
+    redactor: Callable[[str], str] | None = None,
 ) -> str:
     t = line
     for secret in secrets:
         if secret and len(secret) >= 4:
             t = t.replace(secret, "[redacted]")
+    t = (redactor or redact)(t)
     t = _GENERIC_SECRET_RE.sub("[redacted]", t)
     if home and home not in ("/", "\\"):
         t = t.replace(home, "~")
@@ -585,6 +635,7 @@ def filter_diagnostic_log_lines(
     kept: list[str] = []
     left = 0
     in_traceback = False
+    redactor = batch_redactor()
     for raw in text.replace("\r\n", "\n").split("\n"):
         if not raw:
             continue
@@ -599,14 +650,22 @@ def filter_diagnostic_log_lines(
             continue
         if in_traceback:
             if line.startswith((" ", "\t")):
-                kept.append(_scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit))
+                kept.append(
+                    _scrub_diagnostic_line(
+                        line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor
+                    )
+                )
                 continue
             in_traceback = False
-            kept.append(_scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit))
+            kept.append(
+                _scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor)
+            )
             continue
         safe = _allowed_diagnostic_line(line)
         if safe is not None:
-            kept.append(_scrub_diagnostic_line(safe, secrets=secrets, home=home, line_limit=line_limit))
+            kept.append(
+                _scrub_diagnostic_line(safe, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor)
+            )
         else:
             left += 1
     if len(kept) > limit:

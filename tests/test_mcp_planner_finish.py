@@ -215,8 +215,12 @@ def test_cancelled_stop_settles_only_after_the_planner_releases_the_task(tmp_pat
             stop = asyncio.create_task(session.stop())
             try:
                 await draining.wait()
-                stop.cancel()
-                await asyncio.sleep(0)
+                # Cancelling the waiter again must not cancel the planner's
+                # cleanup or let the stop publish a settled task prematurely.
+                for _ in range(2):
+                    stop.cancel()
+                    done, _ = await asyncio.wait({stop, job}, timeout=0.02, return_when=asyncio.FIRST_COMPLETED)
+                    assert not done
                 assert not job.done()
                 assert session.current == key
                 pending = await session.call("task_status", id=key)

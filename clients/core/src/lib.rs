@@ -6,10 +6,13 @@
 //! `stardive-linux` crates add the real capture, accessibility and input
 //! backends behind the traits in [`backend`].
 
+pub mod ax_guard;
 pub mod backend;
+pub mod backpressure;
 pub mod consent;
 pub mod disclosure;
 pub mod fakes;
+pub mod final_gate;
 pub mod lines;
 pub mod media;
 pub mod owner;
@@ -20,6 +23,7 @@ pub use freefall_protocol as protocol;
 pub mod runner;
 pub mod safety;
 pub mod session;
+pub mod tile_diff;
 #[cfg(windows)]
 pub mod timing;
 pub mod transport;

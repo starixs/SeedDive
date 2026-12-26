@@ -594,9 +594,14 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var tile_diff_ratio: Double? = nil
     /// Fraction of 32x32 RGB tiles whose max channel delta is >= 12 from the previous emitted frame.
     public var tile_rgb_diff_ratio: Double? = nil
+    /// Sparse lossless 32x32 changed tile summaries: `[tile_idx, changed_px, max_delta, span_w, span_h]`.
+    public var diff_tiles: [[Int]]? = nil
+    /// True when more than 32 tiles changed in this frame (or on initial/resized frame).
+    public var diff_tile_overflow: Bool? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
-                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil) {
+                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
+                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -609,6 +614,8 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.tile_grid = tileGrid
         self.tile_diff_ratio = tileDiffRatio
         self.tile_rgb_diff_ratio = tileRGBDiffRatio
+        self.diff_tiles = diffTiles
+        self.diff_tile_overflow = diffTileOverflow
     }
 }
 
@@ -696,6 +703,10 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var readonly_mode: Bool?
     /// True when the active user instruction involves spending/payment or deletion.
     public var sensitive_intent: Bool?
+    /// True when the live orchestrator supports interactive pause-and-ask confirmation (voice or click).
+    public var confirm_handoff: Bool?
+    /// Single-use client-issued token proving the user approved this exact high-risk command.
+    public var confirm_token: String?
     public var element: ElementRef?
     /// The line took the brain's fast safety path: act through AX only, and
     /// refuse with `ax_focus_failed` rather than click or type at the
@@ -711,7 +722,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var private_click_seq: UInt32?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil, frameTs: Double? = nil, epoch: Int? = nil, elapsedCreditMs: Double? = nil,
-                readonlyMode: Bool? = nil, sensitiveIntent: Bool? = nil) {
+                readonlyMode: Bool? = nil, sensitiveIntent: Bool? = nil,
+                confirmHandoff: Bool? = nil, confirmToken: String? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
@@ -720,6 +732,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
         self.elapsed_credit_ms = elapsedCreditMs
         self.readonly_mode = readonlyMode
         self.sensitive_intent = sensitiveIntent
+        self.confirm_handoff = confirmHandoff
+        self.confirm_token = confirmToken
         self.mode = mode
         self.element = element
         self.ax_only = axOnly
@@ -738,6 +752,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
         elapsed_credit_ms = try c.decodeIfPresent(Double.self, forKey: .elapsed_credit_ms)
         readonly_mode = try c.decodeIfPresent(Bool.self, forKey: .readonly_mode)
         sensitive_intent = try c.decodeIfPresent(Bool.self, forKey: .sensitive_intent)
+        confirm_handoff = try c.decodeIfPresent(Bool.self, forKey: .confirm_handoff)
+        confirm_token = try c.decodeIfPresent(String.self, forKey: .confirm_token)
         element = try c.decodeIfPresent(ElementRef.self, forKey: .element)
         ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
         after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
@@ -929,7 +945,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.23"
+    public static let version = "0.0.25"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

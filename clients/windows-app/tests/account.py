@@ -318,6 +318,15 @@ class AccountTests(unittest.TestCase):
         )
         self.assertIsNone(bridge.expected_recipient("openai-compatible", base_url=None))
 
+    def test_ark_task_not_found_points_to_settings_without_echoing_the_endpoint(self):
+        note = bridge.problem("Model call failed (ark:ep-private): Ark HTTP 404", "ark")
+        self.assertIn("404", note)
+        self.assertIn("模型与语音", note)
+        self.assertIn("接入点 ID", note)
+        self.assertNotIn("ep-private", note)
+        self.assertNotIn("404", bridge.problem("Ark HTTP 403", "ark"))
+        self.assertIn("401", bridge.problem("Ark HTTP 401", "ark"))
+
     def test_check_catalog_headers_custom_base_url_and_parsers(self):
         import httpx
 
@@ -366,6 +375,30 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(seen[2][0], "http://127.0.0.1:8000/v1/models")
         self.assertNotIn("Authorization", seen[2][1])
         self.assertFalse(seen[2][2])
+
+    def test_compatible_catalog_keeps_gateway_query_out_of_the_path(self):
+        import httpx
+
+        origin = "http://127.0.0.1:8080"
+        for configured, expected in (
+            ("/proxy/v1/?version=2", "/proxy/v1/models?version=2"),
+            ("/v1/chat/completions/?prefix=/demo/", "/v1/models?prefix=/demo/"),
+            ("/v1?route=/chat/completions", "/v1/models?route=/chat/completions"),
+        ):
+            with (
+                self.subTest(configured=configured),
+                patch.object(bridge, "saved_key", return_value=None),
+                patch.object(bridge, "confirm", return_value=True) as confirm,
+                patch.object(httpx, "Client") as client,
+            ):
+                get = client.return_value.__enter__.return_value.get
+                get.return_value = httpx.Response(200, json={"data": [{"id": "custom-vl"}]})
+                result = bridge.key_settings(
+                    {"op": "openai-compatible_verify", "model": "custom-vl", "baseUrl": origin + configured}
+                )
+                confirm.assert_called_once()
+                get.assert_called_once_with(origin + expected, headers={"Accept": "application/json"})
+                self.assertTrue(result["visible"])
 
     def cli(self, **reply):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
@@ -432,7 +465,7 @@ class AccountTests(unittest.TestCase):
         import io
         from freefall import raixis_auth
 
-        def wait(*, cancel):
+        def wait(*, cancel, **_):
             self.assertTrue(cancel.wait(1))
             raise raixis_auth.RaixisAuthError("canceled")
 

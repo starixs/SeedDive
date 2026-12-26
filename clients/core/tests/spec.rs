@@ -95,6 +95,7 @@ fn client_payloads_fit_the_spec() {
             target_app: Some("FixtureApp".into()),
             capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+            confirmations: Some(true),
             platform: Some("windows".into()),
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
@@ -124,6 +125,8 @@ fn client_payloads_fit_the_spec() {
             tile_grid: Some("AAAA".into()),
             tile_diff_ratio: Some(0.03125),
             tile_rgb_diff_ratio: Some(0.046875),
+            diff_tiles: Some(vec![[34, 142, 210, 14, 36]]),
+            diff_tile_overflow: Some(false),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });

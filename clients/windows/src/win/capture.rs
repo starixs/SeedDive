@@ -8,13 +8,15 @@
 //! capture border around what is being shared for the whole run: the
 //! system's own live indicator, next to the client's disclosure line.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime, SampleResult};
 use freefall_client_core::pacing::FrameGate;
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
+use freefall_client_core::tile_diff::{CpuTileDiffer, TileDiffSummary, roi_patch_mutated};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     IDirect3D11CaptureFramePoolStatics2, IGraphicsCaptureSessionStatics,
@@ -40,8 +42,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, Interface};
 
+use super::d3d_tile_diff::{BackendMode, D3dTileDiffer};
 use super::jpeg::Jpeg;
 use super::probe;
+use crate::capture_tiles::{CachedFrame, SentTiles};
 use crate::frame::{self, Bgra, Layer};
 use crate::winlist;
 
@@ -323,12 +327,6 @@ fn commit_rechecked_capture(
     FrameCaptureTime::Known(at)
 }
 
-#[derive(Clone)]
-struct CachedFrame {
-    image: Bgra,
-    captured_at: Option<Instant>,
-}
-
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
@@ -398,10 +396,7 @@ impl Stream {
         }
         if let Ok(img) = read {
             let changed = self.last.as_ref().map(|c| &c.image) != Some(&img);
-            self.last = Some(CachedFrame {
-                image: img,
-                captured_at,
-            });
+            self.last = Some(CachedFrame::new(img, captured_at, None));
             if changed {
                 self.dirty = true;
             }
@@ -449,11 +444,165 @@ impl Stream {
                 .map_err(err("recreate"))?;
             self.size = content;
         }
-        self.last = Some(CachedFrame {
-            image: img?,
-            captured_at,
-        });
+        self.last = Some(CachedFrame::new(img?, captured_at, None));
         Ok(true)
+    }
+
+    /// Zero-full-readback GPU sampling path for full-screen monitor streams:
+    /// runs the D3D11 Compute Shader directly on the WGC `ID3D11Texture2D`
+    /// (reading back only 8 KiB). Skips the ~8.3 MiB `d3d.read()` staging copy
+    /// completely when `!summary.changed`, and only reads back the full frame
+    /// when pixels actually changed or if GPU fails and falls back to CPU.
+    fn try_poll_fresh_gpu(
+        &mut self,
+        d3d: &D3d,
+        gpu: &mut D3dTileDiffer,
+        upper_bound: Instant,
+    ) -> Result<Option<(TileDiffSummary, Option<Instant>)>, String> {
+        let newest = drain_frames(
+            || self.pool.TryGetNextFrame(),
+            |frame| {
+                let _ = frame.Close();
+            },
+        )
+        .inspect_err(|_| {
+            self.last = None;
+            self.dirty = false;
+        })
+        .map_err(err("next frame"))?;
+        let Some(f) = newest else {
+            return Ok(None);
+        };
+        let content = f.ContentSize().map_err(err("content size"))?;
+        if !frame::has_pixels(content.Width, content.Height) {
+            let _ = f.Close();
+            self.last = None;
+            self.dirty = false;
+            return Err("capture: target minimized or resizing".into());
+        }
+        let (captured_at, _) = frame_captured_at(&f, upper_bound);
+        let surface = f.Surface().map_err(err("surface"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+        // SAFETY: the surface wraps a D3D11 texture on our device.
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+
+        let eval = gpu.evaluate_texture(&texture, content.Width as u32, content.Height as u32, &[], None);
+        let needs_recreate = content.Width != self.size.Width || content.Height != self.size.Height;
+        match eval {
+            Ok(summary) => {
+                if summary.changed || self.last.is_none() {
+                    let img = d3d.read(&texture, content);
+                    let _ = f.Close();
+                    if needs_recreate {
+                        self.pool
+                            .Recreate(&d3d.winrt, FORMAT, 2, content)
+                            .map_err(err("recreate"))?;
+                        self.size = content;
+                    }
+                    self.last = Some(CachedFrame::new(img?, captured_at, Some(summary.clone())));
+                    self.dirty = true;
+                } else {
+                    // Static frame: 0 bytes of 8.3 MiB full-frame readback!
+                    let _ = f.Close();
+                    if needs_recreate {
+                        self.pool
+                            .Recreate(&d3d.winrt, FORMAT, 2, content)
+                            .map_err(err("recreate"))?;
+                        self.size = content;
+                    }
+                    self.dirty = false;
+                }
+                Ok(Some((summary, captured_at)))
+            }
+            Err(gpu_err) => {
+                // Read back CPU BGRA before releasing the WGC frame so caller can
+                // silently fall back to Plan A (CPU) without dropping this frame.
+                let img = d3d.read(&texture, content);
+                let _ = f.Close();
+                if needs_recreate {
+                    self.pool
+                        .Recreate(&d3d.winrt, FORMAT, 2, content)
+                        .map_err(err("recreate"))?;
+                    self.size = content;
+                }
+                self.last = Some(CachedFrame::new(img?, captured_at, None));
+                self.dirty = true;
+                Err(format!("gpu_tile_fallback: {gpu_err:?}"))
+            }
+        }
+    }
+
+    /// Full-monitor variant of [`Self::latest`] that evaluates the D3D11 GPU
+    /// `32x32` tile grid directly on any newly received WGC `ID3D11Texture2D`
+    /// before closing the frame, and reports whether a fresh WGC frame arrived
+    /// (`false` means the identical cached frame was reused on a static heartbeat).
+    fn latest_monitor(
+        &mut self,
+        d3d: &D3d,
+        gpu: &mut Option<D3dTileDiffer>,
+        full_monitor: bool,
+        upper_bound: Instant,
+    ) -> Result<(&mut CachedFrame, Option<TileDiffSummary>, bool), String> {
+        let deadline = Instant::now()
+            + if self.last.is_none() {
+                FIRST_FRAME_WAIT
+            } else {
+                Duration::ZERO
+            };
+        let mut gpu_summary = None;
+        let mut received_fresh = false;
+        loop {
+            let newest = drain_frames(
+                || self.pool.TryGetNextFrame(),
+                |frame| {
+                    let _ = frame.Close();
+                },
+            )
+            .inspect_err(|_| {
+                self.last = None;
+                self.dirty = false;
+            })
+            .map_err(err("next frame"))?;
+            if let Some(f) = newest {
+                self.last = None;
+                self.dirty = false;
+                let content = f.ContentSize().map_err(err("content size"))?;
+                if !frame::has_pixels(content.Width, content.Height) {
+                    let _ = f.Close();
+                    return Err("capture: target minimized or resizing".into());
+                }
+                let (captured_at, _) = frame_captured_at(&f, upper_bound);
+                let surface = f.Surface().map_err(err("surface"))?;
+                let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+                // SAFETY: the surface wraps a D3D11 texture on our device.
+                let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+                if full_monitor && let Some(differ) = gpu.as_mut() {
+                    match differ.evaluate_texture(&texture, content.Width as u32, content.Height as u32, &[], None) {
+                        Ok(summary) => gpu_summary = Some(summary),
+                        Err(_) => *gpu = None,
+                    }
+                }
+                let img = d3d.read(&texture, content);
+                let _ = f.Close();
+                if content.Width != self.size.Width || content.Height != self.size.Height {
+                    self.pool
+                        .Recreate(&d3d.winrt, FORMAT, 2, content)
+                        .map_err(err("recreate"))?;
+                    self.size = content;
+                }
+                self.last = Some(CachedFrame::new(img?, captured_at, gpu_summary.clone()));
+                received_fresh = true;
+            }
+            if self.last.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(frame::FIRST_FRAME_POLL);
+        }
+        self.dirty = false;
+        self.last
+            .as_mut()
+            .map(|frame| (frame, gpu_summary, received_fresh))
+            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
 
     /// The newest frame: drain what Windows queued, keep the last, read it
@@ -505,10 +654,7 @@ impl Stream {
                             .map_err(err("recreate"))?;
                         self.size = content;
                     }
-                    self.last = Some(CachedFrame {
-                        image: img?,
-                        captured_at,
-                    });
+                    self.last = Some(CachedFrame::new(img?, captured_at, None));
                     pending = frame_pending;
                 }
             }
@@ -614,6 +760,21 @@ pub struct WinCapture {
     /// `gate` by `commit_sent_frame` ONLY when the frame genuinely changed
     /// (heartbeats never reset the gradual-change baseline).
     pending_commit: Option<(Vec<u8>, bool)>,
+    /// Plan A (pure Rust CPU) 32x32 tile grid differ (always present for fallback).
+    cpu_tile: CpuTileDiffer,
+    /// Plan B (D3D11 Compute Shader) 32x32 tile grid differ; None when `cpu` mode,
+    /// unsupported/WARP adapter, or after runtime GPU device-removed auto-fallback.
+    gpu_tile: Option<D3dTileDiffer>,
+    /// Last local change summary. Only its damage hint is used on the wire.
+    last_tile: Option<TileDiffSummary>,
+    /// The local sample or heartbeat has already supplied the damage hint.
+    gpu_tile_fresh: bool,
+    /// The metadata baseline advances only on successful frame delivery.
+    sent_tiles: SentTiles,
+    /// Uncompressed post-fit BGRA of the last encoded frame, recorded into `roi_frames` on send.
+    last_encoded_bgra: Option<Arc<Bgra>>,
+    /// 16-frame ring of uncompressed BGRA frames for `<0.5 ms` Gate 3 `64x64` ROI checks.
+    roi_frames: VecDeque<(u32, Arc<Bgra>)>,
 }
 
 impl WinCapture {
@@ -643,15 +804,28 @@ impl WinCapture {
         } else {
             None
         };
+        let d3d = D3d::new()?;
+        let backend_mode = BackendMode::from_env();
+        let gpu_tile = match backend_mode {
+            BackendMode::Cpu => None,
+            BackendMode::Auto | BackendMode::Gpu => D3dTileDiffer::new(&d3d.device, &d3d.context).ok(),
+        };
         Ok(WinCapture {
             pinned,
-            d3d: D3d::new()?,
+            d3d,
             jpeg: Jpeg::new()?,
             monitors,
             streams: HashMap::new(),
             target,
             gate: FrameGate::default(),
             pending_commit: None,
+            cpu_tile: CpuTileDiffer::new(),
+            gpu_tile,
+            last_tile: None,
+            gpu_tile_fresh: false,
+            sent_tiles: SentTiles::default(),
+            last_encoded_bgra: None,
+            roi_frames: VecDeque::with_capacity(16),
         })
     }
 
@@ -675,9 +849,22 @@ impl WinCapture {
         self.monitors = fresh;
         self.gate.reset();
         self.pending_commit = None;
+        self.cpu_tile.reset();
+        if let Some(gpu) = self.gpu_tile.as_mut() {
+            gpu.reset();
+        }
+        self.last_tile = None;
+        self.gpu_tile_fresh = false;
+        self.sent_tiles = SentTiles::default();
+        self.roi_frames.clear();
     }
 
-    fn monitor_stream(&mut self, display: u32, upper_bound: Instant) -> Result<(&Bgra, [i32; 4]), String> {
+    fn monitor_stream(
+        &mut self,
+        display: u32,
+        plan_region: [f64; 4],
+        upper_bound: Instant,
+    ) -> Result<(Bgra, Arc<TileDiffSummary>), String> {
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -689,12 +876,41 @@ impl WinCapture {
                 unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
             self.streams.insert(key, Stream::open(&self.d3d, item)?);
         }
+        let full_monitor = plan_region[0] <= m.rect[0] as f64 + 1.0
+            && plan_region[1] <= m.rect[1] as f64 + 1.0
+            && plan_region[2] >= (m.rect[2] - m.rect[0]) as f64 - 1.0
+            && plan_region[3] >= (m.rect[3] - m.rect[1]) as f64 - 1.0;
         let d3d = &self.d3d;
-        let img = &self.streams.get_mut(&key).unwrap().latest(d3d, upper_bound)?.0.image;
-        if !same_extent(m.rect, img.width, img.height) {
+        let gpu_slot = &mut self.gpu_tile;
+        let (cached, gpu_summary, received_fresh) =
+            self.streams
+                .get_mut(&key)
+                .unwrap()
+                .latest_monitor(d3d, gpu_slot, full_monitor, upper_bound)?;
+        let img_w = cached.image.width;
+        let img_h = cached.image.height;
+        if !same_extent(m.rect, img_w, img_h) {
             return Err("capture: monitor frame and desktop bounds disagree".into());
         }
-        Ok((img, m.rect))
+        if let Some(summary) = gpu_summary {
+            self.last_tile = Some(summary);
+            self.gpu_tile_fresh = true;
+        } else if !received_fresh
+            && full_monitor
+            && !self.gpu_tile_fresh
+            && self.gate.has_baseline()
+            && let Some(prev) = self.last_tile.as_ref()
+        {
+            // Preserve the local heartbeat hint. The poll may already have
+            // consumed a newer image, so this is not the grid for the JPEG.
+            self.last_tile = Some(prev.as_unchanged());
+            self.gpu_tile_fresh = true;
+        }
+        cached.monitor_view(
+            [m.rect[0] as f64, m.rect[1] as f64],
+            plan_region,
+            (!self.gpu_tile_fresh).then_some(&mut self.cpu_tile),
+        )
     }
 
     fn window_frame(
@@ -733,17 +949,34 @@ impl WinCapture {
         }
     }
 
-    fn encode(&mut self, img: Bgra, dpi: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    fn encode(
+        &mut self,
+        img: Bgra,
+        dpi: u32,
+        owner: Option<TargetBinding>,
+        tiles: Option<Arc<TileDiffSummary>>,
+    ) -> Result<Frame, String> {
         let grid = FrameGate::sample_bgra(&img.data, img.width, img.height);
         let changed = self.gate.diff(&grid, img.width, img.height).is_some();
         self.pending_commit = Some((grid, changed));
+        // Private captures reduce only the final black-composited view.
+        let tiles =
+            tiles.unwrap_or_else(|| Arc::new(self.cpu_tile.evaluate(&img.data, img.width, img.height, &[], None)));
+        if !self.gpu_tile_fresh {
+            self.last_tile = Some((*tiles).clone());
+        }
+        self.gpu_tile_fresh = false;
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
         let max_edge = frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref());
         let img = frame::fit(img, max_edge);
+        let jpeg = self.jpeg.encode(&img)?;
+        let (width, height) = (img.width, img.height);
+        self.sent_tiles.stage(tiles);
+        self.last_encoded_bgra = Some(Arc::new(img));
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
-            width: img.width,
-            height: img.height,
+            jpeg,
+            width,
+            height,
             owner,
         })
     }
@@ -854,10 +1087,44 @@ impl Capture for WinCapture {
                     captured_at: Some(now),
                 });
             };
-            let fresh = stream.try_poll_fresh(&self.d3d, now)?;
-            let captured_at = stream.last.as_ref().and_then(|c| c.captured_at);
-            if !fresh && self.gate.has_baseline() {
-                return Ok(SampleResult::Idle { captured_at });
+            // Plan B (D3D11 GPU): evaluate directly in VRAM when sampling full monitor,
+            // skipping the 8.3 MiB full-frame readback whenever the screen is static!
+            let full_monitor = plan.region[0] <= m.rect[0] as f64 + 1.0
+                && plan.region[1] <= m.rect[1] as f64 + 1.0
+                && plan.region[2] >= (m.rect[2] - m.rect[0]) as f64 - 1.0
+                && plan.region[3] >= (m.rect[3] - m.rect[1]) as f64 - 1.0;
+            if full_monitor && let Some(gpu) = self.gpu_tile.as_mut() {
+                match stream.try_poll_fresh_gpu(&self.d3d, gpu, now) {
+                    Ok(None) => {
+                        let captured_at = stream.last.as_ref().and_then(|c| c.captured_at);
+                        if gpu.has_baseline() {
+                            return Ok(SampleResult::Idle { captured_at });
+                        }
+                    }
+                    Ok(Some((summary, captured_at))) => {
+                        let changed = summary.changed;
+                        let rect = summary.changed_rect;
+                        self.last_tile = Some(summary);
+                        self.gpu_tile_fresh = true;
+                        return Ok(SampleResult::Sampled {
+                            changed,
+                            changed_rect: rect,
+                            captured_at,
+                        });
+                    }
+                    Err(e) if e.starts_with("gpu_tile_fallback:") => {
+                        // Silent auto-fallback to Plan A (CPU) on GPU device-removed / error.
+                        self.gpu_tile = None;
+                        self.gpu_tile_fresh = false;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let fresh = stream.try_poll_fresh(&self.d3d, now)?;
+                let captured_at = stream.last.as_ref().and_then(|c| c.captured_at);
+                if !fresh && self.gate.has_baseline() {
+                    return Ok(SampleResult::Idle { captured_at });
+                }
             }
             let Some(cached) = stream.last.as_ref() else {
                 return Ok(SampleResult::Idle { captured_at: None });
@@ -1010,11 +1277,68 @@ impl Capture for WinCapture {
         {
             self.gate.commit(grid);
         }
+        self.sent_tiles.commit();
+        self.cpu_tile.commit();
+        if let Some(gpu) = self.gpu_tile.as_mut()
+            && gpu.commit().is_err()
+        {
+            // Runtime GPU device loss during commit -> seamlessly fall back to Plan A CPU.
+            self.gpu_tile = None;
+        }
     }
 
     fn reset_sampling(&mut self) {
         self.gate.reset();
         self.pending_commit = None;
+        self.cpu_tile.reset();
+        if let Some(gpu) = self.gpu_tile.as_mut() {
+            gpu.reset();
+        }
+        self.last_tile = None;
+        self.gpu_tile_fresh = false;
+        self.sent_tiles = SentTiles::default();
+    }
+
+    fn supports_tile_grid(&self) -> bool {
+        true
+    }
+
+    fn last_tile_diff(&self) -> Option<TileDiffSummary> {
+        let mut wire = self.sent_tiles.summary()?;
+        // Keep the existing local damage hint used by the planner's replan watch.
+        wire.changed_rect = self.last_tile.as_ref()?.changed_rect;
+        Some(wire)
+    }
+
+    fn record_sent_frame(&mut self, seq: u32) {
+        if let Some(bgra) = self.last_encoded_bgra.clone() {
+            self.roi_frames.push_back((seq, bgra));
+            while self.roi_frames.len() > 16 {
+                self.roi_frames.pop_front();
+            }
+        }
+    }
+
+    fn check_roi_mutated(&mut self, source_seq: u32, x: i32, y: i32, radius: u32) -> bool {
+        let Some(source) = self
+            .roi_frames
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == source_seq)
+            .map(|(_, b)| Arc::clone(b))
+        else {
+            return false;
+        };
+        // Compare against the latest live frame (if a newer monitor/window frame arrived
+        // or the most recently sent frame differs from source_seq).
+        let latest = self.roi_frames.back().map(|(_, b)| Arc::clone(b));
+        let Some(latest) = latest else {
+            return false;
+        };
+        if Arc::ptr_eq(&source, &latest) || source.width != latest.width || source.height != latest.height {
+            return false;
+        }
+        roi_patch_mutated(&source.data, &latest.data, source.width, source.height, x, y, radius)
     }
 }
 
@@ -1061,9 +1385,12 @@ impl WinCapture {
         let dpi = self.display_dpi(display);
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let (img, rect) = self.monitor_stream(display, grab_started)?;
-            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return Ok((self.encode(img, dpi, None)?, FrameCaptureTime::Unsupported, None));
+            let (img, tiles) = self.monitor_stream(display, plan.region, grab_started)?;
+            return Ok((
+                self.encode(img, dpi, None, Some(tiles))?,
+                FrameCaptureTime::Unsupported,
+                None,
+            ));
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -1125,7 +1452,7 @@ impl WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        Ok((self.encode(img, dpi, Some(target))?, single_window_time, pending))
+        Ok((self.encode(img, dpi, Some(target), None)?, single_window_time, pending))
     }
 }
 
@@ -1176,10 +1503,7 @@ mod tests {
             upper_bound: bound,
         };
 
-        let mut cached = CachedFrame {
-            image: Bgra::black(1, 1),
-            captured_at: None,
-        };
+        let mut cached = CachedFrame::new(Bgra::black(1, 1), None, None);
         for qpc in [Some((rel - 1, freq)), None] {
             assert_eq!(
                 commit_rechecked_capture(Some(&mut cached), pending(), recheck_now, qpc, |_| None),
@@ -1192,10 +1516,7 @@ mod tests {
             FrameCaptureTime::Unavailable
         );
 
-        let mut late = CachedFrame {
-            image: Bgra::black(1, 1),
-            captured_at: None,
-        };
+        let mut late = CachedFrame::new(Bgra::black(1, 1), None, None);
         assert_eq!(
             commit_rechecked_capture(
                 Some(&mut late),

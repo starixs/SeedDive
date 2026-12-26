@@ -629,6 +629,50 @@ impl RawDrawEvent {
             height: obj.get("height").and_then(Value::as_f64),
         })
     }
+
+    /// Convert a wire `ink.draw` event into a local [`RawDrawEvent`], supporting
+    /// `coord_space = "norm_1000"` (`ink.norm1000` capability) by mapping `0..1000`
+    /// directly onto the target monitor's physical geometry `region`.
+    #[cfg(feature = "client-core")]
+    pub fn from_ink_draw(
+        ink: &freefall_client_core::protocol::InkDraw,
+        region: [f64; 4],
+        frame: Option<[u32; 2]>,
+    ) -> Result<Self, String> {
+        let mut args = match &ink.params {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        if let Some(color) = &ink.color {
+            args.entry("color").or_insert_with(|| Value::String(color.clone()));
+        }
+        if let Some(ttl_ms) = ink.ttl_ms {
+            args.entry("ttl_ms").or_insert_with(|| Value::from(ttl_ms));
+            args.entry("life")
+                .or_insert_with(|| Value::from((ttl_ms as f64 / 1000.0).max(0.2)));
+        }
+        if let Some(id) = &ink.id {
+            args.entry("id").or_insert_with(|| Value::String(id.clone()));
+        }
+        let is_norm1000 = ink.coord_space.as_deref() == Some("norm_1000");
+        let (width, height) = if is_norm1000 {
+            (1000.0, 1000.0)
+        } else if let Some([fw, fh]) = frame {
+            (f64::from(fw.max(1)), f64::from(fh.max(1)))
+        } else {
+            (region[2].max(1.0), region[3].max(1.0))
+        };
+        let payload = serde_json::json!({
+            "event": "draw",
+            "id": ink.id,
+            "shape": ink.shape,
+            "args": Value::Object(args),
+            "region": region,
+            "width": width,
+            "height": height,
+        });
+        Self::from_desktop(&payload)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1031,6 +1075,438 @@ fn arg_f32(v: &Value, key: &str) -> f32 {
     arg_f32_opt(v, key).unwrap_or(0.0)
 }
 
+/// Parameters for a native DirectComposition pointer / glass-cursor / click-ripple
+/// overlay animation (replaces the legacy `ink` WebView2 window and 8 ms poll thread).
+#[derive(Debug, Clone)]
+pub struct PointerSpec {
+    pub serial: u64,
+    pub region: [f32; 4],
+    pub frame: [f32; 2],
+    pub target_x: f32,
+    pub target_y: f32,
+    pub verb: String,
+    pub live: bool,
+}
+
+/// Snapshot sampled for a single 60 Hz frame of the pointer overlay.
+#[derive(Debug, Clone)]
+pub struct PointerFrame {
+    pub pos: Pt,
+    pub alpha: f32,
+    pub press: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    /// Wake trail points `(pos, alpha_0_to_1)` oldest to newest.
+    pub wake: Vec<(Pt, f32)>,
+    /// Optional click arrival ripple `(center, progress_0_to_1)`.
+    pub ripple: Option<(Pt, f32)>,
+}
+
+const POINTER_WAKE_WINDOW_S: f64 = 0.34;
+const POINTER_EXPIRE_S: f64 = 30.0;
+const POINTER_HOLD_AFTER_ARRIVAL_S: f64 = 0.85;
+const POINTER_RIPPLE_DURATION_S: f64 = 0.42;
+
+#[derive(Debug, Clone)]
+struct ActivePointer {
+    serial: u64,
+    region: [f32; 4],
+    to: Pt,
+    from: Pt,
+    verb: String,
+    live: bool,
+    start_s: f64,
+    duration_s: f64,
+    pixel_tol: f32,
+    live_sample: Option<Pt>,
+    history: Vec<(Pt, f64)>,
+    done: bool,
+    clicked: bool,
+    arrived_s: Option<f64>,
+    clicked_s: Option<f64>,
+}
+
+/// OS-neutral 60 Hz pointer/glass-cursor/ripple state machine owned by the
+/// DirectComposition overlay thread.
+#[derive(Debug, Default, Clone)]
+pub struct PointerState {
+    active: Option<ActivePointer>,
+    last_anchor_global: Option<Pt>,
+}
+
+impl PointerState {
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn region(&self) -> Option<[f32; 4]> {
+        self.active.as_ref().map(|a| a.region)
+    }
+
+    /// True only while an active foreground Drive pointer flight needs live OS
+    /// cursor sampling on the 60 Hz overlay loop (0% CPU when idle).
+    pub fn needs_live_cursor(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.live && !a.done)
+    }
+
+    /// Start a new pointer motion targeting `(target_x, target_y)` in frame coords.
+    pub fn begin(&mut self, spec: PointerSpec, now_s: f64, live_cursor_global: Option<(f32, f32)>) -> bool {
+        let [left, top, w, h] = spec.region;
+        let [fw, fh] = spec.frame;
+        if !(w >= 1.0 && h >= 1.0 && fw >= 1.0 && fh >= 1.0) {
+            return false;
+        }
+        let to = Pt::new((spec.target_x + 0.5) * w / fw, (spec.target_y + 0.5) * h / fh);
+        if !(to.x.is_finite() && to.y.is_finite() && to.x >= 0.0 && to.x <= w && to.y >= 0.0 && to.y <= h) {
+            return false;
+        }
+        let live_sample = if spec.live {
+            live_cursor_global.and_then(|(gx, gy)| relative_in_region(gx, gy, spec.region))
+        } else {
+            None
+        };
+        let from = if let Some(p) = live_sample {
+            p
+        } else if let Some(anchor) = self.last_anchor_global {
+            Pt::new(
+                (anchor.x - left).clamp(0.5, (w - 0.5).max(0.5)),
+                (anchor.y - top).clamp(0.5, (h - 0.5).max(0.5)),
+            )
+        } else {
+            Pt::new(w * 0.5, h * 0.5)
+        };
+
+        let dist = (to.x - from.x).hypot(to.y - from.y);
+        let duration_s = if spec.live || dist < 2.0 {
+            0.0
+        } else {
+            ((200.0 + 8.4 * dist.sqrt()) / 1000.0).min(0.508) as f64
+        };
+        let pixel_tol = (w / fw).hypot(h / fh).max(2.0);
+        let prev_history = self
+            .active
+            .as_ref()
+            .filter(|prev| {
+                prev.region == spec.region
+                    && prev
+                        .history
+                        .last()
+                        .is_some_and(|(p, _)| (p.x - from.x).hypot(p.y - from.y) < 3.0)
+            })
+            .map(|prev| prev.history.clone())
+            .unwrap_or_default();
+
+        self.active = Some(ActivePointer {
+            serial: spec.serial,
+            region: spec.region,
+            to,
+            from,
+            verb: spec.verb,
+            live: spec.live,
+            start_s: now_s,
+            duration_s,
+            pixel_tol,
+            live_sample,
+            history: prev_history,
+            done: false,
+            clicked: false,
+            arrived_s: None,
+            clicked_s: None,
+        });
+        true
+    }
+
+    /// Feed a physical OS cursor sample (global screen pixels) during foreground Drive.
+    pub fn update_live_cursor(&mut self, global: Option<(f32, f32)>, now_s: f64) {
+        let Some(act) = self.active.as_mut() else {
+            return;
+        };
+        if !act.live || act.done {
+            return;
+        }
+        match global.and_then(|(gx, gy)| relative_in_region(gx, gy, act.region)) {
+            Some(p) => {
+                act.live_sample = Some(p);
+                push_wake_point(&mut act.history, p, now_s);
+            }
+            None => {
+                act.live_sample = None;
+                act.history.clear();
+            }
+        }
+    }
+
+    /// Conclude an active pointer motion with the command execution receipt.
+    pub fn finish(&mut self, serial: u64, ok: bool, verb: &str, now_s: f64, live_cursor_global: Option<(f32, f32)>) {
+        let Some(act) = self.active.as_mut() else {
+            return;
+        };
+        if act.serial != serial || act.done {
+            return;
+        }
+        if !ok {
+            self.active = None;
+            return;
+        }
+        if act.verb != verb {
+            return;
+        }
+        act.done = true;
+        if act.live {
+            act.live_sample = live_cursor_global.and_then(|(gx, gy)| relative_in_region(gx, gy, act.region));
+            if let Some(p) = act.live_sample {
+                push_wake_point(&mut act.history, p, now_s);
+            }
+        }
+        let landed = if act.live {
+            act.live_sample
+                .is_some_and(|p| (p.x - act.to.x).hypot(p.y - act.to.y) <= act.pixel_tol)
+        } else {
+            true
+        };
+        act.clicked = landed && matches!(verb, "click" | "double");
+        if act.live {
+            act.arrived_s = Some(now_s);
+            if act.clicked {
+                act.clicked_s = Some(now_s);
+            }
+            if let Some(p) = act.live_sample {
+                self.last_anchor_global = Some(Pt::new(act.region[0] + p.x, act.region[1] + p.y));
+            }
+        } else {
+            self.last_anchor_global = Some(Pt::new(act.region[0] + act.to.x, act.region[1] + act.to.y));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.active = None;
+    }
+
+    /// Advance animation state to `now_s` and return the renderable frame if visible.
+    /// Automatically expires stale or completed animations.
+    pub fn sample_at(&mut self, now_s: f64, dpi_scale: f32) -> Option<PointerFrame> {
+        let act = self.active.as_mut()?;
+        if !act.done && now_s - act.start_s > POINTER_EXPIRE_S {
+            self.active = None;
+            return None;
+        }
+
+        let (pos, arrived_now) = if act.live {
+            let p = act.live_sample?;
+            (p, act.done)
+        } else {
+            let t = if act.duration_s > 0.0 {
+                ((now_s - act.start_s) / act.duration_s).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // Cubic ease-out travel for background projection.
+            let ease = (1.0 - (1.0 - t).powi(3)) as f32;
+            let p = Pt::new(
+                act.from.x + (act.to.x - act.from.x) * ease,
+                act.from.y + (act.to.y - act.from.y) * ease,
+            );
+            push_wake_point(&mut act.history, p, now_s);
+            (p, t >= 1.0 && act.done)
+        };
+
+        if arrived_now {
+            let arr = *act.arrived_s.get_or_insert(now_s);
+            if act.clicked {
+                act.clicked_s.get_or_insert(now_s);
+            }
+            if now_s - arr > POINTER_HOLD_AFTER_ARRIVAL_S {
+                self.active = None;
+                return None;
+            }
+        }
+
+        act.history.retain(|(_, t)| now_s - *t <= POINTER_WAKE_WINDOW_S);
+        let alpha = match act.arrived_s {
+            Some(arr) => ((1.0 - (now_s - arr) / POINTER_HOLD_AFTER_ARRIVAL_S).clamp(0.0, 1.0)) as f32,
+            None => 1.0,
+        };
+        if alpha <= 0.005 {
+            self.active = None;
+            return None;
+        }
+
+        let (ripple, press) = if let Some(cs) = act.clicked_s {
+            let rp = ((now_s - cs) / POINTER_RIPPLE_DURATION_S).clamp(0.0, 1.0) as f32;
+            let press = if rp < 0.35 { 1.0 - (rp / 0.35) } else { 0.0 };
+            let ripple = if rp < 1.0 { Some((pos, rp)) } else { None };
+            (ripple, press)
+        } else {
+            (None, 0.0)
+        };
+
+        let wake = act
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, &(pt, ts))| {
+                let age_k = (1.0 - (now_s - ts) / POINTER_WAKE_WINDOW_S).clamp(0.0, 1.0) as f32;
+                let ramp = ((i as f32) / 6.0).min(1.0);
+                (pt, age_k * ramp * alpha)
+            })
+            .collect();
+
+        let k = dpi_scale.max(1.0) * (1.0 - 0.1 * press);
+        let flip_x = pos.x > act.region[2] - 32.0 * k;
+        let flip_y = pos.y > act.region[3] - 41.0 * k;
+
+        Some(PointerFrame {
+            pos,
+            alpha,
+            press,
+            flip_x,
+            flip_y,
+            wake,
+            ripple,
+        })
+    }
+}
+
+fn relative_in_region(gx: f32, gy: f32, region: [f32; 4]) -> Option<Pt> {
+    let [left, top, w, h] = region;
+    if !(w >= 1.0 && h >= 1.0 && gx.is_finite() && gy.is_finite()) {
+        return None;
+    }
+    let rx = gx - left;
+    let ry = gy - top;
+    (rx >= 0.0 && rx < w && ry >= 0.0 && ry < h).then_some(Pt::new(rx, ry))
+}
+
+fn push_wake_point(history: &mut Vec<(Pt, f64)>, p: Pt, now_s: f64) {
+    if history
+        .last()
+        .is_none_or(|(prev, _)| (prev.x - p.x).hypot(prev.y - p.y) >= 1.5)
+    {
+        history.push((p, now_s));
+        if history.len() > 48 {
+            let excess = history.len() - 48;
+            history.drain(0..excess);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn background_pointer_scales_negative_origin_and_pulses_only_after_ack() {
+        let mut st = PointerState::default();
+        assert!(st.begin(
+            PointerSpec {
+                serial: 1,
+                region: [-1280.0, -100.0, 1280.0, 720.0],
+                frame: [640.0, 360.0],
+                target_x: 639.0,
+                target_y: 359.0,
+                verb: "click".into(),
+                live: false,
+            },
+            0.0,
+            None,
+        ));
+        let f0 = st.sample_at(0.0, 1.5).unwrap();
+        assert!((f0.pos.x - 640.0).abs() < 1.0);
+        assert!((f0.pos.y - 360.0).abs() < 1.0);
+        assert!(f0.ripple.is_none());
+
+        let f_end = st.sample_at(0.6, 1.5).unwrap();
+        assert!((f_end.pos.x - 1279.0).abs() < 0.5);
+        assert!((f_end.pos.y - 719.0).abs() < 0.5);
+        assert!(f_end.flip_x && f_end.flip_y);
+        assert!(f_end.ripple.is_none(), "no ripple before receipt");
+
+        st.finish(1, true, "click", 0.62, None);
+        let f_ack = st.sample_at(0.64, 1.5).unwrap();
+        assert!(f_ack.ripple.is_some());
+        assert!(st.sample_at(2.0, 1.5).is_none(), "fades out after arrival hold");
+    }
+
+    #[test]
+    fn foreground_drive_tracks_os_samples_and_refuses_off_target_ripple() {
+        let mut st = PointerState::default();
+        let region = [0.0, 0.0, 1280.0, 720.0];
+        assert!(st.begin(
+            PointerSpec {
+                serial: 5,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 500.0,
+                target_y: 20.0,
+                verb: "click".into(),
+                live: true,
+            },
+            1.0,
+            Some((1.0, 15.0)),
+        ));
+        // Does not move speculatively before Windows cursor moves.
+        let f1 = st.sample_at(1.35, 1.0).unwrap();
+        assert!((f1.pos.x - 1.0).abs() < 0.1 && (f1.pos.y - 15.0).abs() < 0.1);
+
+        // Moves when OS cursor samples arrive.
+        st.update_live_cursor(Some((1001.0, 41.0)), 1.40);
+        st.finish(5, true, "click", 1.42, Some((1001.0, 41.0)));
+        let landed = st.sample_at(1.44, 1.0).unwrap();
+        assert!(landed.ripple.is_some());
+
+        // Off-target final sample does not draw a success ripple.
+        assert!(st.begin(
+            PointerSpec {
+                serial: 6,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 190.0,
+                target_y: 12.0,
+                verb: "click".into(),
+                live: true,
+            },
+            3.0,
+            Some((10.0, 48.0)),
+        ));
+        st.finish(6, true, "click", 3.05, Some((10.0, 48.0)));
+        let off = st.sample_at(3.06, 1.0).unwrap();
+        assert!(off.ripple.is_none());
+
+        // Failed command immediately clears indicator.
+        assert!(st.begin(
+            PointerSpec {
+                serial: 7,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 100.0,
+                target_y: 100.0,
+                verb: "click".into(),
+                live: true,
+            },
+            5.0,
+            Some((200.0, 200.0)),
+        ));
+        st.finish(7, false, "click", 5.05, Some((200.0, 200.0)));
+        assert!(!st.is_active());
+
+        // Stale active flight expires after 30 s.
+        assert!(st.begin(
+            PointerSpec {
+                serial: 8,
+                region,
+                frame: [640.0, 360.0],
+                target_x: 150.0,
+                target_y: 100.0,
+                verb: "click".into(),
+                live: true,
+            },
+            10.0,
+            Some((10.0, 10.0)),
+        ));
+        assert!(st.sample_at(41.0, 1.0).is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1230,5 +1706,34 @@ mod tests {
             0.1,
         );
         assert!(board.items.is_empty());
+    }
+
+    #[cfg(feature = "client-core")]
+    #[test]
+    fn norm1000_maps_directly_to_monitor_physical_pixels() {
+        let ink = freefall_client_core::protocol::InkDraw {
+            shape: "rect".into(),
+            params: json!({"x": 250, "y": 500, "w": 500, "h": 250, "label": "Save"}),
+            frame_seq: Some(7),
+            coord_space: Some("norm_1000".into()),
+            frame_ts: Some(12.5),
+            epoch: Some(3),
+            color: Some("#16a34a".into()),
+            ttl_ms: Some(4000),
+            id: Some("n1".into()),
+        };
+        let ev = RawDrawEvent::from_ink_draw(&ink, [1920.0, 0.0, 2560.0, 1440.0], Some([1280, 720])).unwrap();
+        assert_eq!(ev.width, Some(1000.0));
+        assert_eq!(ev.height, Some(1000.0));
+        let mut board = DrawBoard::new([1920.0, 0.0, 2560.0, 1440.0]);
+        board.apply_at(&ev, 1.0);
+        assert_eq!(board.items.len(), 1);
+        let r = board.items[0].rect;
+        // 250/1000 * 2560 = 640 (minus 0.5*sx corner alignment = 638.72),
+        // 500/1000 * 1440 = 720 (minus 0.5*sy corner alignment = 719.28), w = 1280, h = 360.
+        assert!((r.x - (640.0 - 1.28)).abs() < 0.05);
+        assert!((r.y - (720.0 - 0.72)).abs() < 0.05);
+        assert!((r.w - 1280.0).abs() < 0.05);
+        assert!((r.h - 360.0).abs() < 0.05);
     }
 }

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import ctypes as ct
 import hashlib
+import os
 import re
+import stat
 import struct
+import sys
+import tempfile
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from .speaker_embedding import DIM
@@ -15,10 +20,91 @@ if TYPE_CHECKING:
     import numpy as np
 
 _HEADER = struct.Struct(">BH32sB")  # format version, dimension, model digest, enabled
+WINDOWS_PROFILE_NAME = "speaker-eres2netv2-v1.bin"
+LEGACY_WINDOWS_CAM_FILE = "speaker-cam-v1.bin"
+LEGACY_WINDOWS_FILTER_DIR = "voice-filter-v1"
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 class SpeakerProfileError(RuntimeError):
     pass
+
+
+def _is_reparse_or_symlink(path: Path, st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode) or path.is_symlink():
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _resolve_windows_data_dir(data_dir: Path | str | None = None) -> Path:
+    if data_dir is not None:
+        return Path(data_dir).expanduser()
+    from ..config import Config
+
+    return Path(Config().data_dir).expanduser()
+
+
+def default_windows_profile_path(data_dir: Path | str | None = None) -> Path:
+    return _resolve_windows_data_dir(data_dir) / WINDOWS_PROFILE_NAME
+
+
+def has_legacy_windows_profile(data_dir: Path | str | None = None) -> bool:
+    """Return True when legacy CAM++ / voice-filter templates exist on disk."""
+    base = _resolve_windows_data_dir(data_dir)
+    for candidate in (base / LEGACY_WINDOWS_CAM_FILE, base / LEGACY_WINDOWS_FILTER_DIR / "profile.bin"):
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if not _is_reparse_or_symlink(candidate, st) and stat.S_ISREG(st.st_mode):
+            return True
+    return False
+
+
+def cleanup_legacy_windows_profiles(data_dir: Path | str | None = None) -> list[str]:
+    """Safely remove legacy Windows CAM++ and voice-filter-v1 artifacts without following symlinks."""
+    base = _resolve_windows_data_dir(data_dir)
+    removed: list[str] = []
+
+    cam_file = base / LEGACY_WINDOWS_CAM_FILE
+    try:
+        st = os.lstat(cam_file)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        st = None
+    if st is not None and not _is_reparse_or_symlink(cam_file, st) and stat.S_ISREG(st.st_mode):
+        try:
+            cam_file.unlink(missing_ok=True)
+            removed.append(LEGACY_WINDOWS_CAM_FILE)
+        except OSError:
+            pass
+
+    legacy_dir = base / LEGACY_WINDOWS_FILTER_DIR
+    try:
+        dir_st = os.lstat(legacy_dir)
+    except FileNotFoundError:
+        dir_st = None
+    except OSError:
+        dir_st = None
+    if dir_st is not None and not _is_reparse_or_symlink(legacy_dir, dir_st) and stat.S_ISDIR(dir_st.st_mode):
+        try:
+            for entry in list(legacy_dir.iterdir()):
+                try:
+                    entry_st = os.lstat(entry)
+                except OSError:
+                    continue
+                if _is_reparse_or_symlink(entry, entry_st):
+                    continue
+                if stat.S_ISREG(entry_st.st_mode):
+                    entry.unlink(missing_ok=True)
+            legacy_dir.rmdir()
+            removed.append(LEGACY_WINDOWS_FILTER_DIR)
+        except OSError:
+            pass
+
+    return removed
 
 
 def _numpy():
@@ -83,17 +169,25 @@ class KeychainProfileBackend:
             ct.POINTER(ct.c_void_p),
             ct.POINTER(ct.c_void_p),
         ]
+        self._sec.SecKeychainFindGenericPassword.restype = ct.c_int32
         self._sec.SecKeychainAddGenericPassword.argtypes = key + [
             ct.c_uint32,
             ct.c_char_p,
             ct.POINTER(ct.c_void_p),
         ]
+        self._sec.SecKeychainAddGenericPassword.restype = ct.c_int32
         self._sec.SecKeychainItemModifyAttributesAndData.argtypes = [
             ct.c_void_p,
             ct.c_void_p,
             ct.c_uint32,
             ct.c_char_p,
         ]
+        self._sec.SecKeychainItemModifyAttributesAndData.restype = ct.c_int32
+        self._sec.SecKeychainItemDelete.argtypes = [ct.c_void_p]
+        self._sec.SecKeychainItemDelete.restype = ct.c_int32
+        self._sec.SecKeychainItemFreeContent.argtypes = [ct.c_void_p, ct.c_void_p]
+        self._sec.SecKeychainItemFreeContent.restype = ct.c_int32
+        self._cf.CFRelease.argtypes = [ct.c_void_p]
         self._cf.CFRelease.restype = None
 
     @staticmethod
@@ -137,7 +231,87 @@ class KeychainProfileBackend:
         self._access(delete=True)
 
 
-class MacSpeakerProfileStore:
+class DpapiProfileBackend:
+    """Current-user Windows DPAPI encrypted local speaker template."""
+
+    def __init__(self, path: Path | str | None = None, *, protect_fn=None):
+        self.path = default_windows_profile_path() if path is None else Path(path).expanduser()
+        self._protect_fn = protect_fn
+
+    def _transform(self, data: bytes, *, protect: bool) -> bytes:
+        if self._protect_fn is not None:
+            return self._protect_fn(data, protect=protect)
+        if sys.platform != "win32":
+            raise SpeakerProfileError("Windows DPAPI is only available on Windows")
+        from ..raixis_auth import _windows_session_bytes
+
+        return _windows_session_bytes(data, protect=protect)
+
+    def read(self) -> bytes | None:
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise SpeakerProfileError("Cannot stat speaker template") from exc
+        if _is_reparse_or_symlink(self.path, st) or not stat.S_ISREG(st.st_mode):
+            raise SpeakerProfileError("Refusing non-regular speaker template")
+        try:
+            raw = self.path.read_bytes()
+            return self._transform(raw, protect=False)
+        except SpeakerProfileError:
+            raise
+        except Exception as exc:
+            raise SpeakerProfileError("Cannot decrypt speaker template") from exc
+
+    def write(self, data: bytes) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise SpeakerProfileError("Cannot inspect speaker template path") from exc
+        if st is not None and (_is_reparse_or_symlink(self.path, st) or not stat.S_ISREG(st.st_mode)):
+            raise SpeakerProfileError("Refusing to overwrite non-regular speaker template")
+        try:
+            protected = self._transform(data, protect=True)
+        except SpeakerProfileError:
+            raise
+        except Exception as exc:
+            raise SpeakerProfileError("Cannot encrypt speaker template") from exc
+        tmp_name: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.path.parent, prefix=".speaker-", suffix=".tmp", delete=False
+            ) as tmp:
+                tmp_name = tmp.name
+                tmp.write(protected)
+                tmp.flush()
+            os.replace(tmp_name, self.path)
+            tmp_name = None
+        except OSError as exc:
+            raise SpeakerProfileError("Cannot write speaker template") from exc
+        finally:
+            if tmp_name is not None:
+                Path(tmp_name).unlink(missing_ok=True)
+
+    def delete(self) -> None:
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise SpeakerProfileError("Cannot inspect speaker template path") from exc
+        if _is_reparse_or_symlink(self.path, st):
+            raise SpeakerProfileError("Refusing to delete symlink speaker template")
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise SpeakerProfileError("Cannot delete speaker template") from exc
+
+
+class SpeakerProfileStore:
     """Share one instance per gateway so replacement revokes outstanding references."""
 
     def __init__(self, backend: SecretStoreBackend | None = None):
@@ -204,3 +378,53 @@ class MacSpeakerProfileStore:
         if record is None:
             return "missing"
         return "enabled" if record.enabled else "disabled"
+
+
+MacSpeakerProfileStore = SpeakerProfileStore
+
+
+class WindowsVoiceFilter:
+    """Strict FireRedVAD + optional ERes2NetV2 owner check for 24 kHz mono PCM16 clips."""
+
+    def __init__(self, *, profile: SpeakerProfileRecord | None = None, encoder=None, detector=None):
+        self._profile = profile
+        self._encoder = encoder
+        self._detector = detector
+
+    def _get_detector(self):
+        if self._detector is None:
+            from .silero import SileroDetector
+
+            det = SileroDetector(require_firered=True)
+            if not det.available or det.backend != "firered":
+                raise SpeakerProfileError(
+                    f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{det.reason or '缺少模型或运行时'}。"
+                )
+            self._detector = det
+        return self._detector
+
+    def process(self, pcm24k: bytes) -> bytes:
+        if not pcm24k or len(pcm24k) % 2:
+            return b""
+        from ..live.base import resample_pcm16
+        from .speaker_embedding import SpeakerEncoder, cosine_similarity, default_threshold
+
+        pcm16k = resample_pcm16(pcm24k, 24000, 16000)
+        if len(pcm16k) < 640:
+            return b""
+        det = self._get_detector()
+        det.reset()
+        voiced_frames = 0
+        for off in range(0, len(pcm16k) - 639, 640):
+            if det.feed(pcm16k[off : off + 640]) >= 0.5:
+                voiced_frames += 1
+        if voiced_frames < 3:
+            return b""
+        if self._profile is not None and self._profile.enabled:
+            encoder = self._encoder or SpeakerEncoder()
+            vec = encoder.extract_16k(pcm16k, minimum_s=0.35)
+            if vec is None:
+                return b""
+            if cosine_similarity(vec, self._profile.vector) < default_threshold():
+                return b""
+        return pcm24k

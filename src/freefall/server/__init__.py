@@ -535,6 +535,9 @@ def _remove_if_ours(path: Path, ours: os.stat_result) -> None:
 
 def _cleanup_stale_unix_socket(path: Path) -> None:
     """Remove a leftover dead Unix socket before binding; never overwrite a live listener or symlink."""
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return
+    path = Path(os.fsdecode(path))
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -574,7 +577,9 @@ def _cleanup_stale_unix_socket(path: Path) -> None:
 async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None = None):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port) if port else None
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()) as listener:
+    async with listen(
+        hub.websocket, host, port, max_size=8 << 20, compression=None, origins=[None], logger=ws_logger()
+    ) as listener:
         if not listener.sockets:
             raise OSError(errno.EADDRNOTAVAIL, "no listening socket")
         if path is None:

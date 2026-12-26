@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from PIL import Image, ImageFile
 
+from ..config import Config
+
 if TYPE_CHECKING:
+    from ..types import Frame
     from .dsl import ActionCommand
 
 TILE_SIZE = 32
@@ -25,8 +28,12 @@ TILE_GRID_ROWS = 32
 TILE_GRID_TILES = TILE_GRID_COLS * TILE_GRID_ROWS
 TILE_GRID_RGB_BYTES = TILE_GRID_TILES * 3
 TILE_GRID_LUMA_BYTES = TILE_GRID_TILES
+MAX_DIFF_TILES = 32
+PIXEL_DIFF_DEFAULT_MIN_PX = 10
+PIXEL_DIFF_DEFAULT_MIN_DELTA = 12
 CRUISE_TOKEN_BUDGET = 768
 INSPECT_TOKEN_BUDGET = 2048
+INSPECT_CAPTURE_MAX_EDGE = 2048
 # DashScope `qwen3.8-omni-flash-realtime` enforces a hard 256 KiB (262,144 B)
 # single WebSocket frame limit (close code 1009; Raixis maps it to 4503) and
 # server-side downsamples each `input_image_buffer.append` frame to ~594-640
@@ -45,6 +52,342 @@ ROI_CROP_TOKEN_BUDGET = 640
 ROI_CROP_FRACTION = 0.45
 _WS_IMAGE_JSON_OVERHEAD = len('{"type": "input_image_buffer.append", "image": ""}')
 MIN_LIFT_RATIO = 0.41
+
+
+def validate_diff_tiles(raw: Any) -> list[tuple[int, int, int, int, int]] | None:
+    """Validate wire `diff_tiles` entries at the protocol boundary.
+
+    Each entry is `[tile_idx, changed_px, max_delta, span_w, span_h]` on the
+    32x32 grid. Rejects booleans, non-integers, out-of-range values, and lists
+    exceeding `MAX_DIFF_TILES`.
+    """
+    if not isinstance(raw, list) or len(raw) > MAX_DIFF_TILES:
+        return None
+    out: list[tuple[int, int, int, int, int]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 5:
+            return None
+        if any(type(v) is not int for v in item):
+            return None
+        idx, px, delta, sw, sh = item
+        if not (0 <= idx < TILE_GRID_TILES):
+            return None
+        if not (1 <= px <= 16_000_000):
+            return None
+        if not (1 <= delta <= 255):
+            return None
+        if not (1 <= sw <= 16_384 and 1 <= sh <= 16_384):
+            return None
+        out.append((idx, px, delta, sw, sh))
+    return out
+
+
+def frame_diff_tiles(source: Any) -> tuple[list[tuple[int, int, int, int, int]] | None, bool]:
+    """Return `(diff_tiles, overflow)` attached to a Frame, or `(None, False)` when absent."""
+    meta = getattr(source, "meta", None)
+    if not isinstance(meta, dict):
+        return None, False
+    overflow = meta.get("diff_tile_overflow") is True
+    tiles = meta.get("diff_tiles")
+    if isinstance(tiles, list):
+        return tiles, overflow
+    if overflow:
+        return [], True
+    return None, False
+
+
+class PixelDiffTracker:
+    """Stateful ambient-noise filter and post-action visual confirmation over
+    client-computed lossless 32x32 `diff_tiles`.
+
+    Learns tiles that mutate spontaneously across repeated idle frames (taskbar
+    clock, animations, already-blinking carets) without hardcoding UI geometry,
+    then confirms small real UI changes (single digits, checkboxes, 1px focus
+    rings) in <0.1 ms with zero JPEG decoding.
+    """
+
+    def __init__(
+        self,
+        *,
+        ambient_ttl_s: float = 20.0,
+        ambient_candidate_window_s: float = 10.0,
+        min_ambient_hits: int = 2,
+        ambient_cooldown_s: float = 0.8,
+        min_px: int = PIXEL_DIFF_DEFAULT_MIN_PX,
+        min_delta: int = PIXEL_DIFF_DEFAULT_MIN_DELTA,
+    ) -> None:
+        self.ambient_ttl_s = ambient_ttl_s
+        self.ambient_candidate_window_s = ambient_candidate_window_s
+        self.min_ambient_hits = max(1, min_ambient_hits)
+        self.ambient_cooldown_s = max(0.0, ambient_cooldown_s)
+        self.min_px = min_px
+        self.min_delta = min_delta
+        # Confirmed ambient tiles: tile_idx -> (last_seen_ts, max_ambient_px)
+        self._ambient: dict[int, tuple[float, int]] = {}
+        # Single-hit / pre-promotion candidates: tile_idx -> (last_seen_ts, hits, max_px)
+        self._ambient_candidates: dict[int, tuple[float, int, int]] = {}
+        self._ambient_muted_until: float = 0.0
+
+    def reset(self) -> None:
+        self._ambient.clear()
+        self._ambient_candidates.clear()
+        self._ambient_muted_until = 0.0
+
+    def note_action_finished(self, now: float) -> None:
+        """Pause ambient learning briefly so trailing post-action settle frames
+        are never mistaken for background noise."""
+        self._ambient_muted_until = max(self._ambient_muted_until, now + self.ambient_cooldown_s)
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.ambient_ttl_s
+        for idx in [k for k, (ts, _) in self._ambient.items() if ts < cutoff]:
+            self._ambient.pop(idx, None)
+        cand_cutoff = now - self.ambient_candidate_window_s
+        for idx in [k for k, (ts, _, _) in self._ambient_candidates.items() if ts < cand_cutoff]:
+            self._ambient_candidates.pop(idx, None)
+
+    def record_ambient(self, frame: Any, now: float) -> None:
+        """Record tiles changing spontaneously outside an action window.
+
+        Requires repeated spontaneous hits (`min_ambient_hits`) outside the
+        post-action cooldown before promoting a tile into `_ambient` so a
+        one-off settle frame or tooltip never poisons future detections.
+        """
+        if now < self._ambient_muted_until:
+            return
+        tiles, overflow = frame_diff_tiles(frame)
+        if tiles is None or overflow:
+            return
+        self._prune(now)
+        for idx, px, delta, _sw, _sh in tiles:
+            if px < 1 or delta < 1:
+                continue
+            existing = self._ambient.get(idx)
+            if existing is not None:
+                self._ambient[idx] = (now, max(existing[1], px))
+                continue
+            cand = self._ambient_candidates.get(idx)
+            hits = (cand[1] + 1) if cand is not None else 1
+            max_px = max(cand[2], px) if cand is not None else px
+            if hits >= self.min_ambient_hits:
+                self._ambient[idx] = (now, max_px)
+                self._ambient_candidates.pop(idx, None)
+            else:
+                self._ambient_candidates[idx] = (now, hits, max_px)
+
+    @staticmethod
+    def _click_tiles(x_norm: float, y_norm: float, *, edge_margin: float = 0.2) -> set[int]:
+        """Exact tile under the click point plus immediate neighbor only when
+        the click lands near a tile boundary (avoids whitelisting a wide 3x3 box)."""
+        fx = max(0.0, min(999.999, float(x_norm))) * TILE_GRID_COLS / 1000.0
+        fy = max(0.0, min(999.999, float(y_norm))) * TILE_GRID_ROWS / 1000.0
+        col = min(TILE_GRID_COLS - 1, int(fx))
+        row = min(TILE_GRID_ROWS - 1, int(fy))
+        cols = {col}
+        rows = {row}
+        if fx - col < edge_margin and col > 0:
+            cols.add(col - 1)
+        if (col + 1) - fx < edge_margin and col + 1 < TILE_GRID_COLS:
+            cols.add(col + 1)
+        if fy - row < edge_margin and row > 0:
+            rows.add(row - 1)
+        if (row + 1) - fy < edge_margin and row + 1 < TILE_GRID_ROWS:
+            rows.add(row + 1)
+        return {r * TILE_GRID_COLS + c for r in rows for c in cols}
+
+    @staticmethod
+    def _pointer_tiles(x_norm: float, y_norm: float) -> set[int]:
+        xc = max(0.0, min(1000.0, float(x_norm)))
+        yc = max(0.0, min(1000.0, float(y_norm)))
+        c0 = min(TILE_GRID_COLS - 1, max(0, int((xc - 14.0) * TILE_GRID_COLS / 1000.0)))
+        c1 = min(TILE_GRID_COLS - 1, max(0, int((xc + 18.0) * TILE_GRID_COLS / 1000.0)))
+        r0 = min(TILE_GRID_ROWS - 1, max(0, int((yc - 14.0) * TILE_GRID_ROWS / 1000.0)))
+        r1 = min(TILE_GRID_ROWS - 1, max(0, int((yc + 28.0) * TILE_GRID_ROWS / 1000.0)))
+        return {r * TILE_GRID_COLS + c for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)}
+
+    def classify_change(
+        self,
+        frames: Sequence[Any],
+        *,
+        now: float,
+        click_norm: tuple[float, float] | None = None,
+        pointer_before_norm: tuple[float, float] | None = None,
+        raw_frame: Any | None = None,
+        min_px: int | None = None,
+        min_delta: int | None = None,
+    ) -> tuple[bool, bool] | None:
+        """Judge post-action `frames` and separate observation from replay-guard evidence.
+
+        Returns `None` when none of `frames` carry `diff_tiles` metadata so
+        callers fall back to legacy JPEG / tile-grid comparison. Otherwise
+        returns `(meaningful, strong_evidence)`:
+        - `meaningful`: True when a genuine UI change occurred (including small
+          interior remote updates such as a single Calculator result digit).
+        - `strong_evidence`: True only when the change is strong enough to clear
+          anti-replay guards for the same click (clicked tile mutated, overflow,
+          or a large >= 400 px change), preventing first-time unrelated remote
+          noise from authorizing duplicate clicks.
+
+        When `frames` contains multiple incremental post-action frames and
+        `raw_frame` is supplied, any hit that could have reverted in a later
+        frame (e.g. flash on frame N then revert + ambient clock on frame N+1)
+        is verified against `raw_frame` on only that specific 32x32 tile.
+        """
+        parsed: list[tuple[Any, list[tuple[int, int, int, int, int]], bool]] = []
+        for f in frames:
+            tiles, overflow = frame_diff_tiles(f)
+            if tiles is not None:
+                parsed.append((f, tiles, overflow))
+        if not parsed:
+            return None
+
+        self._prune(now)
+        eff_px = self.min_px if min_px is None else min_px
+        eff_delta = self.min_delta if min_delta is None else min_delta
+        click_tiles = self._click_tiles(click_norm[0], click_norm[1]) if click_norm else set()
+        old_ptr_tiles = (
+            self._pointer_tiles(pointer_before_norm[0], pointer_before_norm[1]) - click_tiles
+            if pointer_before_norm is not None
+            else set()
+        )
+
+        # Count how many frames each tile appeared in; >1 across multiple frames
+        # can indicate a flash-then-revert pair on that tile.
+        tile_hits: dict[int, int] = {}
+        if len(parsed) > 1:
+            for _f, tiles, _overflow in parsed:
+                for idx, px, delta, _sw, _sh in tiles:
+                    if px >= eff_px and delta >= eff_delta:
+                        tile_hits[idx] = tile_hits.get(idx, 0) + 1
+
+        latest_frame = parsed[-1][0]
+        multi_frame = len(parsed) > 1
+        decoded_pair: tuple[Image.Image, Image.Image] | None = None
+        decode_failed = False
+
+        def _net_tile_changed(tile_idx: int) -> bool:
+            nonlocal decoded_pair, decode_failed
+            if raw_frame is None or raw_frame is latest_frame:
+                return True
+            raw_bytes = getattr(raw_frame, "jpeg", None)
+            cur_bytes = getattr(latest_frame, "jpeg", None)
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not isinstance(cur_bytes, (bytes, bytearray)):
+                return True
+            if raw_bytes == cur_bytes:
+                return False
+            if decoded_pair is None:
+                if decode_failed:
+                    return True
+                try:
+                    with Image.open(BytesIO(raw_bytes)) as im_a, Image.open(BytesIO(cur_bytes)) as im_b:
+                        decoded_pair = (im_a.convert("RGB"), im_b.convert("RGB"))
+                except Exception:
+                    decode_failed = True
+                    return True
+            a, b = decoded_pair
+            if a.size != b.size:
+                return True
+            w, h = a.size
+            col = tile_idx % TILE_GRID_COLS
+            row = tile_idx // TILE_GRID_COLS
+            x0 = (col * w) // TILE_GRID_COLS
+            x1 = max(x0 + 1, ((col + 1) * w) // TILE_GRID_COLS)
+            y0 = (row * h) // TILE_GRID_ROWS
+            y1 = max(y0 + 1, ((row + 1) * h) // TILE_GRID_ROWS)
+            ca = a.crop((x0, y0, x1, y1)).tobytes()
+            cb = b.crop((x0, y0, x1, y1)).tobytes()
+            # JPEG-tolerant net check on just this single ~60x34 tile.
+            net_thresh = max(eff_delta, 16)
+            changed_px = 0
+            for i in range(0, len(ca) - 2, 3):
+                if (
+                    abs(ca[i] - cb[i]) >= net_thresh
+                    or abs(ca[i + 1] - cb[i + 1]) >= net_thresh
+                    or abs(ca[i + 2] - cb[i + 2]) >= net_thresh
+                ):
+                    changed_px += 1
+                    if changed_px >= eff_px:
+                        return True
+            return False
+
+        saw_remote_meaningful = False
+        for frame_obj, tiles, overflow in parsed:
+            is_latest = frame_obj is latest_frame
+            if overflow:
+                if (
+                    multi_frame
+                    and not is_latest
+                    and raw_frame is not None
+                    and getattr(raw_frame, "jpeg", None) == getattr(latest_frame, "jpeg", None)
+                ):
+                    continue
+                return True, True
+            for idx, px, delta, sw, sh in tiles:
+                if px < eff_px or delta < eff_delta:
+                    continue
+                if idx in click_tiles:
+                    if multi_frame and (not is_latest or tile_hits.get(idx, 0) > 1):
+                        if not _net_tile_changed(idx):
+                            continue
+                    return True, True
+                amb = self._ambient.get(idx)
+                if amb is not None:
+                    # Escape hatch: a major real UI change landing on a small
+                    # ambient tile (e.g. popup/content load) still counts.
+                    if px >= max(amb[1] * 3, 400):
+                        if multi_frame and (not is_latest or tile_hits.get(idx, 0) > 1):
+                            if not _net_tile_changed(idx):
+                                continue
+                        return True, True
+                    continue
+                if idx in old_ptr_tiles and px < 160 and sw <= 32 and sh <= 32:
+                    # Cursor sprite disappearing from its pre-click resting tile.
+                    continue
+                if sw <= 4 and sh <= 48 and px < 160:
+                    # Isolated remote narrow vertical bar (blinking caret elsewhere).
+                    continue
+                if (
+                    click_norm is not None
+                    and px < 400
+                    and (idx < TILE_GRID_COLS or idx >= TILE_GRID_TILES - TILE_GRID_COLS)
+                ):
+                    # First-time small change on top/bottom edge strip (menu bar /
+                    # taskbar clock) away from the click point: mirrors legacy
+                    # `interior_only=True` so unlearned corner ticks never confirm
+                    # an unrelated click.
+                    continue
+                if multi_frame and (not is_latest or tile_hits.get(idx, 0) > 1):
+                    if not _net_tile_changed(idx):
+                        continue
+                if px >= 400:
+                    return True, True
+                saw_remote_meaningful = True
+        if saw_remote_meaningful:
+            return True, False
+        return False, False
+
+    def meaningful_change(
+        self,
+        frames: Sequence[Any],
+        *,
+        now: float,
+        click_norm: tuple[float, float] | None = None,
+        pointer_before_norm: tuple[float, float] | None = None,
+        raw_frame: Any | None = None,
+        min_px: int | None = None,
+        min_delta: int | None = None,
+    ) -> bool | None:
+        """Judge whether post-action `frames` contain a real UI change."""
+        res = self.classify_change(
+            frames,
+            now=now,
+            click_norm=click_norm,
+            pointer_before_norm=pointer_before_norm,
+            raw_frame=raw_frame,
+            min_px=min_px,
+            min_delta=min_delta,
+        )
+        return None if res is None else res[0]
 
 
 def decode_tile_grid_rgb(encoded: Any) -> bytes | None:
@@ -181,6 +524,20 @@ class ClickCalibration:
         return cx, cy, False
 
 
+def _minimum_tiles(target: int) -> int:
+    return max(1, math.floor(target * 0.88))
+
+
+def is_cruise_size(width: int, height: int) -> bool:
+    """Without source bounds, recognize a full-budget downscaled cruise grid."""
+    tiles = (width // TILE_SIZE) * (height // TILE_SIZE)
+    return (
+        width % TILE_SIZE == 0
+        and height % TILE_SIZE == 0
+        and _minimum_tiles(CRUISE_TOKEN_BUDGET) <= tiles <= CRUISE_TOKEN_BUDGET
+    )
+
+
 def compute_tile_dimensions(
     src_width: int,
     src_height: int,
@@ -214,7 +571,7 @@ def compute_tile_dimensions(
     # Search nearby 32x32 grid sizes within budget to minimize aspect-ratio
     # distortion while keeping high effective pixel utilization (no letterboxing).
     target_tiles = min(budget_tokens, max(1, int(round(ideal_cols * ideal_rows))))
-    min_tiles = max(1, int(math.floor(target_tiles * 0.88)))
+    min_tiles = _minimum_tiles(target_tiles)
     c_lo = max(1, int(math.floor(ideal_cols)) - 3)
     c_hi = max(1, int(math.ceil(ideal_cols)) + 2)
     r_lo = max(1, int(math.floor(ideal_rows)) - 3)
@@ -245,6 +602,86 @@ def compute_tile_dimensions(
                 break
 
     return cols * tile_size, rows * tile_size, cols * rows
+
+
+def same_surface_geometry(frame: Frame, latest: Frame) -> bool:
+    return all(
+        frame.meta.get(k) == latest.meta.get(k) for k in ("display", "region", "scale", "windows", "hold_generation")
+    )
+
+
+def same_scaled_surface(frame: Frame, latest: Frame) -> bool:
+    """Allow one pixel of rounding when capturing at different long-edge caps."""
+    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
+        return False
+    return abs(frame.width * latest.height - latest.width * frame.height) <= max(
+        frame.width, latest.width, frame.height, latest.height
+    )
+
+
+def matches_capture_sizes(frame: Frame, latest: Frame) -> bool:
+    """After checking shared geometry, accept proportional or tile-aligned scaling."""
+    return same_scaled_surface(frame, latest) or same_tiled_surface(frame, latest)
+
+
+def _valid_scale(scale: object) -> bool:
+    return isinstance(scale, (int, float)) and not isinstance(scale, bool) and 0 < scale < 1e8
+
+
+def physical_region_size(region: object, scale: Any) -> tuple[float, float] | None:
+    """Validate shared point bounds before applying either capture rounding rule."""
+    if (
+        not _valid_scale(scale)
+        or not isinstance(region, list)
+        or len(region) != 4
+        or not all(type(v) in (int, float) and abs(v) < 1e8 for v in region)
+    ):
+        return None
+    w, h = region[2] * scale, region[3] * scale
+    return (w, h) if 0 < w < 1e8 and 0 < h < 1e8 else None
+
+
+def same_tiled_surface(frame: Frame, latest: Frame) -> bool:
+    """Match both capture sizes after the shared geometry has been checked."""
+    if frame.width <= 0 or frame.height <= 0 or latest.width <= 0 or latest.height <= 0:
+        return False
+    if not (frame.meta.get("meta_received") and latest.meta.get("meta_received")):
+        return False
+    first = (frame.width, frame.height)
+    second = (latest.width, latest.height)
+    region = frame.meta.get("region")
+    scale = frame.meta.get("scale")
+    if region is not None:
+        size = physical_region_size(region, scale)
+        if size is None:
+            return False
+        w, h = size
+        # Mapping.alignedFrameSize truncates physical pixels. Mapping.frameSize
+        # instead caps the unrounded dimensions, then rounds ties away from zero.
+        cruise = compute_tile_dimensions(int(w), int(h))[:2]
+        if cruise not in (first, second):
+            return False
+        for edge in (INSPECT_CAPTURE_MAX_EDGE, Config.max_edge):
+            k = min(1, edge / max(w, h))
+            source = (max(1, int(w * k + 0.5)), max(1, int(h * k + 0.5)))
+            if {first, second} == {source, cruise}:
+                return True
+        return False
+
+    if scale is not None and not _valid_scale(scale):
+        return False
+    # Uncropped frames omit the source rectangle. Only a capped inspect
+    # frame can need rounding compensation. Probe the short edge at +/-0.5
+    # pixels using doubled dimensions, still requiring an exact tile grid.
+    for (w, h), cruise in ((first, second), (second, first)):
+        if compute_tile_dimensions(w, h)[:2] == cruise:
+            return True
+        if scale is not None and max(w, h) == INSPECT_CAPTURE_MAX_EDGE:
+            for delta in (-1, 1):
+                candidate = (2 * w, 2 * h + delta) if w > h else (2 * w + delta, 2 * h)
+                if compute_tile_dimensions(*candidate)[:2] == cruise:
+                    return True
+    return False
 
 
 def compute_roi_crop_box(
@@ -306,6 +743,8 @@ def _format_remapped_raw(verb: str, args: dict[str, Any], original_raw: str) -> 
     if verb == "draw_box" and all(k in args for k in ("x", "y", "w", "h")):
         lbl = str(args.get("label", "")).strip()
         return f"draw_box {args['x']} {args['y']} {args['w']} {args['h']}" + (f" {lbl}" if lbl else "")
+    if verb == "copy" and all(k in args for k in ("x", "y", "w", "h")):
+        return f"copy {args['x']} {args['y']} {args['w']} {args['h']}"
     if verb == "draw_circle" and all(k in args for k in ("x", "y", "r")):
         lbl = str(args.get("label", "")).strip()
         return f"draw_circle {args['x']} {args['y']} {args['r']}" + (f" {lbl}" if lbl else "")
@@ -360,7 +799,7 @@ def remap_dsl_command_from_crop(
             return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
         return cmd
 
-    if verb == "draw_box":
+    if verb in ("draw_box", "copy"):
         if all(k in args for k in ("x", "y", "w", "h")):
             gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
             gw = max(1, min(1000 - gx, round(float(args["w"]) * crop_w / sw)))
@@ -499,6 +938,37 @@ def _encode_under_byte_cap(
     return data, dst_w, dst_h, tiles, 10, 2, True
 
 
+def passthrough_jpeg(
+    jpeg: bytes,
+    width: int,
+    height: int,
+    *,
+    frame_ts: float,
+    seq: int,
+    tier: str,
+    budget_tokens: int,
+    max_bytes: int | None,
+) -> ScaledFrame | None:
+    """Reuse a validated full-frame JPEG only if scaling would leave it unchanged."""
+    cap = REALTIME_MAX_IMAGE_BYTES if max_bytes is None else min(REALTIME_MAX_IMAGE_BYTES, max_bytes)
+    if len(jpeg) > cap or width % TILE_SIZE or height % TILE_SIZE:
+        return None
+    w, h, tiles = compute_tile_dimensions(width, height, budget_tokens=budget_tokens)
+    if (w, h) != (width, height):
+        return None
+    return ScaledFrame(
+        jpeg=bytes(jpeg),
+        width=w,
+        height=h,
+        src_width=w,
+        src_height=h,
+        frame_ts=frame_ts,
+        seq=seq,
+        tiles=tiles,
+        tier=tier,
+    )
+
+
 def scale_frame(
     image: bytes | Image.Image,
     *,
@@ -528,27 +998,19 @@ def scale_frame(
     if isinstance(image, (bytes, bytearray)):
         with Image.open(BytesIO(image)) as im:
             src_w, src_h = im.size
-            if not is_crop:
-                dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
-                # Zero-copy fast path: already JPEG at exact 32x32-aligned dimensions under byte cap.
-                fast_cap = REALTIME_MAX_IMAGE_BYTES if max_bytes is None else min(REALTIME_MAX_IMAGE_BYTES, max_bytes)
-                if im.format == "JPEG" and (dst_w, dst_h) == (src_w, src_h) and len(image) <= fast_cap:
-                    return ScaledFrame(
-                        jpeg=bytes(image),
-                        width=dst_w,
-                        height=dst_h,
-                        src_width=src_w,
-                        src_height=src_h,
-                        frame_ts=frame_ts,
-                        seq=seq,
-                        tiles=tiles,
-                        tier=tier,
-                        requested_tier=tier,
-                        jpeg_quality=0,
-                        subsampling=-1,
-                        downgraded=False,
-                        crop_box=None,
-                    )
+            if not is_crop and im.format == "JPEG":
+                ready = passthrough_jpeg(
+                    image,
+                    src_w,
+                    src_h,
+                    frame_ts=frame_ts,
+                    seq=seq,
+                    tier=tier,
+                    budget_tokens=budget,
+                    max_bytes=max_bytes,
+                )
+                if ready is not None:
+                    return ready
             rgb = im.convert("RGB")
     else:
         rgb = image.convert("RGB")
@@ -780,12 +1242,33 @@ class TileDiffDetector:
         off-target repaint evidence, exclude the outer two rows and columns
         where menu-bar and clock updates can bleed into adjacent tiles.
         """
-        thresh = max(8, self.pixel_threshold)
+        if not interior_only and (reported := self._reported_ratio(before, after)) is not None:
+            return reported
+        return self._rgb_ratio(self._rgb_grid(before), self._rgb_grid(after), interior_only=interior_only)
+
+    def post_click_change(self, before: Any, after: Any) -> tuple[bool, bool]:
+        """Report a meaningful change or a small interior repaint after the local ROI check."""
+        ratio = self._reported_ratio(before, after)
+        grids = None
+        if ratio is None:
+            # A second comparison can reuse these exact grids within this call.
+            # Keep them out of frame metadata, which would change the ROI guard.
+            grids = self._rgb_grid(before), self._rgb_grid(after)
+            ratio = self._rgb_ratio(*grids)
+        if ratio >= self.changed_tile_ratio:
+            return True, False
+        if ratio < 0.001:
+            return False, False
+        # A client-reported fraction cannot tell a result digit from a clock tick.
+        if grids is None:
+            grids = self._rgb_grid(before), self._rgb_grid(after)
+        return False, self._rgb_ratio(*grids, interior_only=True) >= 0.001
+
+    def _reported_ratio(self, before: Any, after: Any) -> float | None:
         if (
-            not interior_only
-            and self.grid_cols == TILE_GRID_COLS
+            self.grid_cols == TILE_GRID_COLS
             and self.grid_rows == TILE_GRID_ROWS
-            and thresh == 12
+            and max(8, self.pixel_threshold) == 12
             and hasattr(before, "seq")
             and hasattr(after, "seq")
             and isinstance(getattr(after, "meta", None), dict)
@@ -796,8 +1279,10 @@ class TileDiffDetector:
                 if 0.0 <= float(pre_ratio) <= 1.0:
                     return float(pre_ratio)
 
-        ga = self._rgb_grid(before)
-        gb = self._rgb_grid(after)
+        return None
+
+    def _rgb_ratio(self, ga: bytes, gb: bytes, *, interior_only: bool = False) -> float:
+        thresh = max(8, self.pixel_threshold)
         total = self.grid_cols * self.grid_rows
         changed = sum(
             max(abs(ga[i] - gb[i]), abs(ga[i + 1] - gb[i + 1]), abs(ga[i + 2] - gb[i + 2])) >= thresh

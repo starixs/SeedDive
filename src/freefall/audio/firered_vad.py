@@ -11,6 +11,7 @@ import ctypes
 from functools import lru_cache
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -122,7 +123,14 @@ class _OrtCBridgeSession:
         resolved = lib_path or _find_ort_shared_library()
         if resolved is None:
             raise RuntimeError("No bundled libonnxruntime shared library available for FireRedVAD")
-        lib = ctypes.CDLL(str(resolved))
+        dll_dir = None
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+            dll_dir = os.add_dll_directory(str(resolved.parent))
+        try:
+            lib = ctypes.CDLL(str(resolved))
+        finally:
+            if dll_dir is not None:
+                dll_dir.close()
         lib.OrtGetApiBase.restype = ctypes.POINTER(_OrtApiBase)
         base_ptr = lib.OrtGetApiBase()
         if not base_ptr:

@@ -19,11 +19,14 @@ Security invariants:
 
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import platform
@@ -34,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -57,6 +61,8 @@ from freefall.config import (
 )
 from freefall.edition import is_official_build as is_official_build
 from freefall.redact import error_text, redact_provider_text
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
 DEFAULT_API_BASE = RAIXIS_API
@@ -484,33 +490,56 @@ class FileCredentialStore:
 
     def load(self) -> RaixisSession | None:
         if self.path.is_symlink():
+            _log.warning("raixis_cred_file_refused reason=symlink")
             return None
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
             fd = os.open(self.path, flags)
-        except OSError:
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                _log.warning(
+                    "raixis_cred_file_open_failed exc_type=%s errno=%s",
+                    type(exc).__name__,
+                    exc.errno,
+                )
             return None
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
+                _log.warning("raixis_cred_file_refused reason=not_regular_file")
                 return None
             if sys.platform != "win32" and (st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0):
+                _log.warning(
+                    "raixis_cred_file_refused reason=insecure_permissions mode=%03o",
+                    st.st_mode & 0o777,
+                )
                 return None
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
                 raw = fh.read(_MAX_SESSION_BYTES + 1)
-        except OSError:
+        except OSError as exc:
+            _log.warning(
+                "raixis_cred_file_read_failed exc_type=%s errno=%s",
+                type(exc).__name__,
+                exc.errno,
+            )
             return None
         finally:
             if fd >= 0:
                 os.close(fd)
         if len(raw) > _MAX_SESSION_BYTES:
+            _log.warning("raixis_cred_file_refused reason=oversized")
             return None
         try:
             if self.protected:
                 raw = _windows_session_bytes(raw, protect=False)
             text = raw.decode("utf-8")
-        except (UnicodeDecodeError, OSError):
+        except (UnicodeDecodeError, OSError) as exc:
+            _log.warning(
+                "raixis_cred_file_decrypt_failed protected=%s exc_type=%s",
+                self.protected,
+                type(exc).__name__,
+            )
             return None
         return _decode_session_payload(text)
 
@@ -620,14 +649,31 @@ class MacOSKeychainStore:
         self._validate_identifiers()
         try:
             proc = self._exec([self._security, "find-generic-password", "-s", self.service, "-a", self.account, "-w"])
-        except RaixisAuthError:
+        except RaixisAuthError as exc:
+            _log.warning(
+                "raixis_keychain_load_error service=%s exc_type=%s err=%s",
+                self.service,
+                type(exc).__name__,
+                error_text(exc, limit=120),
+            )
             return None
         if proc.returncode != 0:
+            # Exit 44 (errSecItemNotFound) is normal when not signed in.
+            if proc.returncode != 44:
+                _log.warning(
+                    "raixis_keychain_load_failed service=%s returncode=%d",
+                    self.service,
+                    proc.returncode,
+                )
             return None
         stdout = proc.stdout or ""
         if len(stdout.encode("utf-8", errors="ignore")) > _MAX_SESSION_BYTES:
+            _log.warning("raixis_keychain_payload_oversized service=%s", self.service)
             return None
-        return _decode_session_payload(stdout)
+        session = _decode_session_payload(stdout)
+        if session is None and stdout.strip():
+            _log.warning("raixis_keychain_payload_invalid service=%s", self.service)
+        return session
 
     def clear(self) -> None:
         self._validate_identifiers()
@@ -900,10 +946,7 @@ def _refresh_locked(
         reloaded = cred_store.load()
         if (
             reloaded is not None
-            and (
-                reloaded.refresh_token != session.refresh_token
-                or reloaded.access_token != session.access_token
-            )
+            and (reloaded.refresh_token != session.refresh_token or reloaded.access_token != session.access_token)
             and (failed_access_token is None or reloaded.access_token != failed_access_token)
             and not reloaded.is_expired(now=now, skew_s=skew_s)
         ):
@@ -1005,6 +1048,66 @@ def get_access_token(
         return refreshed.access_token
 
 
+@dataclass(frozen=True)
+class _AccountClient:
+    base: str
+    timeout: float
+    factory: Callable[..., httpx.Client]
+    proxies: tuple[tuple[str, str], ...]
+    client: httpx.Client
+
+
+_account_lock = threading.Lock()
+_account_generation = 0
+_idle_account_client: _AccountClient | None = None
+
+
+def _close_idle_account_client() -> None:
+    global _idle_account_client, _account_generation
+    with _account_lock:
+        _account_generation += 1
+        idle, _idle_account_client = _idle_account_client, None
+    if idle:
+        idle.client.close()
+
+
+atexit.register(_close_idle_account_client)
+
+
+@contextlib.contextmanager
+def _account_client(base: str, timeout: float) -> Iterator[httpx.Client]:
+    """Keep one idle connection for explicit bearer checks. Never share cookies or in-flight clients."""
+    global _idle_account_client
+    factory = _http_client
+    proxies = tuple(sorted(urllib.request.getproxies().items()))
+    with _account_lock:
+        generation = _account_generation
+        idle, _idle_account_client = _idle_account_client, None
+    if (
+        not idle
+        or idle.base != base
+        or idle.timeout != timeout
+        or idle.factory is not factory
+        or idle.proxies != proxies
+    ):
+        if idle:
+            idle.client.close()
+        idle = _AccountClient(base, timeout, factory, proxies, factory(base, timeout=timeout))
+    keep = False
+    try:
+        yield idle.client
+        keep = True
+    finally:
+        idle.client.cookies.clear()
+        if keep:
+            with _account_lock:
+                # A request still running at logout must not repopulate the idle slot.
+                if generation == _account_generation:
+                    idle, _idle_account_client = _idle_account_client, idle
+        if idle:
+            idle.client.close()
+
+
 def fetch_account(
     *,
     access_token: str | None = None,
@@ -1036,7 +1139,11 @@ def fetch_account(
 
     def _get(bearer: str) -> httpx.Response:
         try:
-            with _http_client(base, transport=transport, timeout=timeout) as client:
+            with (
+                _account_client(base, timeout)
+                if access_token is not None and transport is None
+                else _http_client(base, transport=transport, timeout=timeout)
+            ) as client:
                 return client.get(
                     f"{base}/api/seeddive/v1/account",
                     headers={"authorization": f"Bearer {bearer}"},
@@ -1102,7 +1209,10 @@ def logout(
             except (httpx.HTTPError, RaixisAuthError, OSError):
                 remote_revoked = False
     finally:
-        cred_store.clear()
+        try:
+            cred_store.clear()
+        finally:
+            _close_idle_account_client()
     return {
         "logged_out": True,
         "had_session": had_session,

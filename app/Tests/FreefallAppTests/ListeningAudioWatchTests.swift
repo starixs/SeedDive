@@ -16,20 +16,31 @@ private struct MicFailure: Error {}
 private final class FakeMic: MicrophoneStreaming {
     var onChunk: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
+    var onFailure: ((Error) -> Void)?
+    var lastFailure: Error?
     var deviceID: UInt32?
     var hasInputDevice = true
     var startError: Error?
+    var onStopHook: (() -> Void)?
     private(set) var starts = 0
     private(set) var stops = 0
 
     func start() throws {
         starts += 1
+        lastFailure = nil
         if let startError { throw startError }
     }
 
-    func stop() { stops += 1 }
+    func stop() {
+        stops += 1
+        onStopHook?()
+    }
 
     func emit(_ data: Data = Data([0, 0])) { onChunk?(data) }
+    func fail(_ error: Error) {
+        lastFailure = error
+        onFailure?(error)
+    }
 }
 
 @MainActor
@@ -52,6 +63,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     s.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
     s.recordReadiness = { _ in }
     s.session = ClientSession(config: SessionConfig())
+    s.session?.connection.mediaTap = { _ in }
     s.session?.voice = SilentVoiceOutput()
     s.status = .connected
     return s
@@ -748,6 +760,7 @@ func islandTalkKeyStillSendsOneUtteranceWithoutStartingLive() {
     let state = island.state
     state.overlay.islandMode = true
     let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    session.connection.mediaTap = { _ in }
     state.session = session
     state.wire(session)
     session.bindOverlay()
@@ -860,6 +873,7 @@ func qwenDirectRebindsTheOpenMicOnReconnect(firstReady: Bool) async throws {
     state.liveReady = false
     state.session = nil
     let next = ClientSession(config: SessionConfig())
+    next.connection.mediaTap = { _ in }
     state.session = next
     state.wire(next)
     next.startLive(provider: state.selectedLiveProvider)
@@ -1609,6 +1623,122 @@ func explicitSpeechActionsOfferTypingWhenTheMicrophoneCannotStart(useLive: Bool,
     #expect(state.overlay.model.labelText == expected)
     island.send(.edit)
     #expect(island.phase == .typing)
+}
+
+@MainActor @Test func midSessionMicrophoneFailureEndsLiveImmediatelyAndIgnoresStaleFailures() async {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.setLive(true)
+    #expect(state.live && mic.starts == 1)
+    let firstFailure = mic.onFailure
+
+    mic.fail(MicStreamer.StartError.noInputDevice)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(!state.live && mic.stops == 1)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == state.microphoneFailureMessage(MicStreamer.StartError.noInputDevice))
+
+    state.setLive(true)
+    #expect(state.live && mic.starts == 2)
+    firstFailure?(MicStreamer.StartError.unavailable)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(state.live && mic.stops == 1)
+    state.endLive(notify: false)
+}
+
+@MainActor @Test func pushToTalkMicrophoneFailureDiscardsAudioInsteadOfSubmitting() async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+        "session": "s1",
+        "discard_audio": true,
+    ]))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+
+    state.startListening()
+    #expect(state.listening && mic.starts == 1)
+    mic.emit(Data(repeating: 1, count: 960))
+
+    mic.fail(MicStreamer.StartError.unavailable)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+
+    #expect(!state.listening && mic.stops == 1)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == state.microphoneFailureMessage(MicStreamer.StartError.unavailable))
+    let ends = sent.filter { $0.type == EventType.inputAudioEnd }
+    try #require(ends.count == 1)
+    #expect(ends[0].data["discard"] == .bool(true))
+    #expect(ends[0].data["pointer"] == nil)
+}
+
+@MainActor @Test func pushToTalkKeyReleaseAfterBackgroundFailureDiscardsInsteadOfSubmitting() async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+        "session": "s1",
+        "discard_audio": true,
+    ]))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+
+    state.startListening()
+    #expect(state.listening && mic.starts == 1)
+    mic.emit(Data(repeating: 1, count: 960))
+
+    // Simulate background thread invoking onFailure, then user releasing the key
+    // on the main thread before the queued main-actor failure block runs.
+    let notified = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        mic.fail(MicStreamer.StartError.unavailable)
+        notified.signal()
+    }
+    #expect(notified.wait(timeout: .now() + 2) == .success)
+
+    state.stopListening()
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+
+    #expect(!state.listening && mic.stops == 1)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == state.microphoneFailureMessage(MicStreamer.StartError.unavailable))
+    let ends = sent.filter { $0.type == EventType.inputAudioEnd }
+    try #require(ends.count == 1)
+    #expect(ends[0].data["discard"] == .bool(true))
+    #expect(ends[0].data["pointer"] == nil)
+}
+
+@MainActor @Test func pushToTalkKeyReleaseOverlappingFailureBeforeOnFailureCallbackDiscardsAudio() async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+        "session": "s1",
+        "discard_audio": true,
+    ]))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+
+    state.startListening()
+    #expect(state.listening && mic.starts == 1)
+    let delayedCallback = mic.onFailure
+    mic.emit(Data(repeating: 1, count: 960))
+
+    // Simulate failure teardown completing inside mic.stop() (lifecycle lock)
+    // while onFailure has not yet been delivered to AppState.
+    mic.onStopHook = { mic.lastFailure = MicStreamer.StartError.unavailable }
+    state.stopListening()
+    delayedCallback?(MicStreamer.StartError.unavailable)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+
+    #expect(!state.listening && mic.stops == 1)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == state.microphoneFailureMessage(MicStreamer.StartError.unavailable))
+    let ends = sent.filter { $0.type == EventType.inputAudioEnd }
+    try #require(ends.count == 1)
+    #expect(ends[0].data["discard"] == .bool(true))
+    #expect(ends[0].data["pointer"] == nil)
 }
 
 @MainActor @Test
