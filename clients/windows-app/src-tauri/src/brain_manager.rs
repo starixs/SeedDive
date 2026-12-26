@@ -256,6 +256,7 @@ pub struct SelectedPort {
 }
 
 type ProbeFn = Arc<dyn Fn(SocketAddr, Duration) -> PortListener + Send + Sync>;
+type ChildAssignHook = Arc<dyn Fn(&Child) + Send + Sync>;
 type CommandHook = Arc<
     dyn Fn(
             &BrainRuntimePaths,
@@ -298,6 +299,7 @@ pub struct BrainManager {
     fallback_ports: u16,
     probe: ProbeFn,
     command_hook: Option<CommandHook>,
+    child_assign: Option<ChildAssignHook>,
     inner: Mutex<ManagerInner>,
 }
 
@@ -313,6 +315,7 @@ impl BrainManager {
             fallback_ports: FALLBACK_PORTS,
             probe: Arc::new(probe_listener),
             command_hook: None,
+            child_assign: None,
             inner: Mutex::new(ManagerInner {
                 running: None,
                 last_launch: None,
@@ -320,6 +323,13 @@ impl BrainManager {
                 active_hotfix_epoch: 0,
             }),
         }
+    }
+
+    /// Register a hook run immediately after spawning the Brain child process
+    /// (e.g. assigning it to the desktop app's Windows `ChildJob`).
+    pub fn with_child_assign(mut self, hook: ChildAssignHook) -> Self {
+        self.child_assign = Some(hook);
+        self
     }
 
     #[cfg(test)]
@@ -340,6 +350,7 @@ impl BrainManager {
             fallback_ports: FALLBACK_PORTS,
             probe,
             command_hook: Some(command_hook),
+            child_assign: None,
             inner: Mutex::new(ManagerInner {
                 running: None,
                 last_launch: None,
@@ -470,6 +481,9 @@ impl BrainManager {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("无法启动 StarDive 本机服务：{e}"))?;
+        if let Some(assign) = &self.child_assign {
+            assign(&child);
+        }
 
         let pid = child.id();
         let stdin = child.stdin.take();

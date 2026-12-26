@@ -2304,6 +2304,15 @@ impl<T: Transport> Client<T> {
         self.release(true)
     }
 
+    /// Release active OS screen-capture streams (so system indicators like the
+    /// Windows WGC yellow border disappear when a run finishes or stops) while
+    /// keeping the session connection reusable.
+    pub fn stop_capture(&mut self) {
+        self.invalidate_private_frames();
+        self.last_frame_captured_at = None;
+        self.b.capture.stop_capture();
+    }
+
     fn release(&mut self, back: bool) -> Vec<String> {
         self.unreported_buttons.clear();
         let res = if back {
@@ -5080,5 +5089,25 @@ mod tests {
         assert_eq!(r["error"], "readonly_mode");
         assert_eq!(r["observed"]["posted"], "0");
         assert_eq!(arrows.get(), 0);
+    }
+
+    #[test]
+    fn stop_capture_releases_os_streams_and_allows_reusing_session() {
+        let (backends, handles) = fakes::backends(None);
+        let cfg = ClientConfig::new("stardive-windows/0.1");
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        assert_eq!(*handles.grabs.borrow(), 1);
+        assert!(c.last_frame_captured_at().is_some());
+        drain(&mut peer);
+
+        c.stop_capture();
+        assert_eq!(*handles.stops.borrow(), 1);
+        assert!(c.last_frame_captured_at().is_none());
+
+        assert!(c.capture_once().unwrap());
+        assert_eq!(*handles.grabs.borrow(), 2);
+        assert!(c.last_frame_captured_at().is_some());
     }
 }

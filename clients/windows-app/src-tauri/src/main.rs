@@ -122,7 +122,7 @@ impl Drop for ChildJob {
     }
 }
 
-struct ChildJobState(Option<ChildJob>);
+struct ChildJobState(Option<Arc<ChildJob>>);
 
 /// RAII guard ensuring `Running.0` and `ActiveChild` are always cleared even if
 /// `execute()` returns early or unwinds via panic.
@@ -315,7 +315,7 @@ fn append_bridge_log_line(line: &str) {
     }
 }
 
-fn log_bridge_note(level: &str, stage: &str, op: Option<&str>, os_err: Option<i32>, code: Option<i64>) {
+pub(crate) fn log_bridge_note(level: &str, stage: &str, op: Option<&str>, os_err: Option<i32>, code: Option<i64>) {
     let mut parts = vec![format!("{level} stardive {}", sanitize_log_token(stage))];
     if let Some(op) = op {
         parts.push(format!("op={}", sanitize_log_token(op)));
@@ -379,15 +379,43 @@ fn notify_stop(app: &AppHandle) {
     }
 }
 
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
 fn stop(app: &AppHandle) {
-    // Gate new samples before joining the capture threads and stopping the WS session.
+    // Gate new samples and signal stops immediately without blocking the main UI thread.
+    // Joining WASAPI capture/loopback threads or writing to a stalled bridge pipe on the
+    // main UI thread can AB-BA deadlock against cross-thread WebView/Win32 dispatches.
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
-    app.state::<native_audio::NativeAudioService>().stop(None);
     app.state::<session_host::SessionHost>().stop_active();
-    notify_stop(app);
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit("cancel", ());
     clear_overlay(app);
+    let bg = app.clone();
+    let _ = std::thread::Builder::new().name("stardive-stop".into()).spawn(move || {
+        bg.state::<native_audio::NativeAudioService>().stop(None);
+        notify_stop(&bg);
+    });
+}
+
+fn begin_quit(app: &AppHandle) {
+    if SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    stop(app);
+    let bg = app.clone();
+    let _ = std::thread::Builder::new().name("stardive-quit".into()).spawn(move || {
+        // Hard failsafe: never leave a zombie unresponsive window if a Win32/OS call stalls.
+        let _ = std::thread::Builder::new()
+            .name("stardive-quit-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_millis(3500));
+                std::process::exit(0);
+            });
+        bg.state::<native_audio::NativeAudioService>().stop(None);
+        bg.state::<session_host::SessionHost>().shutdown();
+        bg.state::<brain_manager::BrainManager>().shutdown();
+        bg.exit(0);
+    });
 }
 
 fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
@@ -427,10 +455,7 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             }
         }
         "quit" => {
-            stop(&app);
-            app.state::<session_host::SessionHost>().shutdown();
-            app.state::<brain_manager::BrainManager>().shutdown();
-            app.exit(0);
+            begin_quit(&app);
         }
         _ => return Err("未知命令".into()),
     }
@@ -751,13 +776,19 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     {
         app.state::<session_host::SessionHost>()
             .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(val)));
+        if op == "login" {
+            app.state::<session_host::SessionHost>().disconnect();
+            app.state::<brain_manager::BrainManager>().shutdown();
+        }
     }
     if op == "logout" && result.is_ok() {
         app.state::<session_host::SessionHost>().update_raixis_profile(None);
         app.state::<session_host::SessionHost>().disconnect();
+        app.state::<brain_manager::BrainManager>().shutdown();
     }
     if key_op && job && result.is_ok() {
         app.state::<session_host::SessionHost>().disconnect();
+        app.state::<brain_manager::BrainManager>().shutdown();
     }
     if op == "update_apply" && result.is_ok() {
         app.state::<session_host::SessionHost>().disconnect();
@@ -1189,11 +1220,20 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 
 fn main() {
     let overlay_service = native_overlay::NativeOverlayService::spawn(true, 0);
+    let child_job = ChildJob::create().map(Arc::new);
+    let mut brain_manager = brain_manager::BrainManager::for_desktop(official_build());
+    if let Some(job) = child_job.clone() {
+        brain_manager = brain_manager.with_child_assign(Arc::new(move |child| {
+            if let Err(hr) = job.assign(child) {
+                log_bridge_note("WARNING", "brain_job_assign_failed", None, Some(hr), None);
+            }
+        }));
+    }
     let app = tauri::Builder::default()
         .manage(Running::default())
         .manage(ActiveChild::default())
-        .manage(ChildJobState(ChildJob::create()))
-        .manage(brain_manager::BrainManager::for_desktop(official_build()))
+        .manage(ChildJobState(child_job))
+        .manage(brain_manager)
         .manage(OverlayVisibility::default())
         .manage(overlay_service.clone())
         .manage(session_host::SessionHost::new(official_build(), overlay_service))
@@ -1303,7 +1343,9 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("StarDive WebView2");
     app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. })
+            && !SHUTTING_DOWN.swap(true, Ordering::AcqRel)
+        {
             app_handle.state::<session_host::SessionHost>().shutdown();
             app_handle.state::<brain_manager::BrainManager>().shutdown();
         }
