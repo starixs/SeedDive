@@ -3755,12 +3755,14 @@ class Session:
         starts = self.live_starts
         delegated = getattr(agent, "_delegated_job", None)
         try:
-            # A stopped stream can still be saving the previous conversation.
+            # Session.close() marks the session closed before stopping Live.
+            # Register this writer too, so the same bounded drain covers both
+            # active and previously stopped streams without cancelling a write.
             stop_stream = getattr(agent, "stop_stream", None)
-            if not self._closed and stop_stream is not None:
+            if stop_stream is not None:
                 self._track_retiring_live(agent)
                 await stop_stream(self._live_writes)
-            elif keep_task and stop_stream is None:
+            elif keep_task:
                 await agent.close(keep_task=True)
             else:
                 await agent.close()

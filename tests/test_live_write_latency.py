@@ -332,6 +332,50 @@ def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, mo
     asyncio.run(run())
 
 
+def test_session_close_bounds_the_attached_live_writer_without_cancelling_it(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setattr("freefall.server.session.CLOSE_DRAIN_WRITES_TIMEOUT_S", 0.02)
+
+    async def run():
+        agent = _agent(tmp_path)
+        session = agent.s
+        await agent.start()
+        writer = agent._write_worker
+        assert writer is not None
+        entered, release = asyncio.Event(), asyncio.Event()
+        persist = agent.context.persist
+
+        async def blocked(*args):
+            entered.set()
+            await release.wait()
+            return await persist(*args)
+
+        monkeypatch.setattr(agent.context, "persist", blocked)
+        agent.context.queue_goal("pending task", "active")
+        closing = None
+        try:
+            async with asyncio.timeout(3):
+                await entered.wait()
+            # Close the session directly, without a preceding Live stop.
+            closing = asyncio.create_task(session.close())
+            done, _ = await asyncio.wait((closing,), timeout=2)
+            assert closing in done, "active writer bypassed the session drain deadline"
+            await closing
+            assert "session_close_drain_timeout" in caplog.text
+            assert session.live is None and writer in session._live_writes
+            assert not writer.done() and not writer.cancelling()
+        finally:
+            release.set()
+            async with asyncio.timeout(5):
+                await (closing if closing is not None else session.close())
+                await writer
+        assert not session._live_writes
+        assert agent.stats["write_failures"] == 0
+        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["tasks"] == 1
+
+    asyncio.run(run())
+
+
 def test_close_consumes_completed_writes_before_discard_callback(monkeypatch):
     """Bound the reproducer even when awaiting an already-done task never yields."""
 
