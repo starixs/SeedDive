@@ -530,7 +530,7 @@ def test_corner_tick_before_dispatch_vetoes_the_stale_click(tmp_path):
     asyncio.run(run())
 
 
-def test_unrelated_corner_noise_does_not_confirm_empty_click_and_schedules_next_inspect(tmp_path, monkeypatch):
+def test_unrelated_corner_noise_keeps_unconfirmed_receipt_on_new_voice_turn(tmp_path, monkeypatch):
     tiers = []
 
     class Adapter(_StubAdapter):
@@ -573,11 +573,15 @@ def test_unrelated_corner_noise_does_not_confirm_empty_click_and_schedules_next_
             assert agent.stats["last_error"] == "effect_unknown"
             assert "no_visual_change@500,500" in agent._unconfirmed
             assert "click 320 200" in agent._unknown_lines
-            assert agent._inspect_next_turn is True
-            # Next turn automatically escalates to inspect (2048t) and carries the detailed prev_receipt.
+            pending = agent._inspect_next_turn
+            assert pending is not None and pending.focus == (500, 500)
+            assert pending.frame.seq == 1
+            # An unrelated voice turn needs the whole screen and the unconfirmed receipt.
             await agent._run_utterance(bytes(640))
+            assert agent._inspect_next_turn is None
+            assert client.commands == ["click 320 200"]
             assert tiers[0][0] == "cruise"
-            assert tiers[1][0] == "inspect"
+            assert tiers[1][0] == "cruise"
             assert "no_visual_change@500,500" in tiers[1][1]
         finally:
             await agent.close()
