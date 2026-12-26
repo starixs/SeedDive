@@ -258,6 +258,65 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   }
   console.log("PASS screen send receipt and uncertainty, both clear submitted task, no replay");
 
+  // Replies expire on their own. A visible choice or confirmation retains
+  // its own class, but closing it must not leave the island expanded.
+  {
+    const timers=new Set(), nodes={};
+    function element(){
+      return {
+        children:[],dataset:{},classList:{toggle(){}},
+        firstElementChild:{append(){}},lastElementChild:{},
+        append(...items){this.children.push(...items);},
+        replaceChildren(){this.children.length=0;},
+        setAttribute(){},focus(){},blur(){},closest(){return pill;}
+      };
+    }
+    const pill=element();
+    const events={};
+    vm.runInNewContext(src,{
+      crypto:require("node:crypto"),requestAnimationFrame(){},addEventListener(){},
+      window:{__TAURI__:{
+        core:{async invoke(name){
+          if(name==="official_build"||name==="confirmation_default")return true;
+          if(name==="request")return {text:"请选择",needs_input:true,options:["第一条","第二条"]};
+        }},
+        event:{listen(name,fn){events[name]=fn;}}
+      }},
+      localStorage:{getItem:key=>key==="prefs"?JSON.stringify(p):null,setItem(){}},
+      document:{getElementById:id=>id==="settings"?null:(nodes[id]??=element()),createElement:element},
+      setTimeout(fn,ms){if(ms===8000)timers.add(fn);return fn;},
+      clearTimeout(fn){timers.delete(fn);},
+      performance:{now:()=>0},setInterval(){return 1;},clearInterval(){}
+    });
+    await new Promise(resolve=>setImmediate(resolve));
+    nodes.keyboard.onclick();
+    nodes.prompt.value="查看选项";
+    nodes.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(nodes.choices.hidden,false);
+    assert.equal(timers.size,1);
+    events.confirm_request({payload:{
+      confirmId:"release",summary:"核对操作",countdownS:15,
+      remainingMs:15000,expiresAtMs:Date.now()+15000
+    }});
+    assert.equal(nodes.choices.hidden,true);
+    assert.equal(nodes.confirmBar.hidden,false);
+    assert.equal(timers.size,1);
+    timers.values().next().value();
+    assert.equal(pill.dataset.reply,undefined);
+    assert.equal(nodes.confirmBar.hidden,false);
+    events.confirm_dismiss({payload:{confirmId:"release"}});
+    assert.equal(nodes.confirmBar.hidden,true);
+    events.confirm_request({payload:{
+      confirmId:"stop",summary:"核对操作",countdownS:15,
+      remainingMs:15000,expiresAtMs:Date.now()+15000
+    }});
+    events.cancel();
+    assert.equal(nodes.confirmBar.hidden,true);
+    assert.equal(pill.dataset.reply,undefined);
+  }
+
+
   // Disambiguation options: non-live click, untrusted click guard, duplicate guard, and live voice-first clear.
   {
     const makeEl=()=>{
