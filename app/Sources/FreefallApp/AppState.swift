@@ -120,6 +120,7 @@ struct PendingText: Equatable, ExpressibleByStringLiteral {
     var text: String
     var replay = false
     var originalDraft: String?
+    var feedbackTicket: UUID?
     init(text: String, replay: Bool = false) {
         self.text = text
         self.replay = replay
@@ -812,6 +813,8 @@ final class AppState: ObservableObject {
     private var answerOwnedQuestion = false
     @Published var turnProgress: TurnProgress = .idle {
         didSet {
+            // A fast turn can start and finish before the island's next refresh.
+            if turnProgress != .idle, sentTextTicket != nil { sentTextTicket = nil }
             if turnProgress != .question { answerOwnedQuestion = false }
             refreshIdleSilenceTimer()
         }
@@ -1359,8 +1362,9 @@ final class AppState: ObservableObject {
         }
         barDetail = ""
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            _ = session.sendText(request.text, replay: request.replay,
-                                 liveProvider: request.replay ? nil : textLiveProvider)
+            let sent = session.sendText(request.text, replay: request.replay,
+                                        liveProvider: request.replay ? nil : textLiveProvider)
+            if sent { sentTextTicket = request.feedbackTicket }
             return
         }
         if usesSeedModel && !quietSessions && !firstLook {
@@ -1386,6 +1390,7 @@ final class AppState: ObservableObject {
     }
 
     func cancelCaptureInput(keepingLive: Bool = false) {
+        sentTextTicket = nil
         if !keepingLive { testRun?.wantsFirstStream = false }
         questionOptions = []
         progress(.idle)
@@ -1540,6 +1545,8 @@ final class AppState: ObservableObject {
     /// no input tap, no target preview and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
     var quietSessions = false
+    // Only the island that submitted this request should start its reply timer.
+    @Published private(set) var sentTextTicket: UUID?
     private(set) var pendingTicket = UUID()
     @Published var pendingText: [PendingText] = [] {
         didSet {
@@ -1552,6 +1559,7 @@ final class AppState: ObservableObject {
     var session: ClientSession? {
         didSet {
             if let prev = oldValue, prev !== session {
+                sentTextTicket = nil
                 lastSessionMediaStats = DiagnosticReport.MediaStats(
                     sentFrames: prev.connection.sentFrames,
                     droppedFrames: prev.connection.droppedFrames,
@@ -2751,6 +2759,7 @@ final class AppState: ObservableObject {
             guard mark.kind == "answer", let text = mark.label else { return }
             if s.overlay?.drawing.store.items.contains(where: { $0.spec.shape == .answer && $0.spec.text == text }) == true {
                 writtenTask = self.current?.id
+                self.sentTextTicket = nil
                 self.answer = nil
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
@@ -2772,6 +2781,7 @@ final class AppState: ObservableObject {
             // Keep the full written answer when a short spoken summary follows.
             if let writtenTask, writtenTask == self.current?.id { return }
             if s.presentSpokenAnswer(text) {
+                self.sentTextTicket = nil
                 self.answer = nil
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
@@ -2985,6 +2995,7 @@ final class AppState: ObservableObject {
             let sent = client.sendText(request.text, replay: request.replay,
                                        liveProvider: request.replay ? nil : textLiveProvider)
             if sent && !request.replay && !firstLook && demo != .running {
+                sentTextTicket = request.feedbackTicket
                 reportActivationFunnel("first_command_sent", mode: mode.rawValue)
             }
         }
@@ -2994,6 +3005,10 @@ final class AppState: ObservableObject {
     /// or Live model, so the brain starts it as a model task (origin "model")
     /// and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false) {
+        submitText(text, replay: replay, feedbackTicket: nil)
+    }
+
+    func submitText(_ text: String, replay: Bool = false, feedbackTicket: UUID?) {
         cancelLiveStart()
         userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3007,6 +3022,7 @@ final class AppState: ObservableObject {
         }
         if needsTarget {
             var request = PendingText(text: t, replay: replay)
+            request.feedbackTicket = feedbackTicket
             if !replay {
                 if text == draft && text != t { request.originalDraft = text }
                 draft = ""
@@ -3033,9 +3049,10 @@ final class AppState: ObservableObject {
             releaseCommandFocus()
         }
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
+            let sent = session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
             if !replay { draft = "" }
             if !replay && !firstLook && demo != .running {
+                if sent { sentTextTicket = feedbackTicket }
                 reportActivationFunnel("first_command_sent", mode: mode.rawValue)
             }
         } else {
@@ -3051,6 +3068,7 @@ final class AppState: ObservableObject {
             // Connection may fail synchronously. Clear before connecting so
             // failPending can restore an unsent request without losing new edits.
             var request = PendingText(text: t, replay: replay)
+            request.feedbackTicket = feedbackTicket
             if !replay {
                 if text == draft && text != t { request.originalDraft = text }
                 draft = ""
@@ -3958,6 +3976,7 @@ final class AppState: ObservableObject {
         let cleanedOptions: [String] = question
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
+        sentTextTicket = nil
         let wasAnswerQuestion = answerOwnedQuestion || !questionOptions.isEmpty
         inputProblem = nil
         problemPane = nil
@@ -3995,6 +4014,7 @@ final class AppState: ObservableObject {
     func showProblem(_ text: String, pane: SettingsView.Pane? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        sentTextTicket = nil
         problemPane = pane
         answer = t
         answerNote = nil
