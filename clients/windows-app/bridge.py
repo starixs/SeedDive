@@ -305,6 +305,7 @@ def _profile(data):
         and all(isinstance(model, str) for model in models)
         and "qwen3.8-omni-flash-realtime" in models
     )
+    unlock = data.get("onboarding_unlock")
     return dict(
         signed=True,
         name=data.get("display_name") or data.get("email") or "锐识",
@@ -313,7 +314,68 @@ def _profile(data):
         qwenRealtime=qwen,
         credits=int(data.get("credits") or 0),
         debt=int(data.get("credit_debt") or 0),
+        timedCredits=int(data.get("timed_credits") or 0),
+        timedCreditsExpiresAt=str(data.get("timed_credits_expires_at") or ""),
+        onboardingUnlock=unlock if isinstance(unlock, dict) else None,
     )
+
+
+_FUNNEL_LOCK = threading.Lock()
+_FUNNEL_REPORTED: set[str] = set()
+_FUNNEL_IN_FLIGHT: set[str] = set()
+
+
+def _funnel_state_path():
+    return Path.home() / ".stardive" / "funnel-state.json"
+
+
+def _load_funnel_reported() -> set[str]:
+    path = _funnel_state_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {s for s in raw if isinstance(s, str)}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def _save_funnel_reported(stages: set[str]) -> None:
+    path = _funnel_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(sorted(stages), ensure_ascii=True), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _report_activation_funnel(stage: str, mode: str | None = None) -> None:
+    """Fire-and-forget, locally deduplicated privacy-safe activation funnel report."""
+    from freefall import raixis_auth
+
+    if stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
+        return
+    clean_mode = mode if mode in raixis_auth.ACTIVATION_FUNNEL_MODES else None
+    with _FUNNEL_LOCK:
+        if not _FUNNEL_REPORTED:
+            _FUNNEL_REPORTED.update(_load_funnel_reported())
+        if stage in _FUNNEL_REPORTED or stage in _FUNNEL_IN_FLIGHT:
+            return
+        _FUNNEL_IN_FLIGHT.add(stage)
+
+    def _worker():
+        try:
+            raixis_auth.report_activation_funnel(stage, mode=clean_mode, timeout=5.0)
+        except Exception:
+            with _FUNNEL_LOCK:
+                _FUNNEL_IN_FLIGHT.discard(stage)
+            return
+        with _FUNNEL_LOCK:
+            _FUNNEL_IN_FLIGHT.discard(stage)
+            _FUNNEL_REPORTED.add(stage)
+            _save_funnel_reported(_FUNNEL_REPORTED)
+
+    threading.Thread(target=_worker, name=f"stardive-funnel-{stage}", daemon=True).start()
 
 
 def account(action, extra=b""):
@@ -2117,10 +2179,10 @@ def run(req, extra=b""):
                 raise Failure("声纹录音长度无效。")
             pcm_bytes = base64.b64decode(raw, validate=True) if raw else b""
             if action == "status":
-                return _voice_profile_status()
+                return dict(_voice_profile_status(), modelReady=_windows_voice_models_ready())
             if action == "prepare":
                 _ensure_windows_voice_models()
-                return _voice_profile_status()
+                return dict(_voice_profile_status(), modelReady=True)
             if action == "enroll":
                 enabled = True if req.get("enabled") is None else bool(req.get("enabled"))
                 return _enroll_voice_profile(pcm_bytes, enabled=enabled)
@@ -2142,7 +2204,7 @@ def run(req, extra=b""):
         from freefall.server.windows_memory import clean
 
         notes = AppNotes.in_data_dir(Path.home() / ".stardive")
-        action, name, text = req.get("action"), req.get("app"), req.get("text")
+        action, name, text, index = req.get("action"), req.get("app"), req.get("text"), req.get("index")
         try:
             current = apps()
             valid_names = (
@@ -2150,8 +2212,12 @@ def run(req, extra=b""):
                 | {a["label"] for a in current}
                 | {a.get("display_name") or a["label"] for a in current}
             )
-            if action == "add" and name in valid_names and clean(text) == text.strip():
+            if action == "add" and name in valid_names and isinstance(text, str) and clean(text) == text.strip():
                 notes.add(name, text)
+            elif action == "update" and isinstance(name, str) and isinstance(text, str) and clean(text) == text.strip():
+                notes.update_line(name, index, text)
+            elif action == "remove_line" and isinstance(name, str):
+                notes.remove_line(name, index)
             elif action == "remove":
                 notes.remove(name)
             elif action != "read":
@@ -2237,6 +2303,14 @@ def run(req, extra=b""):
         return handle_history(req)
     if op == "diagnostic_report":
         return build_diagnostic_report(req)
+    if op == "funnel":
+        from freefall import raixis_auth
+
+        stage = req.get("stage")
+        if not isinstance(stage, str) or stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
+            raise Failure("无效的激活漏斗阶段。")
+        _report_activation_funnel(stage, mode=req.get("mode"))
+        return dict(ok=True, stage=stage)
     if op == "feedback_qr":
         return fetch_feedback_qr(req)
     if op == "screens":
@@ -2244,6 +2318,8 @@ def run(req, extra=b""):
     if op == "apps":
         return apps()
     if op == "task":
+        if req.get("provider", "raixis") == "raixis":
+            _report_activation_funnel("first_command_sent", mode=req.get("mode"))
         started = time.time()
         try:
             res = Task(extra).run(req)
@@ -2593,6 +2669,8 @@ def _service_logs_for_report(max_bytes=128 * 1024):
     log_dir = Path.home() / ".stardive" / "logs"
     out = []
     for name in (
+        "stardive-brain.log",
+        "stardive-brain.1.log",
         "desktop-service.log",
         "desktop-service.1.log",
         "desktop-bridge.log",
@@ -2814,6 +2892,17 @@ def _voice_profile_status():
     return dict(enrolled=False, enabled=False, broken=False, migrated=has_legacy_windows_profile())
 
 
+def _windows_voice_models_ready() -> bool:
+    from freefall.audio import speaker_embedding as speaker
+
+    root = speaker.default_speaker_models_root()
+    try:
+        speaker.checked(root, speaker.SPEAKER)
+    except speaker.SpeakerModelUnavailableError:
+        return False
+    return speaker.firered_dir(root) is not None
+
+
 def _ensure_windows_voice_models():
     from freefall.audio import speaker_embedding as speaker
 
@@ -2822,8 +2911,15 @@ def _ensure_windows_voice_models():
         names = (speaker.SPEAKER,)
     else:
         names = (speaker.SPEAKER, speaker.FIRERED, speaker.CMVN)
+
+    def report(name, received, total):
+        # The ERes2NetV2 release is pinned by SHA-256. Some mirrors omit Content-Length.
+        if not total and name == speaker.SPEAKER:
+            total = 71_441_527
+        emit("voice_model_progress", received=received, total=total, speaker=name == speaker.SPEAKER)
+
     try:
-        speaker.prepare_models(root, names=names)
+        speaker.prepare_models(root, names=names, on_download=report)
     except speaker.SpeakerModelUnavailableError:
         raise Failure("声纹模型下载或校验失败，请检查网络后重试。") from None
     return root

@@ -25,6 +25,10 @@ import Testing
         #expect(AppNotes.listArguments == ["-m", "freefall.cli", "notes", "--json", "list"])
         #expect(AppNotes.addArguments(app: "Courrier", note: "Signe « Sam »")
             == ["-m", "freefall.cli", "notes", "--json", "add", "--", "Courrier", "Signe « Sam »"])
+        #expect(AppNotes.updateArguments(app: "Courrier", index: 1, note: "Signe Alex")
+            == ["-m", "freefall.cli", "notes", "--json", "update", "--", "Courrier", "1", "Signe Alex"])
+        #expect(AppNotes.removeLineArguments(app: "Courrier", index: 0)
+            == ["-m", "freefall.cli", "notes", "--json", "remove-line", "--", "Courrier", "0"])
         #expect(AppNotes.removeArguments(app: "Courrier") == ["-m", "freefall.cli", "notes", "--json", "remove", "--", "Courrier"])
     }
 
@@ -32,6 +36,9 @@ import Testing
         // "--" ends the options, so "-h" or "--config=x" stay the app and the note.
         let add = AppNotes.addArguments(app: "--config=/tmp/x", note: "-h")
         #expect(add.suffix(4) == ["add", "--", "--config=/tmp/x", "-h"])
+        let update = AppNotes.updateArguments(app: "-Mail", index: 0, note: "-v")
+        #expect(update.suffix(5) == ["update", "--", "-Mail", "0", "-v"])
+        #expect(AppNotes.removeLineArguments(app: "-Mail", index: 2).suffix(4) == ["remove-line", "--", "-Mail", "2"])
         #expect(AppNotes.removeArguments(app: "-v").suffix(3) == ["remove", "--", "-v"])
     }
 

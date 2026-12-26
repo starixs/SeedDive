@@ -259,7 +259,6 @@ def test_run_with_a_remote_local_stt_url_exits_with_a_plain_message(tmp_path, mo
                 "ollama:scripted",
                 "--decider",
                 "local",
-                "--no-tap",
                 "--voice-file",
                 str(wav),
                 "--stt",
@@ -503,10 +502,31 @@ def test_offline_decider_hears_requests_and_risk_in_other_languages():
         assert risk_level(text) == 4.0, text
 
 
+class _NoopInputMonitor:
+    """Offline stand-in for UserInputMonitor so CLI tests never install OS hooks."""
+
+    error: str | None = None
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def idle_for(self, seconds: float) -> bool:
+        return True
+
+
 # ------------------------------------------------- the done checks, offline
 def _fake_capture(monkeypatch):
     from PIL import Image
 
+    from freefall.act import backend as act_backend
+    from freefall.act import interrupt as act_interrupt
+    from freefall.act.quartz import RecordingBackend
     from freefall.types import DisplayGeometry
 
     class Backend:
@@ -519,6 +539,10 @@ def _fake_capture(monkeypatch):
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *a, **k: Backend())
     monkeypatch.setattr("freefall.capture.displays.pick_display", lambda *a, **k: display)
     monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (10.0, 10.0))
+    if getattr(act_backend.live_backend, "__module__", "") == "freefall.act.backend":
+        monkeypatch.setattr(act_backend, "live_backend", lambda: RecordingBackend())
+    if getattr(act_interrupt.UserInputMonitor, "__module__", "") == "freefall.act.interrupt":
+        monkeypatch.setattr(act_interrupt, "UserInputMonitor", _NoopInputMonitor)
 
 
 def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, monkeypatch, capsys):
@@ -546,7 +570,6 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
             "ollama:scripted",
             "--decider",
             "local",
-            "--no-tap",
             "--voice-file",
             str(wav),
             "--stt",

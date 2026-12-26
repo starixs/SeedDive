@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     private lazy var island = IslandSession(state: state)
     private lazy var islandPanel = IslandPanel(session: island)
+    private lazy var pinnedSurfaces = PinnedSurfaceController(store: state.surfaceStore)
     private var permissionGuide: PermissionGuideController?
     var windows: [String: NSWindow] = [:]
     var hotkey: Hotkey?
@@ -108,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         _ = islandPanel
+        _ = pinnedSurfaces
         state.overlay.islandMode = true
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
