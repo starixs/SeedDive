@@ -413,6 +413,7 @@ class _LiveContext(ContextManager):
         self._revoke_rev = 0
         self._proxy_snapshot: tuple[str, ...] | None = None
         self._disk_executor: ThreadPoolExecutor | None = None
+        self._disk_close: tuple[ColdMemoryStore, asyncio.Future[_WriteResult]] | None = None
         self._proxy_request = 0
         self._proxy_published = 0
         self._purge_on_exit_prefix: str | None = None
@@ -706,21 +707,24 @@ class _LiveContext(ContextManager):
     def _submit_disk(self, operation: _LiveWrite) -> asyncio.Future[_WriteResult]:
         # A blocked SQLite operation must not take the last shared worker
         # needed to process an answer, or queue behind unrelated speech I/O.
-        # Only the serial queue consumer submits work. A RAM-only session
-        # never starts a thread, including when it is closed.
+        # Only the writer submits work once started. An early stop can
+        # submit just the close. RAM-only sessions never need a thread.
         if self._disk_executor is None:
             self._disk_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skydive-memory")
         return asyncio.get_running_loop().run_in_executor(self._disk_executor, copy_context().run, operation)
 
     async def close_after_writes(self) -> None:
+        store = self.store
         try:
-            if self.store.path == ":memory:":
-                self.store.close()
+            if store.path == ":memory:":
+                store.close()
                 return
             # A cancelled await does not stop the SQLite call. Queue close
             # behind it and keep the session's retirement task alive until
             # the connection actually closes, even under repeated stops.
-            closing = self._submit_disk(self.store.close)
+            if self._disk_close is None or self._disk_close[0] is not store:
+                self._disk_close = store, self._submit_disk(store.close)
+            closing = self._disk_close[1]
             try:
                 await asyncio.shield(closing)
             except asyncio.CancelledError:
@@ -730,9 +734,10 @@ class _LiveContext(ContextManager):
                 closing.result()
                 raise
         finally:
-            executor, self._disk_executor = self._disk_executor, None
-            if executor is not None:
-                executor.shutdown(wait=False)
+            if self.store is store:
+                executor, self._disk_executor = self._disk_executor, None
+                if executor is not None:
+                    executor.shutdown(wait=False)
 
     async def persist(self, rev: int, step: int | None, write: _LiveWrite) -> None:
         if rev != self._rev:
@@ -1412,21 +1417,25 @@ class QwenDirectLiveAgent:
             self._queue.put_nowait(("shutdown", None))
             stopping.append(self._worker)
         try:
-            if stopping:
-                await asyncio.gather(*stopping, return_exceptions=True)
+            try:
+                if stopping:
+                    await asyncio.gather(*stopping, return_exceptions=True)
+            finally:
+                # The last turn can still queue a history item in its cancellation
+                # handler. Retire the writer after it, even if live.stop was cancelled.
+                # It needs the prepared OS settings until then. The RAM writer
+                # also uses them for its backlog. A revoke still clears immediately.
+                if writer is None or writer.done() or self.context.store.path != ":memory:":
+                    self.context._proxy_snapshot = None
+                if writer is None:
+                    # A typed job can be stopped before its first turn starts the writer.
+                    self._writer_closing_store = True
+                    await self.context.close_after_writes()
+                elif not writer.done() and self._retiring_writer is not writer:
+                    # A disk close can still be pending after the sentinel was consumed.
+                    self._retiring_writer = writer
+                    self._write_queue.put_nowait(None)
         finally:
-            # The last turn can still queue a history item in its cancellation
-            # handler. Retire the writer after it, even if live.stop was cancelled.
-            # It needs the prepared OS settings until then. The RAM writer
-            # also uses them for its backlog. A revoke still clears immediately.
-            if writer is None or writer.done() or self.context.store.path != ":memory:":
-                self.context._proxy_snapshot = None
-            if writer is None:
-                self.context.store.close()  # open failed before the writer started
-            elif not writer.done() and self._retiring_writer is not writer:
-                # A disk close can still be pending after the sentinel was consumed.
-                self._retiring_writer = writer
-                self._write_queue.put_nowait(None)
             try:
                 if self.duplex:
                     await self.duplex.close()
