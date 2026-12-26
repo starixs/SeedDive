@@ -4,10 +4,14 @@ import asyncio
 import time
 
 import pytest
+from PIL import Image, ImageDraw
 
 import brain_host
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.skydive.dsl import parse_dsl_line
+from freefall.skydive.roi_guard import check_frame_roi_mutation
+from freefall.types import Frame
+from test_lane_c_roi_guard import _make_frame
 from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _make_mac_session, _push_frame
 
 
@@ -71,3 +75,74 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             await agent.close()
 
     asyncio.run(run())
+
+
+def _grid_frame(size, grid, seq):
+    return Frame(
+        jpeg=b"",
+        width=size[0],
+        height=size[1],
+        t=float(seq),
+        seq=seq,
+        meta={"display": 1, "scale": 2, "meta_received": True, "tile_grid_rgb": bytes(grid)},
+    )
+
+
+def test_grid_threshold_distinguishes_default_from_fastbrain():
+    grid = bytearray([120] * (32 * 32 * 3))
+    before = _grid_frame((1280, 831), grid, 1)
+    offset = (16 * 32 + 16) * 3
+    grid[offset : offset + 3] = bytes([143] * 3)
+    after = _grid_frame((1280, 831), grid, 2)
+    assert check_frame_roi_mutation(before, after, 500, 500).mutated
+    assert not check_frame_roi_mutation(before, after, 500, 500, mean_diff_threshold=28.0).mutated
+
+
+@pytest.mark.parametrize("opposing", [False, True])
+def test_scaled_surface_jitter_does_not_accumulate_across_the_neighborhood(opposing):
+    grid = bytearray([120] * (32 * 32 * 3))
+    before = _grid_frame((2048, 1330), grid, 1)
+    for row in range(15, 18):
+        for col in range(15, 18):
+            offset = (row * 32 + col) * 3
+            jitter = 4 + (row + col) % 4
+            if (row + col) % 2:
+                jitter = -jitter
+            blue = 120 - jitter if opposing else 120 + jitter
+            grid[offset : offset + 3] = bytes([120 + jitter, 120, blue])
+    after = _grid_frame((1280, 831), grid, 2)
+    for a, b in [(before, after), (after, before)]:
+        result = check_frame_roi_mutation(a, b, 500, 500, mean_diff_threshold=28.0)
+        assert result.used_tile_grid and not result.mutated
+    after.meta["display"] = 2
+    assert check_frame_roi_mutation(before, after, 500, 500, mean_diff_threshold=28.0).mutated
+
+
+@pytest.mark.parametrize(
+    "mutation, source, scaled",
+    [
+        ("icon", (2048, 1330), (1280, 831)),
+        ("popup", (2048, 1330), (1280, 831)),
+        ("glyph", (2048, 1330), (1280, 831)),
+        ("glyph", (2880, 1800), (1280, 800)),
+        ("glyph", (3840, 2160), (1280, 720)),
+    ],
+)
+def test_scaled_surface_still_blocks_target_replacement_at_four_tile_corner(mutation, source, scaled):
+    background = (245, 246, 248)
+    before = Image.new("RGB", source, background)
+    after = before.copy()
+    x, y = before.width // 2, before.height // 2
+    if mutation == "popup":
+        ImageDraw.Draw(after).rectangle((x - 180, y - 90, x + 180, y + 90), fill=(32, 36, 44))
+    else:
+        for image, color in [(before, (30, 120, 240)), (after, (230, 50, 50))]:
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((x - 10, y - 10, x + 9, y + 9), fill=color)
+            if mutation == "glyph":
+                draw.rectangle((x - 6, y - 6, x + 5, y + 5), fill=background)
+    inspect = _make_frame(before)
+    cruise = _make_frame(after.resize(scaled, Image.Resampling.LANCZOS), seq=2)
+    for a, b in [(inspect, cruise), (cruise, inspect)]:
+        result = check_frame_roi_mutation(a, b, 500, 500, mean_diff_threshold=28.0)
+        assert result.used_tile_grid and result.mutated, result
