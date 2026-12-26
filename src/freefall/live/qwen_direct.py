@@ -135,6 +135,9 @@ _TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
     {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
 )
+# DSL names differ from wire verbs (e.g. key -> press). Keep confirm_allow
+# and any new actions behind the input gate until explicitly classified.
+_SPEECH_SAFE_VERBS = OVERLAY_VERBS | {"done", "ask", "note", "inspect", "load_history", "wait", "confirm_deny"}
 _READONLY_HINT = "当前为只读请求，请只用标注和文字说明回复，不要发出键鼠或打开应用指令。"
 _READONLY_DISPLAY_HINT = (
     "用户提到的屏幕属于只读参考屏或尚未确认的操作屏，不能对其发送键鼠或打开应用指令，"
@@ -3462,7 +3465,10 @@ class QwenDirectLiveAgent:
                         pause_reason = "observe_budget"
                         break
 
-                await self.wait_for_speech()
+                # Duplex planning may produce only an observation or a reply.
+                # Gate the resulting desktop input, not the next model step.
+                if not self.duplex:
+                    await self.wait_for_speech()
                 if self._cancel_event.is_set() or self._closed:
                     break
                 if self.duplex and pending_pcm:
@@ -3695,8 +3701,12 @@ class QwenDirectLiveAgent:
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
                     nonlocal turn_model_inspect, sensitive_intent, pending_confirm_for_turn
                     for ev in events:
-                        await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
+                            return
+                        if ev.kind == "ready" and ev.verb not in _SPEECH_SAFE_VERBS:
+                            await self.wait_for_speech()
+                        # response.done may revoke a queued action during the hold.
+                        if self.adapter.last_telemetry.cancelled or self.adapter.last_telemetry.error:
                             return
                         if reason := self._turn_block_reason(turn_authority):
                             blocked_reason = reason
