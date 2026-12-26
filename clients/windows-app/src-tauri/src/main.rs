@@ -929,46 +929,52 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     if op == "apps" {
         return desktop_enum::apps_json();
     }
-    if op == "task" {
+    if op == "task" || (op == "live" && !live_uses_bridge(&req)) {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
-            && app
-                .state::<session_host::SessionHost>()
-                .cached_raixis_profile()
-                .is_none_or(|p| !p.signed)
-            && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}))
-        {
-            app.state::<session_host::SessionHost>()
-                .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
+        let host = app.state::<session_host::SessionHost>();
+        let mut account = None;
+        if req["provider"].as_str().unwrap_or("raixis") == "raixis" {
+            let (revision, signed) = host.account_status()?;
+            account = Some(revision);
+            if !signed {
+                let lookup = host.begin_lookup()?;
+                let result = read_account(app.clone());
+                host.finish_lookup(lookup, &result)?;
+                if op == "live"
+                    && let Err(error) = result
+                {
+                    host.check_account(revision)?;
+                    return Err(error);
+                }
+            }
         }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent `local-live` start.
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
-        return app.state::<session_host::SessionHost>().run_task(app.clone(), req);
+        return if op == "task" {
+            host.run_task(app.clone(), req, account)
+        } else {
+            host.run_live(app.clone(), req, account)
+        };
     }
-    if op == "live" && !live_uses_bridge(&req) {
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
-        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
-            && app
-                .state::<session_host::SessionHost>()
-                .cached_raixis_profile()
-                .is_none_or(|p| !p.signed)
-        {
-            let val = execute(app.clone(), json!({"op": "whoami"}))?;
-            app.state::<session_host::SessionHost>()
-                .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
-        }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent `local-live` start.
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
-        return app.state::<session_host::SessionHost>().run_live(app.clone(), req);
+    if op == "whoami" {
+        let host = app.state::<session_host::SessionHost>();
+        let lookup = host.begin_lookup()?;
+        let result = read_account(app.clone());
+        host.finish_lookup(lookup, &result)?;
+        return result;
     }
+    execute_bridge(app, req, op)
+}
+
+fn read_account(app: AppHandle) -> Result<Value, String> {
+    let value = execute_bridge(app, json!({"op": "whoami"}), "whoami")?;
+    if value["signed"].as_bool().is_none() {
+        return Err("账号状态暂时无法确认".into());
+    }
+    Ok(value)
+}
+
+fn execute_bridge(app: AppHandle, req: Value, op: &str) -> Result<Value, String> {
     let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
         Some(ASR_INSTALL.try_lock().map_err(|_| "已有模型正在下载")?)
@@ -1181,6 +1187,17 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         &journal_id,
         json!({"event":"bridge_exit","exit_code":status,"ok":result.is_ok()}),
     );
+    // Publish a successful account change before allowing another job to start.
+    if matches!(op, "login" | "logout")
+        && let Ok(ref val) = result
+    {
+        let profile = (op == "login").then(|| session_host::RaixisProfile::from_bridge_value(val));
+        let host = app.state::<session_host::SessionHost>();
+        let updated = host.replace_account(profile);
+        host.disconnect();
+        app.state::<brain_manager::BrainManager>().stop_resident();
+        updated?;
+    }
     drop(_running_guard);
     if op == "live" {
         let _ = app.emit_to("main", "memory-changed", ());
@@ -1203,21 +1220,6 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             app.state::<session_host::SessionHost>()
                 .sync_memory(ctx_text, Some(true), None);
         }
-    }
-    if matches!(op, "whoami" | "login")
-        && let Ok(ref val) = result
-    {
-        app.state::<session_host::SessionHost>()
-            .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(val)));
-        if op == "login" {
-            app.state::<session_host::SessionHost>().disconnect();
-            app.state::<brain_manager::BrainManager>().stop_resident();
-        }
-    }
-    if op == "logout" && result.is_ok() {
-        app.state::<session_host::SessionHost>().update_raixis_profile(None);
-        app.state::<session_host::SessionHost>().disconnect();
-        app.state::<brain_manager::BrainManager>().stop_resident();
     }
     if key_op && job && result.is_ok() {
         app.state::<session_host::SessionHost>().disconnect();

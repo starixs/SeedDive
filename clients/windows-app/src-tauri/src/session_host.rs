@@ -145,6 +145,18 @@ impl RaixisProfile {
         }
     }
 
+    fn same_access(&self, other: &Self) -> bool {
+        self.signed == other.signed
+            && self.expired == other.expired
+            && self.realtime == other.realtime
+            && self.qwen_realtime == other.qwen_realtime
+            && self.can_spend() == other.can_spend()
+    }
+
+    fn can_spend(&self) -> bool {
+        self.credits > 0 && self.debt <= 0
+    }
+
     pub fn validate_for_run(&self) -> Result<(), String> {
         if !self.signed {
             return Err(if self.expired {
@@ -153,10 +165,64 @@ impl RaixisProfile {
                 "请先登录锐识账号".into()
             });
         }
-        if self.debt > 0 || self.credits <= 0 {
+        if !self.can_spend() {
             return Err("锐识积分不足或存在欠费，请检查账号。".into());
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AccountLookup {
+    revision: u64,
+    order: u64,
+}
+
+/// Login and logout invalidate old reads. Within a login, remember the newest successful request.
+#[derive(Default)]
+struct AccountState {
+    revision: u64,
+    issued: u64,
+    accepted: u64,
+    profile: Option<RaixisProfile>,
+}
+
+impl AccountState {
+    fn begin(&mut self) -> AccountLookup {
+        self.issued += 1;
+        AccountLookup {
+            revision: self.revision,
+            order: self.issued,
+        }
+    }
+
+    fn check(&self, expected: u64) -> Result<(), String> {
+        if self.revision != expected {
+            return Err("账号已更改，请重新开始。".into());
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, lookup: AccountLookup, profile: Option<RaixisProfile>) -> Result<(), String> {
+        self.check(lookup.revision)?;
+        let Some(incoming) = profile else {
+            return Ok(());
+        };
+        if lookup.order <= self.accepted {
+            // A concurrent page refresh must not reject a usable task just because its balance changed.
+            if self.profile.as_ref().is_some_and(|p| p.same_access(&incoming)) {
+                return Ok(());
+            }
+            return Err("账号状态已更新，请重新检查。".into());
+        }
+        self.accepted = lookup.order;
+        self.profile = Some(incoming);
+        Ok(())
+    }
+
+    fn replace(&mut self, profile: Option<RaixisProfile>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.profile = profile;
     }
 }
 
@@ -263,7 +329,7 @@ pub struct SessionHost {
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
-    raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: Arc<Mutex<AccountState>>,
 }
 
 impl SessionHost {
@@ -274,7 +340,7 @@ impl SessionHost {
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(true));
-        let raixis_profile = Arc::new(Mutex::new(None));
+        let raixis_profile = Arc::new(Mutex::new(AccountState::default()));
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let busy_w = Arc::clone(&busy);
@@ -323,22 +389,57 @@ impl SessionHost {
             .unwrap_or(false)
     }
 
-    pub fn update_raixis_profile(&self, profile: Option<RaixisProfile>) {
-        if let Ok(mut guard) = self.raixis_profile.lock() {
-            *guard = profile;
-        }
+    pub fn replace_account(&self, profile: Option<RaixisProfile>) -> Result<(), String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .replace(profile);
+        Ok(())
     }
 
-    pub fn cached_raixis_profile(&self) -> Option<RaixisProfile> {
-        self.raixis_profile.lock().ok().and_then(|g| g.clone())
+    pub fn begin_lookup(&self) -> Result<AccountLookup, String> {
+        Ok(self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?.begin())
+    }
+
+    pub fn finish_lookup(&self, lookup: AccountLookup, result: &Result<Value, String>) -> Result<(), String> {
+        let profile = result.as_ref().ok().map(RaixisProfile::from_bridge_value);
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .finish(lookup, profile)
+    }
+
+    pub fn account_status(&self) -> Result<(u64, bool), String> {
+        let account = self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?;
+        Ok((account.revision, account.profile.as_ref().is_some_and(|p| p.signed)))
+    }
+
+    pub fn check_account(&self, expected: u64) -> Result<(), String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .check(expected)
+    }
+
+    fn try_reserve(&self, app: &AppHandle, account: Option<u64>) -> Result<bool, String> {
+        // Check and reserve under the same short admission lock used by login/logout.
+        let running = app.state::<crate::Running>();
+        let guard = running.0.lock().map_err(|_| "任务状态异常")?;
+        if guard.is_some() {
+            return Ok(false);
+        }
+        if let Some(expected) = account {
+            self.check_account(expected)?;
+        }
+        Ok(!self.busy.swap(true, Ordering::AcqRel))
     }
 
     /// Execute a desktop `task` request over the persistent WS session.
-    pub fn run_task(&self, app: AppHandle, req: Value) -> Result<Value, String> {
+    pub fn run_task(&self, app: AppHandle, req: Value, account: Option<u64>) -> Result<Value, String> {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
         }
-        if self.busy.swap(true, Ordering::AcqRel) {
+        if !self.try_reserve(&app, account)? {
             return Err("请先停止当前任务".into());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -357,7 +458,7 @@ impl SessionHost {
     }
 
     /// Execute a desktop `live` voice call over the persistent WS session.
-    pub fn run_live(&self, app: AppHandle, req: Value) -> Result<Value, String> {
+    pub fn run_live(&self, app: AppHandle, req: Value, account: Option<u64>) -> Result<Value, String> {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
         }
@@ -367,7 +468,7 @@ impl SessionHost {
             Some(_) => "",
         };
         validate_live_speech_mode(speech)?;
-        if self.busy.swap(true, Ordering::AcqRel) {
+        if !self.try_reserve(&app, account)? {
             return Err("请先停止当前任务".into());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -522,7 +623,7 @@ fn run_session_worker(
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
-    raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: Arc<Mutex<AccountState>>,
 ) {
     let _com = freefall_windows::win::init().ok();
 
@@ -896,7 +997,7 @@ fn execute_task(
     shutdown_flag: &AtomicBool,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
-    raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: &Arc<Mutex<AccountState>>,
 ) -> Result<Value, String> {
     let text = req["text"]
         .as_str()
@@ -909,7 +1010,7 @@ fn execute_task(
 
     let service = resolve_service(req, official)?;
     let profile = if service.provider == "raixis" {
-        let prof = raixis_profile.lock().ok().and_then(|g| g.clone());
+        let prof = raixis_profile.lock().ok().and_then(|g| g.profile.clone());
         if let Some(ref p) = prof {
             p.validate_for_run()?;
         }
@@ -1290,7 +1391,7 @@ fn execute_live(
     live_audio: &Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
-    raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: &Arc<Mutex<AccountState>>,
 ) -> Result<Value, String> {
     let stream_id = req["stream"]
         .as_str()
@@ -1312,7 +1413,7 @@ fn execute_live(
     let paths = BrainRuntimePaths::discover_desktop()?;
     let _speaker = validate_speaker_mode(req, &paths.service_home)?;
 
-    let profile = raixis_profile.lock().ok().and_then(|g| g.clone());
+    let profile = raixis_profile.lock().ok().and_then(|g| g.profile.clone());
     if let Some(ref p) = profile {
         p.validate_for_run()?;
     }
@@ -2752,6 +2853,75 @@ mod tests {
             Ok(CaptureScope::FullScreen { display: 2 })
         ));
         assert!(scope.capture_scope(None).is_err());
+    }
+
+    #[test]
+    fn an_old_account_reply_cannot_replace_a_login_or_restore_a_logout() {
+        for signed_in in [false, true] {
+            let mut account = AccountState::default();
+            let first = account.begin();
+            let old = account.begin();
+            let previous = RaixisProfile {
+                signed: true,
+                credits: 0,
+                ..Default::default()
+            };
+            account.finish(first, Some(previous.clone())).unwrap();
+            let next = signed_in.then(|| RaixisProfile {
+                signed: true,
+                credits: 1,
+                ..Default::default()
+            });
+            account.replace(next);
+            assert!(account.finish(old, Some(previous)).is_err());
+            assert!(account.check(old.revision).is_err());
+            assert_eq!(account.profile.as_ref().map(|p| p.credits), signed_in.then_some(1));
+
+            let current = account.begin();
+            account.finish(current, Some(RaixisProfile::default())).unwrap();
+            assert!(!account.profile.unwrap().signed);
+        }
+    }
+
+    #[test]
+    fn newer_failed_queries_do_not_cancel_a_pending_account_check() {
+        let mut account = AccountState::default();
+        let first = account.begin();
+        let second = account.begin();
+        account.finish(second, None).unwrap();
+        assert!(account.profile.is_none());
+        let ready = RaixisProfile {
+            signed: true,
+            credits: 8,
+            ..Default::default()
+        };
+        account.finish(first, Some(ready)).unwrap();
+        let third = account.begin();
+        account.finish(third, None).unwrap();
+        assert_eq!(account.profile.unwrap().credits, 8);
+    }
+
+    #[test]
+    fn a_late_lookup_can_agree_with_but_never_replace_a_newer_balance() {
+        let mut account = AccountState::default();
+        let old_denial = account.begin();
+        let old_balance = account.begin();
+        let newest = account.begin();
+        let profile = |credits| RaixisProfile {
+            signed: true,
+            credits,
+            ..Default::default()
+        };
+        account.finish(newest, Some(profile(7))).unwrap();
+        account.finish(old_balance, Some(profile(8))).unwrap();
+        assert!(account.finish(old_denial, Some(profile(0))).is_err());
+        assert_eq!(account.profile.as_ref().unwrap().credits, 7);
+
+        let old_success = account.begin();
+        let signed_out = account.begin();
+        account.finish(signed_out, Some(RaixisProfile::default())).unwrap();
+        assert!(account.finish(old_success, Some(profile(8))).is_err());
+        assert!(!account.profile.unwrap().signed);
     }
 
     #[test]
