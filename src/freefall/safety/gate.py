@@ -651,6 +651,22 @@ WIN_COMMAND_WORD = re.compile(
     re.I,
 )
 WIN_SHELL_WORD = re.compile(r"cmd|comspec|powershell|pwsh", re.I)
+# The command-word prefilter consists of lower-case literals and a dash
+# character class. A case-sensitive search over folded ASCII can use the
+# regex engine's first-character index. Keep Unicode on the original regex.
+_ASCII_COMMAND_WORD = (
+    re.compile(WIN_COMMAND_WORD.pattern)
+    if WIN_COMMAND_WORD.pattern.islower() and "\\" not in WIN_COMMAND_WORD.pattern
+    else None
+)
+
+
+def _has_windows_command_word(text: str) -> bool:
+    if _ASCII_COMMAND_WORD is not None and text.isascii():
+        return _ASCII_COMMAND_WORD.search(text.lower()) is not None
+    return WIN_COMMAND_WORD.search(text) is not None
+
+
 # A cmd variable, %name% or %name:~0,0%, and with delayed expansion !name!.
 _WIN_VARS = (r"%[A-Za-z_][\w#$@.{}()-]*+(?::[^%\r\n]*+)?%", r"![A-Za-z_][\w#$@.{}()-]*+(?::[^!\r\n]*+)?!")
 _WIN_SPLIT_VAR = re.compile("|".join(rf"(?<=[A-Za-z]){v}|{v}(?=[A-Za-z])" for v in _WIN_VARS))
@@ -698,6 +714,11 @@ def windows_deny_texts(text: str) -> tuple[str, ...]:
     equal to an earlier one gives the same answer, so it is not read again:
     at the type cap that halves the time on text with nothing to undo)."""
     normalized = normalize_windows_for_deny(text)
+    # Expanding a variable requires % or !, and a constructed call requires
+    # an opening parenthesis. Without those the two normalized readings
+    # are identical and we can avoid a second full normalization.
+    if "%" not in text and "!" not in text and "(" not in text:
+        return (text,) if normalized == text else (text, normalized)
     expanded = normalize_windows_for_deny(text, expand=True)
     return tuple(dict.fromkeys((text, normalized, expanded)))
 
@@ -743,7 +764,7 @@ def windows_deny(text: str) -> bool:
         if caret not in read and WINDOWS_DENY_TEXT.search(caret):
             return True
     return any(
-        WIN_COMMAND_WORD.search(t)
+        _has_windows_command_word(t)
         and (WINDOWS_DENY_COMMAND.search(t) or (WIN_SHELL_WORD.search(t) and WINDOWS_DENY_LAUNCH.search(t)))
         for t in windows_deny_texts(text)
     )
