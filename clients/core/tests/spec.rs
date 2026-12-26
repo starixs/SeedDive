@@ -124,6 +124,8 @@ fn client_payloads_fit_the_spec() {
             tile_grid: Some("AAAA".into()),
             tile_diff_ratio: Some(0.03125),
             tile_rgb_diff_ratio: Some(0.046875),
+            diff_tiles: Some(vec![[34, 142, 210, 14, 36]]),
+            diff_tile_overflow: Some(false),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });

@@ -1972,8 +1972,9 @@ RECOVERY_HINTS = {
     "or notification area button. Never repeat open or guess between icons. Verify the foreground after activation.",
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
-    "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
-    "in an app that is already open.",
+    "open_not_found": "no app or folder has that name on this computer. Nothing was posted. Use the exact "
+    "installed app name as shown in the Start menu in the computer's display language, never a translation: "
+    "on a Chinese Windows write the Chinese name. Or do the job in an app that is already open.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -1995,11 +1996,14 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if mode == "drive" and error == "open_needs_location":
-        return RECOVERY_HINTS[error]
+    base = error.split(":")[0].strip() if isinstance(error, str) else None
+    # Both are refused during lookup, before any input is posted: letting the
+    # planner try again (capped by MAX_RECOVERIES) is safe even in Drive mode.
+    if mode == "drive" and base in ("open_needs_location", "open_not_found"):
+        return RECOVERY_HINTS[base]
     if not isinstance(error, str) or mode != "background":
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    return RECOVERY_HINTS.get(base)
 
 
 def client_to_session(at, frame):
