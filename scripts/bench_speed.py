@@ -16,7 +16,9 @@ is a property of StarDive's own pipeline under those stated latencies, not of
 any model or Mac.
 
 Clocks, all on the client, measured from the end of speech (the last voiced
-20 ms frame of the WAV, as it was sent):
+20 ms frame of the WAV, on the simulated capture clock). PCM packets
+are sent once their actual samples have elapsed. A premature release or
+missing endpoint fails the trial without invoking the scripted recognizer:
 
   endpoint     the client said the utterance ended (input.audio.end)
   feedback     the first thing the overlay can show for this request: a
@@ -333,6 +335,14 @@ def mix_noise(pcm: bytes, rng: random.Random) -> bytes:
     return array.array("h", (max(-32768, min(32767, x + y)) for x, y in zip(a, n, strict=True))).tobytes()
 
 
+def release_samples(spec: str) -> int | None:
+    if spec == "vad":
+        return None
+    if not spec.startswith("release:"):
+        raise ValueError("expected a release offset")
+    return round(float(spec.split(":", 1)[1]) * RATE / 1000)
+
+
 def make_endpointer(spec: str):
     """A callable fed each sent chunk; True once the utterance has ended."""
     if spec.startswith("release:"):
@@ -519,24 +529,38 @@ async def one_run(
             await asyncio.sleep(0.3)
             step = int(RATE * CHUNK_S) * 2
             endpoint = make_endpointer(args.endpoint)
-            release_s = speech_end_s + float(args.endpoint.split(":", 1)[1]) / 1000 if endpoint is None else None
+            speech_samples = round(speech_end_s * RATE)
+            offset = release_samples(args.endpoint)
+            stop_at = None if offset is None else speech_samples + offset
             start = time.monotonic()
             marks["speech_end"] = start + speech_end_s
-            i = 0
+            sent = packet = 0
             tail = noise(step // 2, rng)
-            while True:
-                at = start + i * CHUNK_S
-                await asyncio.sleep(max(0.0, at - time.monotonic()))
-                chunk = pcm[i * step : (i + 1) * step] or tail
-                await ws.send(HEADER.pack(2, time.monotonic() - t0, i + 1) + chunk)
-                i += 1
-                sent_s = i * CHUNK_S
-                if endpoint is not None and endpoint(chunk) and sent_s >= speech_end_s:
-                    break
-                if release_s is not None and sent_s >= release_s:
-                    break
-                if sent_s > len(pcm) / 2 / RATE + 5:
-                    break  # the endpoint never fired: end it anyway (counted below)
+            while stop_at is None or sent < stop_at:
+                chunk = pcm[2 * sent : 2 * sent + step] or tail
+                if stop_at is not None:
+                    chunk = chunk[: 2 * (stop_at - sent)]
+                # A short final packet represents only its actual PCM16 samples.
+                sent += len(chunk) // 2
+                packet += 1
+                deadline = start + sent / RATE
+                # A timer may wake one clock tick early. Check the same deadline again.
+                while (remaining := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(remaining)
+                await ws.send(HEADER.pack(2, time.monotonic() - t0, packet) + chunk)
+                if endpoint is not None:
+                    if endpoint(chunk):
+                        break
+                    if sent >= len(pcm) // 2 + 5 * RATE:
+                        final["state"] = "no_endpoint"
+                        break
+            if sent < speech_samples:
+                final["state"] = "cut_off"
+            if final.get("state") in ("cut_off", "no_endpoint"):
+                # The fixed STT would otherwise supply even the words never sent.
+                await event("input.audio.end", discard=True)
+                await ws.close()
+                return
             mark("endpoint")
             await event("input.audio.end")
 
@@ -865,8 +889,10 @@ def main() -> int:
         help="end of speech only: replay every fixture (plus a fan and a cough) through the energy endpoint",
     )
     args = ap.parse_args()
-    if not args.endpoint == "vad" and not args.endpoint.startswith("release:"):
-        ap.error("--endpoint is vad or release:MS")
+    try:
+        release_samples(args.endpoint)
+    except (ValueError, OverflowError):
+        ap.error("--endpoint is vad or release:MS with a finite millisecond offset")
     import freefall
 
     print(f"brain from {Path(freefall.__file__).parent}")
@@ -886,6 +912,8 @@ def main() -> int:
         )
         print(replay_table(results))
         return 0
+    # bench_compare includes this in its conditions, keeping old clocks separate.
+    saved["audio_clock"] = "pcm-end-v2"
     results = asyncio.run(main_async(args))
     summary = (
         f"{args.label}: {args.runs} runs per scenario, seed {args.seed}, endpoint {args.endpoint}, "
@@ -897,7 +925,7 @@ def main() -> int:
         + f"stt {args.stt_ms:.0f} ms, decision {args.decide_ms:.0f} ms, "
         + (f"busy screen every {args.busy_ms:.0f} ms, " if args.busy_screen else "")
         + f"jitter {args.jitter:.2f}\nmachine: {machine()}\ndate: {time.strftime('%Y-%m-%d')}\n"
-        "ms from the end of speech"
+        "ms from the end of speech (pcm-end-v2)"
     )
     out = Path(args.scratch) / f"speed-result-{args.label}.json"
     out.write_text(

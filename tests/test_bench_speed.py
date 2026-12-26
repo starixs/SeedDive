@@ -89,6 +89,102 @@ def test_replay_covers_every_fixture_a_fan_and_a_cough(bench, tmp_path):
     assert table[0].startswith("| audio |") and len(table) == 2 + len(results)
 
 
+@pytest.mark.parametrize(
+    "endpoint,segments,expected_ms,state",
+    [
+        ("release:0", (1000,), 0, "done"),
+        ("release:0", (980, 100), 0, "done"),
+        ("release:14", (957,), 14, "done"),
+        ("vad", (1000,), 520, "done"),
+        ("release:-80", (1000,), None, "cut_off"),
+        ("vad", (400, 640, 200), None, "cut_off"),
+        ("vad", (40,), None, "no_endpoint"),
+    ],
+)
+def test_speed_uses_pcm_deadlines_and_never_scores_incomplete_speech(
+    bench, monkeypatch, endpoint, segments, expected_ms, state
+):
+    import json
+
+    from websockets.asyncio import client
+
+    clock = SimpleNamespace(now=0.0, early=True)
+    packets, endings = [], []
+    finished = asyncio.Event()
+    sc = bench.SCENARIOS["answer"]
+    pcm = b"".join((b"\x00\x10" if i % 2 == 0 else b"\0\0") * (24 * n) for i, n in enumerate(segments))
+
+    async def sleep(delay):
+        if delay == 1.0:  # the fixture heartbeat
+            await asyncio.Future()
+        if clock.early and 0 < delay <= bench.CHUNK_S + 1e-6:
+            clock.early = False
+            delay *= 0.5
+        clock.now += delay
+
+    class Wire:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def close(self):
+            finished.set()
+
+        async def send(self, raw):
+            if isinstance(raw, bytes):
+                kind, stamp, seq = bench.HEADER.unpack_from(raw)
+                if kind == 2:
+                    packets.append((stamp, seq, raw[bench.HEADER.size :]))
+            elif (msg := json.loads(raw))["type"] == "input.audio.end":
+                endings.append(msg["data"])
+                finished.set()
+
+        async def __aiter__(self):
+            yield json.dumps({"type": "session.created", "data": {}})
+            await finished.wait()
+            if endings == [{}]:
+                yield json.dumps({"type": "say", "data": {"text": "No search yet"}})
+                yield json.dumps({"type": "task.updated", "data": {"title": sc.transcript, "state": "done"}})
+
+    monkeypatch.setattr(client, "connect", lambda *a, **k: Wire())
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(
+        bench,
+        "asyncio",
+        SimpleNamespace(Event=asyncio.Event, timeout=asyncio.timeout, create_task=asyncio.create_task, sleep=sleep),
+    )
+    fx = bench.BenchFixture()
+    monkeypatch.setattr(fx, "render", lambda: b"")
+    options = SimpleNamespace(timeout=2, busy_screen=False, ax_ms=0, endpoint=endpoint)
+    end = bench.last_voiced_s(pcm)
+    result = asyncio.run(bench.one_run(0, sc, pcm, end, options, bench.random.Random(1), fx))
+    assert result["ok"] is (state == "done") and result["state"] == state
+    assert result["endpoint_ms"] == expected_ms
+    assert endings == ([{}] if state == "done" else [{"discard": True}])
+    sent = bytearray()
+    for index, (stamp, seq, chunk) in enumerate(packets, 1):
+        sent.extend(chunk)
+        assert seq == index and stamp == pytest.approx(0.3 + len(sent) / 2 / bench.RATE)
+    assert sent[: len(pcm)] == pcm[: len(sent)]
+    if expected_ms is not None:
+        assert len(sent) == round((end + expected_ms / 1000) * bench.RATE) * 2
+
+
+@pytest.mark.parametrize("value", ["", "slow", "nan", "inf", "-inf"])
+def test_invalid_release_is_rejected_before_starting_the_bench(bench, monkeypatch, tmp_path, value):
+    monkeypatch.setattr(sys, "argv", ["bench_speed", "--endpoint", f"release:{value}", "--scratch", str(tmp_path)])
+
+    async def unexpected(args):
+        pytest.fail("An invalid endpoint started a timed run")
+
+    monkeypatch.setattr(bench, "main_async", unexpected)
+    with pytest.raises(SystemExit) as ex:
+        bench.main()
+    assert ex.value.code == 2
+
+
 def test_table_reports_p50_p95_and_success(bench):
     runs = [
         dict(
