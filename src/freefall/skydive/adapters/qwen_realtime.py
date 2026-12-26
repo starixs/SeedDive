@@ -606,10 +606,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         assert ws is not None
         completed = False
         recoverable_drop = False
+        delivered: TurnTelemetry | None = None
         try:
             async for delta in self._stream(
                 ws, context, frame, user_text, audio_pcm, cancel_event, prestreamed_audio, recalled_frame
             ):
+                if required_prefix_bytes is not None:
+                    delivered = self.last_telemetry
                 yield delta
             completed = not (self.last_telemetry.cancelled or self.last_telemetry.error)
             recoverable_drop = (
@@ -623,6 +626,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 await self.close(abort=True)
             raise
         except Exception as exc:
+            # A duplex consumer can still be holding an earlier command from this
+            # response. Publish the failed read before closing or propagating it.
+            if delivered is not None and not delivered.error:
+                delivered.error = "realtime_error"
             recoverable_drop = cancel_event is None or not cancel_event.is_set()
             if self.hosted_session is not None and (refusal := _refusal(exc, "turn")):
                 raise refusal from None

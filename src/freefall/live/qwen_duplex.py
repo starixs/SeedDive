@@ -44,6 +44,7 @@ class Speech:
     released: tuple = ()
     sent: int = 0
     probe: asyncio.Task | None = None
+    onset_pending: bool = False
     preview: asyncio.Task | None = None
     frame: Frame | None = None
     rebound_ts: float | None = None
@@ -366,7 +367,7 @@ class QwenDuplex:
             and not a._authority_block_reason(c.authority)
         )
 
-    def _resolve_hold(self, c, text):
+    def _resolve_hold(self, c, text, *, newer_probe=None):
         if self.current is not c or c.eou.state == EOUState.COMMITTED:
             # finish() owns the final verdict and release after commitment.
             return
@@ -378,6 +379,13 @@ class QwenDuplex:
                     self.agent._busy and decision.force_steering and decision.keep_live_connection
                 )
                 self.agent._interrupt_for_voice(stop=decision.clear_mailbox)
+            elif newer_probe is not None and not newer_probe.cancelled():
+                # A later pause includes speech missing from this onset snapshot.
+                # Keep input held until its own verdict, deadline or resumption.
+                if newer_probe.done():
+                    return self._resolve_hold(c, newer_probe.result())
+                self.holds[int(c.key[1])] = newer_probe
+                return
         self.release(c)
 
     async def _bound_hold(self, c):
@@ -390,8 +398,14 @@ class QwenDuplex:
             return
 
         # Resuming speech cancels the EOU probe, never this onset snapshot.
+        previous = c.probe
+        c.onset_pending = True
         snapshot = asyncio.create_task(self.transcribe(bytes(c.eou.pcm_buf)))
-        self._resolve_hold(c, await _await_probe_bounded(snapshot, ARBITER_PROBE_WAIT_S))
+        try:
+            text = await _await_probe_bounded(snapshot, ARBITER_PROBE_WAIT_S)
+        finally:
+            c.onset_pending = False
+        self._resolve_hold(c, text, newer_probe=c.probe if c.probe is not previous else None)
 
     def release(self, c):
         if c:
@@ -601,13 +615,13 @@ class QwenDuplex:
 
     async def probe(self, c, token, pcm):
         # After the onset verdict a pause can hold only for its own ASR.
-        owns_hold = self.holds.get(int(c.key[1])) is asyncio.current_task()
-        if owns_hold:
+        uid = int(c.key[1])
+        if c.onset_pending or self.holds.get(uid) is asyncio.current_task():
             text = await _await_probe_bounded(asyncio.create_task(self.transcribe(pcm)), ARBITER_PROBE_WAIT_S)
         else:
             text = await self.transcribe(pcm)
         if self.current is c and c.eou.utterance_id == token:
-            if owns_hold:
+            if self.holds.get(uid) is asyncio.current_task():
                 self._resolve_hold(c, text)
             self.put("probe", (c, token, text))
         return text
