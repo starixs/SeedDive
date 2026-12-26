@@ -463,21 +463,30 @@ def test_linux_planner_sees_unsupported_typing_and_replans_before_dispatch(monke
 
 
 def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
+    from test_settle_race import frame as captured_frame
+
     planner = FakeProvider(script=["press #2\n", 'done "new"'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
         async with client(decider="fake") as (ws, s):
             await send(ws, "ax.elements", **payload(FIELD, SEARCH))
-            await asyncio.sleep(0.05)
+            ready = await s.elements.wait_for(17, W, H, timeout=0.05, wait_first=True)
+            assert ready is not None and ready.table == "t1"
             await send(ws, "input.text.append", text="press search")
             c = (await until(ws, "computer.commands"))["cmds"][0]
-            await ws.send(frame(18, "red"))
+            assert c["line"] == "press #2" and c["seq"] == 17
+            # The updated view can arrive before the stale receipt. It
+            # was captured after the client's decision at t=1.
+            await captured_frame(ws, 18, 1.2, "red", captured=1.1)
+            await send(ws, "ax.elements", **payload(FIELD, table="t2", seq=18))
             await send(
                 ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="stale_target")]
             )
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == 'done "new"' and c["seq"] == 18
+            assert s.ring.newest().meta["captured"] == 1.1
+            assert s.elements.latest.table == "t2"
             await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             await until(ws, "task.updated", state="done")
             # The replanned turn saw the stale_target feedback.

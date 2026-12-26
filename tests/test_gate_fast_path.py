@@ -21,7 +21,7 @@ from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate, fast_name_ok, plain_line
 
 from brain_host import as_brain_host
-from test_elements import FIELD, SEARCH, SEND, client, payload
+from test_elements import FIELD, H, SEARCH, SEND, W, client, payload
 from test_server import send
 
 
@@ -417,7 +417,7 @@ def test_config_default_and_untrusted_cwd_config():
 
 
 # ---------------------------------------------- brain and server, no model
-async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None, risk_score=0):
+async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None, risk_score=0, *, change_after=None):
     """Fake planner writes `script` against FIELD/SEARCH/SEND; returns
     (lines the client ran, first line of each risk question). `reply(cmd)`
     gives the client's result fields for a command (default ok); `sent`
@@ -430,7 +430,8 @@ async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None,
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
         await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
-        await asyncio.sleep(0.05)
+        ready = await s.elements.wait_for(17, W, H, timeout=0.05, wait_first=True)
+        assert ready is not None and ready.table == "t1"
         await send(ws, "input.text.append", text="Search for Jev")
         async with asyncio.timeout(5):
             while True:
@@ -445,10 +446,19 @@ async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None,
                             result.update(reply(c))
                         if result["ok"]:
                             ran.append(c["line"])
+                            if c["line"] == change_after:
+                                from test_settle_race import frame as captured_frame
+
+                                # Submit a real changed JPEG with client-clock
+                                # metadata only after the final click was accepted.
+                                await captured_frame(ws, 18, 1.2, "red", captured=1.1)
                         await send(ws, "computer.command.results", results=[result])
                 elif kind == "confirm.request":
                     await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=False)
                 elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
+                    if change_after is not None:
+                        assert data["state"] == "done"
+                        assert s.ring.newest().seq == 18 and s.ring.newest().meta["captured"] == 1.1
                     break
     risk = [c["text"].split("\n")[0] for c in decider.calls if "risk" in c["questions"]]
     return ran, risk
@@ -500,8 +510,11 @@ def test_brain_skips_the_decider_only_for_element_typing(monkeypatch):
 
 def test_brain_pixel_lines_all_wait_for_the_decider(monkeypatch):
     # FIELD centre is (44, 18), SEARCH (105, 18) in the 128x96 test frame.
-    ran, risk = asyncio.run(run_task(monkeypatch, 'click 44 18\ntype "Jev"\nclick 105 18\ndone "searched"\n'))
+    ran, risk = asyncio.run(
+        run_task(monkeypatch, 'click 44 18\ntype "Jev"\nclick 105 18\ndone "searched"\n', change_after="click 105 18")
+    )
     assert ran[:3] == ["click 44 18", 'type "Jev"', "click 105 18"]
+    assert ran[3:] == ['done "searched"']
     assert len(risk) == 3
 
 
