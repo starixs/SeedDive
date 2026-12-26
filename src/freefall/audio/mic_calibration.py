@@ -154,13 +154,17 @@ def gate_profile_for(
 
 def _replace(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        try:
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp_name = f.name
             f.write(data)
             f.flush()
-            os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 
 class MicProfileStore:
@@ -346,8 +350,12 @@ class AudioEvalLog:
             line = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode()
             with self._write_lock:
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with open(self.path, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as f:
-                    os.fchmod(f.fileno(), 0o600)
+                if self.path.is_symlink():
+                    return
+                nofollow = getattr(os, "O_NOFOLLOW", 0)
+                with open(self.path, "ab", opener=lambda p, f: os.open(p, f | nofollow, 0o600)) as f:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(f.fileno(), 0o600)
                     f.write(line)
                     size = f.tell()
                 if size > 2 * 1024**2:

@@ -57,14 +57,14 @@ const assets=path.resolve(__dirname,"../ui");
         return {saved:window.savedSpeaker??true};
       }
       if(req.op==="voice_profile"){
-        const state=window.owner??={enrolled:false,enabled:false,speakerSaved:false};
+        const state=window.owner??={enrolled:false,enabled:false,broken:false,migrated:false};
         if(req.action==="enroll"){
           if(atob(req.pcm).length!==480000)throw Error("wrong enrollment length");
           state.enrolled=true;
-          state.speakerSaved=true;
+          state.migrated=false;
           if(req.enabled===true)state.enabled=true;
         }
-        if(req.action==="delete")state.enrolled=state.enabled=state.speakerSaved=false;
+        if(req.action==="delete")state.enrolled=state.enabled=state.migrated=false;
         if(req.action==="toggle")state.enabled=req.enabled;
         return {...state};
       }
@@ -109,7 +109,7 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
-  assert.equal(await page.isChecked("#drive"),true);
+  assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
   assert.equal(await page.isChecked("#confirmRisky"),false);
   assert.equal(await page.inputValue("#tolerance"),"standard");
   assert.equal(await page.textContent("#countdownValue"),"5 秒");

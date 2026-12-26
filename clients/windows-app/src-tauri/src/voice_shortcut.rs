@@ -18,9 +18,9 @@ use std::sync::{
 use windows::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-        LLKHF_LOWER_IL_INJECTED, MSG, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     },
 };
 
@@ -362,19 +362,14 @@ impl ShortcutMatcher {
         }
     }
 
+    #[cfg(test)]
     pub fn handle(&mut self, vk: u32, is_down: bool, injected: bool) -> HookAction {
         self.handle_with_async_state(vk, is_down, injected, |_| None)
     }
 
     /// Reconciles tracked modifier flags against live OS key state when provided so
     /// missed key-ups across Secure Desktop (`Win+L`, UAC) can never leave modifiers stuck.
-    pub fn handle_with_async_state<F>(
-        &mut self,
-        vk: u32,
-        is_down: bool,
-        injected: bool,
-        async_down: F,
-    ) -> HookAction
+    pub fn handle_with_async_state<F>(&mut self, vk: u32, is_down: bool, injected: bool, async_down: F) -> HookAction
     where
         F: Fn(u32) -> Option<bool>,
     {
@@ -475,28 +470,18 @@ impl ShortcutMatcher {
 
         let lshift_any = reconcile_any(&mut self.left_shift, VK_LSHIFT);
         let rshift_any = reconcile_any(&mut self.right_shift, VK_RSHIFT);
-        let ctrl_any = reconcile_any(&mut self.left_ctrl, VK_LCONTROL)
-            || reconcile_any(&mut self.right_ctrl, VK_RCONTROL);
-        let alt_any = reconcile_any(&mut self.left_alt, VK_LMENU)
-            || reconcile_any(&mut self.right_alt, VK_RMENU);
-        let win_any = reconcile_any(&mut self.left_win, VK_LWIN)
-            || reconcile_any(&mut self.right_win, VK_RWIN);
+        let ctrl_any =
+            reconcile_any(&mut self.left_ctrl, VK_LCONTROL) || reconcile_any(&mut self.right_ctrl, VK_RCONTROL);
+        let alt_any = reconcile_any(&mut self.left_alt, VK_LMENU) || reconcile_any(&mut self.right_alt, VK_RMENU);
+        let win_any = reconcile_any(&mut self.left_win, VK_LWIN) || reconcile_any(&mut self.right_win, VK_RWIN);
 
         let ctrl_ok = if binding.ctrl {
             lctrl_req || rctrl_req
         } else {
             !ctrl_any
         };
-        let alt_ok = if binding.alt {
-            lalt_req || ralt_req
-        } else {
-            !alt_any
-        };
-        let win_ok = if binding.win {
-            lwin_req || rwin_req
-        } else {
-            !win_any
-        };
+        let alt_ok = if binding.alt { lalt_req || ralt_req } else { !alt_any };
+        let win_ok = if binding.win { lwin_req || rwin_req } else { !win_any };
         let shift_ok = if binding.left_shift_only {
             lshift_req && !rshift_any
         } else if binding.shift {
@@ -528,23 +513,21 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         if is_down || is_up {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let injected = (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0)) != 0;
-            if let Some(lock) = HOOK_STATE.get() {
-                if let Ok(mut st) = lock.lock() {
-                    match st.matcher.handle_with_async_state(
-                        kb.vkCode,
-                        is_down,
-                        injected,
-                        |vk| Some(async_key_down(vk)),
-                    ) {
-                        HookAction::TriggerAndSwallow => {
-                            let _ = st.tx.send(());
-                            return LRESULT(1);
-                        }
-                        HookAction::Swallow => {
-                            return LRESULT(1);
-                        }
-                        HookAction::PassThrough => {}
+            if let Some(lock) = HOOK_STATE.get()
+                && let Ok(mut st) = lock.lock()
+            {
+                match st
+                    .matcher
+                    .handle_with_async_state(kb.vkCode, is_down, injected, |vk| Some(async_key_down(vk)))
+                {
+                    HookAction::TriggerAndSwallow => {
+                        let _ = st.tx.send(());
+                        return LRESULT(1);
                     }
+                    HookAction::Swallow => {
+                        return LRESULT(1);
+                    }
+                    HookAction::PassThrough => {}
                 }
             }
         }
@@ -556,20 +539,20 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 pub fn set_binding(spec: &str) -> Result<String, String> {
     let parsed = ShortcutBinding::parse(spec)?;
     let normalized = parsed.map(|b| b.canonical()).unwrap_or_default();
-    if let Some(lock) = HOOK_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            st.matcher.set_binding(parsed);
-        }
+    if let Some(lock) = HOOK_STATE.get()
+        && let Ok(mut st) = lock.lock()
+    {
+        st.matcher.set_binding(parsed);
     }
     Ok(normalized)
 }
 
 /// Pause or resume global interception while Settings is recording a new shortcut.
 pub fn set_suspended(suspended: bool) {
-    if let Some(lock) = HOOK_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            st.matcher.set_suspended(suspended);
-        }
+    if let Some(lock) = HOOK_STATE.get()
+        && let Ok(mut st) = lock.lock()
+    {
+        st.matcher.set_suspended(suspended);
     }
 }
 

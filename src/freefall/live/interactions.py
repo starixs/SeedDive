@@ -223,6 +223,9 @@ class GeminiInteractionsBackend:
             with suppress(Exception):  # preserve the setup failure or cancellation
                 await ws_aexit_bounded(cm, ws, timeout_s=self._close_timeout_s)
             raise
+        # Backoff and lock contention belong to the old transport, not the
+        # new socket's idle interval. Start its budget at acknowledgement.
+        self._last_audio = self._clock()
         self._cm, self._ws = cm, ws
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
@@ -364,7 +367,14 @@ class GeminiInteractionsBackend:
         silence = base64.b64encode(bytes(int(IN_RATE * KEEPALIVE_S) * 2)).decode()
         while not self._closed:
             await asyncio.sleep(KEEPALIVE_S)
-            if self._clock() - self._last_audio >= KEEPALIVE_S and self._ws is not None:
+            # A keepalive is expendable. Never queue it behind a real write
+            # or let an old socket's timer wait across a reconnect.
+            if (
+                self._ws is not None
+                and not self._pending_reconnects
+                and not self._lock.locked()
+                and self._clock() - self._last_audio >= KEEPALIVE_S
+            ):
                 try:
                     await self._send({"event_type": "input.audio.append", "data": silence})
                 except Exception:
