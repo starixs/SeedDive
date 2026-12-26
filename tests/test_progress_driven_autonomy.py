@@ -390,6 +390,95 @@ def test_scroll_alignment_needs_visible_content_in_the_overlap(dx, dy, before, a
     assert verdict.progressed is progressed
 
 
+@pytest.mark.parametrize("scene", ["still", "banner", "moving"])
+def test_duplicate_notes_do_not_change_the_scroll_budget(scene):
+    from random import Random
+
+    bands = Random(17).sample(range(256), 72)
+
+    def grid(step):
+        if scene == "still":
+            return bytes(bands[y] for y in range(32) for _ in range(32))
+        if scene == "moving":
+            return bytes(bands[step + y] for y in range(32) for _ in range(32))
+        # A top banner repaints while the list below stays at its end.
+        return bytes(20 + step * 12 if 2 <= y < 5 else bands[y] for y in range(32) for _ in range(32))
+
+    action = ActionCommand("scroll", {"x": 500, "y": 500, "dx": 0, "dy": 240})
+    plain, annotated = TaskProgress(), TaskProgress()
+    note = "Looking for the requested entry"
+    assert annotated.record_note_output(note)
+    for step in range(1, 12):
+        before, after = grid(step - 1), grid(step)
+        assert not annotated.record_note_output(note)
+        plain.observe(action, b"", frame_luma=before)
+        annotated.observe(action, b"", frame_luma=before)
+        expected = plain.evaluate_step(verbs=["scroll"], before_luma=before, after_luma=after)
+        actual = annotated.evaluate_step(verbs=["note", "scroll"], before_luma=before, after_luma=after)
+        assert actual == expected
+        if actual.should_halt:
+            break
+    assert (step if actual.should_halt else None) == {"still": 4, "banner": 11, "moving": None}[scene]
+
+
+@pytest.mark.parametrize("dx,dy", [(0, 24), (0, -24), (24, 0), (-24, 0)])
+def test_scroll_keeps_equal_width_cards_moving_in_the_requested_direction(dx, dy):
+    from random import Random
+
+    # Same width, different positions. Row sums are constant throughout.
+    offsets = Random(17).sample(range(120), 64)
+
+    def grid(step):
+        def pixel(x, y):
+            pos, cross = (x, y) if dx else (y, x)
+            if dx + dy < 0:
+                pos = 31 - pos
+            left = offsets[pos + step] % 16
+            return 55 if left <= cross < left + 12 else 240
+
+        return bytes(pixel(x, y) for y in range(32) for x in range(32))
+
+    action = ActionCommand("scroll", {"x": 500, "y": 500, "dx": dx, "dy": dy})
+    moving, reversed_motion = TaskProgress(), TaskProgress()
+    for step in range(1, 12):
+        before, after = grid(step - 1), grid(step)
+        moving.observe(action, b"", frame_luma=before)
+        reversed_motion.observe(action, b"", frame_luma=after)
+        moved = moving.evaluate_step(verbs=["scroll"], before_luma=before, after_luma=after)
+        opposite = reversed_motion.evaluate_step(verbs=["scroll"], before_luma=after, after_luma=before)
+        assert moved.progressed and not moved.should_halt
+    assert opposite.should_halt
+
+
+@pytest.mark.parametrize("dx,dy", [(0, 24), (0, -24), (24, 0), (-24, 0)])
+@pytest.mark.parametrize("banner", [False, True])
+@pytest.mark.parametrize("sidebar", [False, True])
+def test_equal_width_scroll_needs_motion_across_the_matched_rows(dx, dy, banner, sidebar):
+    from random import Random
+
+    # An animated rail on a motionless page, or cards moving through the viewport.
+    bands = Random(17).sample(range(256), 64)
+
+    def grid(step):
+        def pixel(x, y):
+            pos, cross = (x, y) if dx else (y, x)
+            if dx + dy < 0:
+                pos = 31 - pos
+            if banner and pos < 2:
+                return 100 + 20 * step
+            left = bands[pos + step] % (5 if sidebar else 21)
+            return 55 if left <= cross < left + (2 if sidebar else 12) else 240
+
+        return bytes(pixel(x, y) for y in range(32) for x in range(32))
+
+    action = ActionCommand("scroll", {"x": 500, "y": 500, "dx": dx, "dy": dy})
+    progress = TaskProgress()
+    for _ in range(7):
+        progress.observe(action, b"")
+    verdict = progress.evaluate_step(verbs=["scroll"], before_luma=grid(0), after_luma=grid(1))
+    assert verdict.progressed is not sidebar
+
+
 def test_anti_pseudo_progress_duplicate_and_pure_internal_note_loop_halts():
     progress = TaskProgress(stall_limit=5.0)
     assert progress.record_note_output("调研发现：星跃方案支持本地离线推理与实时语音") is True
