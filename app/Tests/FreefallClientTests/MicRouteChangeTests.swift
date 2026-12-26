@@ -173,6 +173,75 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         mic.stop()
     }
 
+    @Test(arguments: [false, true])
+    func guardedRetryOutlivesItsTornDownListener(lateNotification: Bool) throws {
+        let backend = FakeAudioBackend()
+        let mic = MicStreamer(backend: backend)
+        var work: [DispatchWorkItem] = []
+        mic.scheduleRecovery = { _, item in work.append(item) }
+        var failures = 0
+        mic.onFailure = { _ in failures += 1 }
+        try mic.start()
+        defer { mic.stop() }
+
+        var current = true
+        backend.onStop = { current = false } // Removing the old HAL listeners invalidates their token.
+        backend.hasDevice = false
+        backend.onGuardedConfigurationChange?({ current })
+        try #require(work.count == 1)
+        work.removeFirst().perform()
+        #expect(!current && !mic.running && mic.wantRunning)
+        try #require(work.count == 1)
+        let retry = work.removeFirst()
+        if lateNotification {
+            backend.onGuardedConfigurationChange?({ current })
+            #expect(work.isEmpty && !retry.isCancelled)
+        }
+        backend.hasDevice = true
+        retry.perform()
+        #expect(mic.running && mic.wantRunning && backend.startCount == 2)
+        #expect(failures == 0)
+    }
+
+    @Test func guardedRouteFailureFinishesAtTheRetryLimit() throws {
+        let backend = FakeAudioBackend()
+        let mic = MicStreamer(backend: backend)
+        var work: [DispatchWorkItem] = []
+        mic.scheduleRecovery = { _, item in work.append(item) }
+        mic.maxRouteChangeRetries = 1
+        var failures: [MicStreamer.StartError] = []
+        mic.onFailure = { if let e = $0 as? MicStreamer.StartError { failures.append(e) } }
+        try mic.start()
+        defer { mic.stop() }
+
+        var current = true
+        backend.onStop = { current = false }
+        backend.hasDevice = false
+        backend.onGuardedConfigurationChange?({ current })
+        try #require(work.count == 1)
+        work.removeFirst().perform()
+        try #require(work.count == 1)
+        let retry = work.removeFirst()
+        retry.perform()
+        #expect(failures == [.noInputDevice] && work.isEmpty)
+        #expect(!mic.running && !mic.wantRunning && mic.lastFailure as? MicStreamer.StartError == .noInputDevice)
+    }
+
+    @Test func guardedListenerExpiringDuringDebounceLeavesRecordingIntact() throws {
+        let backend = FakeAudioBackend()
+        let mic = MicStreamer(backend: backend)
+        var pending: DispatchWorkItem?
+        mic.scheduleRecovery = { _, item in pending = item }
+        try mic.start()
+        defer { mic.stop() }
+        var current = true
+        backend.onGuardedConfigurationChange?({ current && mic.running })
+        current = false
+        let first = try #require(pending)
+        first.perform()
+        #expect(mic.running && backend.startCount == 1 && backend.stopCount == 0)
+    }
+
     @Test func selectionFailureWithDevicePresentReportsUnavailable() {
         let backend = FakeAudioBackend(rate: 48_000)
         backend.hasDevice = true

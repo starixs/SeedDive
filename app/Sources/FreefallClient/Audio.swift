@@ -1398,9 +1398,13 @@ public final class MicStreamer: MicrophoneStreaming {
             case checkQuietWindow(active: (deviceID: UInt32?, sampleRate: Double, channels: AVAudioChannelCount), currentDev: UInt32?)
             case schedule(DispatchWorkItem)
         }
+        // Check the backend token outside the state lock. A late callback must
+        // not replace a retry or a new recording scheduled during that check.
+        let owner = state.withLock { (generation: routeChangeGeneration, work: routeChangeWork) }
+        guard ifValid() else { return }
         let now = clockNow()
         let first: Decision = state.withLock {
-            guard _wantRunning else { return .ignore }
+            guard _wantRunning, routeChangeGeneration == owner.generation, routeChangeWork === owner.work else { return .ignore }
             if isRebuilding {
                 pendingConfigChange = true
                 return .ignore
@@ -1429,10 +1433,11 @@ public final class MicStreamer: MicrophoneStreaming {
             } else {
                 stillMatches = false
             }
-            if stillMatches { return }
+            guard !stillMatches, ifValid() else { return }
             let next: DispatchWorkItem? = state.withLock {
-                guard _wantRunning, !isRebuilding else {
-                    if isRebuilding { pendingConfigChange = true }
+                guard _wantRunning, routeChangeGeneration == owner.generation, routeChangeWork === owner.work else { return nil }
+                guard !isRebuilding else {
+                    pendingConfigChange = true
                     return nil
                 }
                 routeChangeWork?.cancel()
@@ -1475,7 +1480,7 @@ public final class MicStreamer: MicrophoneStreaming {
         recoverConfiguration(generation: gen, attempt: 0, ifValid: ifValid)
     }
 
-    private func recoverConfiguration(generation: UInt64, attempt: Int, ifValid: @escaping () -> Bool) {
+    private func recoverConfiguration(generation: UInt64, attempt: Int, ifValid: () -> Bool = { true }) {
         var shouldTriggerFollowUp = false
         let terminalReport: (handler: ((Error) -> Void)?, error: Error)? = lifecycle.withLock {
             guard ifValid() else { return nil }
@@ -1512,7 +1517,7 @@ public final class MicStreamer: MicrophoneStreaming {
                 return (boundFailure, error)
             }
             func retryOrFail(_ error: Error, reason: String) -> (handler: ((Error) -> Void)?, error: Error)? {
-                if scheduleRetryIfAllowed(generation: generation, attempt: attempt, error: error, reason: reason, ifValid: ifValid) {
+                if scheduleRetryIfAllowed(generation: generation, attempt: attempt, error: error, reason: reason) {
                     return nil
                 }
                 return failPermanently(error, reason: reason)
@@ -1588,8 +1593,7 @@ public final class MicStreamer: MicrophoneStreaming {
         generation: UInt64,
         attempt: Int,
         error: Error,
-        reason: String,
-        ifValid: @escaping () -> Bool
+        reason: String
     ) -> Bool {
         let nextAttempt = attempt + 1
         guard nextAttempt <= maxRouteChangeRetries else {
@@ -1601,7 +1605,9 @@ public final class MicStreamer: MicrophoneStreaming {
             guard _wantRunning, routeChangeGeneration == generation else { return nil }
             pendingFailure = error
             let work = DispatchWorkItem { [weak self] in
-                self?.recoverConfiguration(generation: generation, attempt: nextAttempt, ifValid: ifValid)
+                // The accepted rebuild removed the old HAL listener. Its token is
+                // invalid by design. The recording generation still gates each retry.
+                self?.recoverConfiguration(generation: generation, attempt: nextAttempt)
             }
             routeChangeWork = work
             return work
