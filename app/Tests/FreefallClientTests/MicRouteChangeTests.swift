@@ -14,6 +14,8 @@ private final class FakeAudioBackend: AudioInputBackend {
     var removeTapCount = 0
     var startError: Error?
     var onStop: (() -> Void)?
+    var onStart: (() -> Void)?
+    var onFormatRead: (() -> Void)?
     var onDiscardPendingCapture: (() -> Void)?
     var tapHandler: ((AVAudioPCMBuffer) -> Void)?
     var onConfigurationChange: (() -> Void)?
@@ -27,11 +29,15 @@ private final class FakeAudioBackend: AudioInputBackend {
     func requestAccess() {}
     func hasInputDevice(_ deviceID: UInt32?) -> Bool { hasDevice }
     func selectDevice(_ deviceID: UInt32?) { selectedDevices.append(deviceID) }
-    func tapFormat() -> AVAudioFormat { currentFormat }
+    func tapFormat() -> AVAudioFormat {
+        onFormatRead?()
+        return currentFormat
+    }
     func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
         tapHandler = handler
     }
     func start() throws {
+        onStart?()
         startCount += 1
         if let startError { throw startError }
     }
@@ -173,6 +179,48 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
         mic.stop()
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func deferredDriftDoesNotRestartAReplacementOrCancelItsRecovery(rebuild: Bool, newerChange: Bool) throws {
+        let backend = FakeAudioBackend()
+        let mic = MicStreamer(backend: backend)
+        var scheduled: [DispatchWorkItem] = []
+        mic.scheduleRecovery = { _, work in scheduled.append(work) }
+        if rebuild { try mic.start() }
+        defer { mic.stop() }
+
+        let next = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        var replaceBeforeDebounce = false
+        backend.onStart = { [weak backend] in
+            guard let backend else { return }
+            backend.onStart = nil
+            backend.currentFormat = next
+            backend.onConfigurationChange?()
+            backend.onFormatRead = { replaceBeforeDebounce = true }
+        }
+        // The pending route check has completed. Interleave a user's restart
+        // before the old follow-up can enter the debounce decision.
+        var replacements = 0
+        mic.clockNow = { [weak backend, weak mic] in
+            if replaceBeforeDebounce, let mic, let backend {
+                replaceBeforeDebounce = false
+                backend.onFormatRead = nil
+                mic.stop()
+                do { try mic.start() } catch { Issue.record("Replacement failed to start") }
+                replacements += 1
+                if newerChange { backend.onConfigurationChange?() }
+            }
+            return 100
+        }
+        if rebuild { mic.handleConfigurationChange() } else { try mic.start() }
+
+        #expect(replacements == 1 && mic.running && mic.wantRunning)
+        #expect(scheduled.count == (newerChange ? 1 : 0))
+        #expect(!scheduled.contains { $0.isCancelled })
+        let before = backend.startCount
+        scheduled.forEach { $0.perform() }
+        #expect(backend.startCount == before + (newerChange ? 1 : 0))
+    }
+
     @Test func selectionFailureWithDevicePresentReportsUnavailable() {
         let backend = FakeAudioBackend(rate: 48_000)
         backend.hasDevice = true
@@ -229,13 +277,19 @@ private func toneBuffer(format: AVAudioFormat, seconds: Double = 0.1) throws -> 
             mic.discardPendingAudio()
             discarded.signal()
         }
-        let epochDeadline = Date().addingTimeInterval(2.0)
-        while context.currentDiscardEpochNonBlocking() == epochBefore && Date() < epochDeadline {
+        // A contended nonblocking read returns nil, not proof of invalidation.
+        let deadline = DispatchTime.now() + 2
+        var invalidated = false
+        while DispatchTime.now() < deadline {
+            if let epoch = context.currentDiscardEpochNonBlocking(), epoch != epochBefore {
+                invalidated = true
+                break
+            }
             Thread.sleep(forTimeInterval: 0.001)
         }
-        #expect(context.currentDiscardEpochNonBlocking() != epochBefore)
         gate.signal()
-        #expect(discarded.wait(timeout: .now() + 2) == .success)
+        #expect(invalidated)
+        #expect(discarded.wait(timeout: deadline) == .success)
 
         // Now enqueue -0.25 audio for the new session and stop to flush.
         let enqueuedNew = newFrames.withUnsafeBufferPointer { buf in

@@ -1564,7 +1564,7 @@ public final class MicStreamer: MicrophoneStreaming {
     }
 
     public func start() throws {
-        var shouldTriggerFollowUp = false
+        var followUpGeneration: UInt64?
         try lifecycle.withLock {
             guard !running else { return }
             state.withLock {
@@ -1604,7 +1604,7 @@ public final class MicStreamer: MicrophoneStreaming {
                 Self.log.error("mic start failed: \(String(describing: error), privacy: .public)")
                 throw error
             }
-            let (hadPending, currentDev): (Bool, UInt32?) = state.withLock {
+            let (pendingGeneration, currentDev): (UInt64?, UInt32?) = state.withLock {
                 isStarting = false
                 routeChangeWork?.cancel()
                 routeChangeWork = nil
@@ -1617,25 +1617,25 @@ public final class MicStreamer: MicrophoneStreaming {
                 activeFailureHandler = failureCb
                 _wantRunning = true
                 recording = current
-                return (pending, _deviceID)
+                return (pending ? routeChangeGeneration : nil, _deviceID)
             }
             current.started()
-            if hadPending {
-                shouldTriggerFollowUp = (currentDev != devID)
-                    || !backend.liveRouteMatches(preferredDeviceID: currentDev,
-                                                 sampleRate: format.sampleRate,
-                                                 channels: format.channelCount)
+            if let pendingGeneration,
+               currentDev != devID || !backend.liveRouteMatches(preferredDeviceID: currentDev,
+                                                               sampleRate: format.sampleRate,
+                                                               channels: format.channelCount) {
+                followUpGeneration = pendingGeneration
             }
         }
-        if shouldTriggerFollowUp {
-            scheduleConfigurationChange()
+        if let followUpGeneration {
+            scheduleConfigurationChange(expectedGeneration: followUpGeneration)
         }
     }
 
     /// Debounced entry point triggered by hardware route notifications.
     /// Coalesces rapid Bluetooth A2DP<->HFP transition bursts and suppresses
     /// self-triggered notifications emitted while rebuilding.
-    func scheduleConfigurationChange(ifValid: @escaping () -> Bool = { true }) {
+    func scheduleConfigurationChange(expectedGeneration: UInt64? = nil, ifValid: @escaping () -> Bool = { true }) {
         enum Decision {
             case ignore
             case checkQuietWindow(
@@ -1647,6 +1647,9 @@ public final class MicStreamer: MicrophoneStreaming {
         }
         let now = clockNow()
         let first: Decision = state.withLock {
+            // A deferred check belongs to the tap that observed it. A newer
+            // recording or a newer recovery may have won after lifecycle unlocked.
+            if let expectedGeneration, expectedGeneration != routeChangeGeneration { return .ignore }
             // Re-check token validity inside `state` (global order: lifecycle > state > listenerLock)
             // so a stale stream notification cannot observe or mutate a newer stream's state.
             guard ifValid() else { return .ignore }
@@ -1678,14 +1681,12 @@ public final class MicStreamer: MicrophoneStreaming {
                                             channels: active.channels)
             if stillMatches { return }
             let next: DispatchWorkItem? = state.withLock {
-                guard ifValid() else { return nil }
+                guard ifValid(), routeChangeGeneration == initialGen else { return nil }
                 if isStarting || isRebuilding {
                     pendingConfigChange = true
                     return nil
                 }
-                guard _wantRunning, routeChangeGeneration == initialGen else {
-                    return nil
-                }
+                guard _wantRunning else { return nil }
                 routeChangeWork?.cancel()
                 routeChangeGeneration &+= 1
                 let gen = routeChangeGeneration
@@ -1833,7 +1834,7 @@ public final class MicStreamer: MicrophoneStreaming {
         if let terminalReport {
             terminalReport.handler?(terminalReport.error)
         } else if shouldTriggerFollowUp {
-            scheduleConfigurationChange()
+            scheduleConfigurationChange(expectedGeneration: generation)
         }
     }
 
