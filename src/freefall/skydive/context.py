@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -722,10 +723,13 @@ class FailureRecord:
     avoid_radius_px: int = 16
     ts: float = 0.0
 
-    def format_line(self) -> str:
+    def avoidance_key(self) -> str:
         # Expose only 0..1000 normalized grid coordinates to the model (ADR 0002).
         loc = f" avoid=({self.x_norm},{self.y_norm})" if self.x_norm is not None and self.y_norm is not None else ""
-        return f"[step {self.step_id}] {self.raw[:100]} -> {self.reason[:64]}{loc}"
+        return f"{self.raw[:100]} -> {self.reason[:64]}{loc}"
+
+    def format_line(self) -> str:
+        return f"[step {self.step_id}] {self.avoidance_key()}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -824,14 +828,30 @@ class ColdMemoryStore:
         self._read_uri = None if self.path == ":memory:" else Path(path).absolute().as_uri() + "?mode=ro"
         self._frame_refs: OrderedDict[tuple, str] | None = OrderedDict() if reuse_frames else None
         self._writes_since_gc = 0
+        self._wal_hardened = False
         self._enc_key: bytes | None = (
             encryption_key if encryption_key is not None else (load_or_create_local_key() if encrypt else None)
         )
         if self.path != ":memory:":
             db_path = Path(self.path)
-            if db_path.parent.is_symlink() or db_path.is_symlink():
+            wal_path = Path(f"{self.path}-wal")
+            shm_path = Path(f"{self.path}-shm")
+            if db_path.parent.is_symlink() or db_path.is_symlink() or wal_path.is_symlink() or shm_path.is_symlink():
                 raise OSError("refusing symlink for memory database")
             db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                try:
+                    home_resolved = Path.home().resolve()
+                    parent_resolved = db_path.parent.resolve()
+                    parent_info = db_path.parent.lstat()
+                    if (
+                        parent_resolved != home_resolved
+                        and parent_info.st_uid == os.getuid()
+                        and not (parent_info.st_mode & stat.S_ISVTX)
+                    ):
+                        os.chmod(db_path.parent, 0o700)
+                except OSError:
+                    pass
         self.db = sqlite3.connect(self.path, timeout=15.0 if self.path != ":memory:" else 5.0, check_same_thread=False)
         if self.path == ":memory:":
             self.db.execute("PRAGMA auto_vacuum=FULL;")
@@ -844,11 +864,40 @@ class ColdMemoryStore:
             if not cur_mode or str(cur_mode[0]).lower() != "wal":
                 self.db.execute("PRAGMA journal_mode=WAL;")
             self.db.execute("PRAGMA journal_size_limit=16777216;")
+            self._harden_db_files()
+        self._init_schema()
+        self._harden_db_files()
+
+    def _harden_db_files(self) -> None:
+        """Tighten POSIX file permissions on the SQLite DB and its WAL/SHM sidecars without TOCTOU."""
+        if self.path == ":memory:" or os.name != "posix":
+            self._wal_hardened = True
+            return
+        wal_seen = False
+        shm_seen = False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        uid = os.getuid()
+        for candidate in (self.path, f"{self.path}-wal", f"{self.path}-shm"):
+            fd = -1
             try:
-                os.chmod(self.path, 0o600)
+                fd = os.open(candidate, flags)
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == uid:
+                    os.fchmod(fd, 0o600)
+                    if candidate.endswith("-wal"):
+                        wal_seen = True
+                    elif candidate.endswith("-shm"):
+                        shm_seen = True
             except OSError:
                 pass
-        self._init_schema()
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        if wal_seen and shm_seen:
+            self._wal_hardened = True
 
     def _init_schema(self) -> None:
         existing_tables = {
@@ -1014,12 +1063,16 @@ class ColdMemoryStore:
         with self._lock:
             self.db.execute("DELETE FROM files WHERE path = ?", (path,))
             self.db.commit()
+            if not self._wal_hardened:
+                self._harden_db_files()
 
     def delete_task(self, task_id: str) -> None:
         """Remove a single task entry if present."""
         with self._lock:
             self.db.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
             self.db.commit()
+            if not self._wal_hardened:
+                self._harden_db_files()
 
     def upsert_task(self, task_id: str, title: str, status: str = "active", meta: dict[str, Any] | None = None) -> None:
         now = time.time()
@@ -1042,6 +1095,8 @@ class ColdMemoryStore:
                 (task_id, stored_title, status, now, stored_meta),
             )
             self.db.commit()
+            if not self._wal_hardened:
+                self._harden_db_files()
 
     def list_tasks(self, *, prefix: str = "") -> list[dict[str, Any]]:
         with self._lock:
@@ -1090,6 +1145,8 @@ class ColdMemoryStore:
                 (path, stored, now),
             )
             self.db.commit()
+            if not self._wal_hardened:
+                self._harden_db_files()
 
     def append_note(self, path: str, line: str) -> None:
         safe_line = redact_memory_text(line).strip()
@@ -1147,7 +1204,10 @@ class ColdMemoryStore:
         src_height: int = 0,
     ) -> str:
         with self._lock, self.db:
-            return self._insert_blob(blob_id, kind, mime, data, (width, height, src_width, src_height))
+            bid = self._insert_blob(blob_id, kind, mime, data, (width, height, src_width, src_height))
+        if not self._wal_hardened:
+            self._harden_db_files()
+        return bid
 
     def _insert_blob(
         self, blob_id: str, kind: str, mime: str, data: bytes, size: tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -1320,6 +1380,8 @@ class ColdMemoryStore:
                     if len(refs) > _ARCHIVE_ID_LIMIT:
                         refs.popitem(last=False)
             last_row = cursor.lastrowid
+        if not self._wal_hardened:
+            self._harden_db_files()
         self._writes_since_gc += 1
         if self.path != ":memory:" and self._writes_since_gc >= _GC_INTERVAL_WRITES:
             self._writes_since_gc = 0
@@ -1984,6 +2046,10 @@ class ContextManager:
                 steps.append(turn.step_id)
         return sorted(steps)[-12:]
 
+    def snapshot_failures(self) -> dict[str, FailureRecord]:
+        """Keep the latest occurrence of each visible failure, independent of step number."""
+        return {f.avoidance_key(): f for f in self._failures}
+
     def live_snapshot(
         self,
         *,
@@ -2023,7 +2089,7 @@ class ContextManager:
         if self._failures:
             parts.append(
                 "Failed actions & avoid zones (do not repeat same failed area):\n"
-                + "\n".join(f.format_line() for f in self._failures)
+                + "\n".join(f.format_line() for f in self.snapshot_failures().values())
             )
         if frame_steps:
             parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
@@ -2045,7 +2111,7 @@ class ContextManager:
         if self._live_tasks:
             durable_parts.append("tasks:" + ";".join(self._live_tasks.values()))
         if self._failures:
-            durable_parts.append("failures:" + "|".join(f.format_line() for f in self._failures))
+            durable_parts.append("failures:" + "|".join(sorted(self.snapshot_failures())))
         if self._live_notes:
             durable_parts.append("notes:" + self._live_notes)
         if durable_parts:

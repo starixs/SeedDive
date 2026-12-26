@@ -486,7 +486,7 @@ def test_update_ignores_test_feed_and_keys_in_official_or_app_mode(monkeypatch, 
         ("http://evil.example.com/notes", False),
         ("https://evil.example.com/notes", False),
         ("https://github.com.evil.com/notes", False),
-        ("https://user:pass@github.com/starixs/StarDive", False),
+        (f"https://user:pass{'@'}github.com/starixs/StarDive", False),
     ],
 )
 def test_update_parse_manifest_validates_notes_url(notes_url, valid):

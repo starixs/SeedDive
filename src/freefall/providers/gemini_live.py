@@ -14,19 +14,35 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import ssl
 import time
+from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 import certifi
-from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from ..config import ws_proxy
-from ..redact import redact
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from freefall.config import ws_proxy
+from freefall.providers._http import (
+    WS_CLOSE_TIMEOUT_S,
+    WS_SEND_TIMEOUT_S,
+    is_unrecoverable_ws_close_code,
+    no_redirect_ws_connect as connect,
+    ws_aexit_bounded,
+    ws_send_bounded,
+)
+from freefall.providers.base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from freefall.redact import redact
+
+_log = logging.getLogger(__name__)
+RECONNECT_STORM_WINDOW_S = 60.0
+RECONNECT_STORM_LIMIT = 5
+RECONNECT_BACKOFF_BASE_S = 0.5
+RECONNECT_BACKOFF_MAX_S = 4.0
 
 DEFAULT_MODEL = "gemini-4-live"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -240,6 +256,14 @@ class GeminiLiveSession:
         self._last_frame_at: float | None = None
         self._cancel_event = asyncio.Event()
         self._closed = False
+        self._closed_event = asyncio.Event()
+        self._disconnect_times: deque[float] = deque()
+        self._reconnect_window_s: float = RECONNECT_STORM_WINDOW_S
+        self._max_rapid_disconnects: int = RECONNECT_STORM_LIMIT
+        self._reconnect_backoff_base_s: float = RECONNECT_BACKOFF_BASE_S
+        self._reconnect_backoff_max_s: float = RECONNECT_BACKOFF_MAX_S
+        self._send_timeout_s: float = WS_SEND_TIMEOUT_S
+        self._close_timeout_s: float = WS_CLOSE_TIMEOUT_S
         self.last_send_at: float | None = None
 
     async def __aenter__(self) -> GeminiLiveSession:
@@ -252,6 +276,7 @@ class GeminiLiveSession:
     async def connect(self, timing: StreamTiming | None = None) -> None:
         """Open the WebSocket, send `setup`, and wait for `setupComplete`."""
         self._closed = False
+        self._closed_event.clear()
         url = build_ws_url(self.base_url)
         ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
         self._ws_cm = connect(
@@ -312,17 +337,18 @@ class GeminiLiveSession:
 
     async def close(self) -> None:
         self._closed = True
-        cm = self._ws_cm
+        self._closed_event.set()
+        cm, ws = self._ws_cm, self._ws
         self._ws_cm = None
         self._ws = None
         if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+            await ws_aexit_bounded(cm, ws, timeout_s=self._close_timeout_s)
 
-    async def reconnect(self, timing: StreamTiming | None = None) -> bool:
+    async def reconnect(self, timing: StreamTiming | None = None, *, close_code: int | None = None) -> bool:
         """Reconnect using the latest valid session resumption handle."""
+        if is_unrecoverable_ws_close_code(close_code):
+            _log.warning("gemini_live_reconnect_aborted_unrecoverable code=%s", close_code)
+            return False
         if not self.config.enable_session_resumption:
             return False
         if self.state.reconnect_count >= self.config.max_reconnects:
@@ -342,10 +368,11 @@ class GeminiLiveSession:
                 await asyncio.sleep(0.1)
                 if self._ws is not None or self._closed:
                     break
-        if self._ws is None:
-            raise ProviderError("Gemini Live WebSocket is not connected")
         async with self._send_lock:
-            await self._ws.send(json.dumps(payload))
+            ws = self._ws
+            if ws is None:
+                raise ProviderError("Gemini Live WebSocket is not connected")
+            await ws_send_bounded(ws, json.dumps(payload), timeout_s=self._send_timeout_s)
         self.last_send_at = self._clock()
 
     async def send_tool_response(self, responses: Sequence[Mapping[str, Any]]) -> None:
@@ -361,7 +388,7 @@ class GeminiLiveSession:
         """
         while True:
             if self.state.go_away_received and self.state.valid_handle(self._clock()):
-                if not await self._rotate():
+                if not await self._rotate(proactive=True):
                     raise ProviderError("Gemini Live WebSocket rotation failed")
             ws = self._ws
             if ws is None:
@@ -369,23 +396,68 @@ class GeminiLiveSession:
             try:
                 raw = await ws.recv()
             except ConnectionClosed as exc:
-                if not self._closed and self.state.valid_handle(self._clock()) and await self._rotate():
+                close = exc.rcvd or exc.sent
+                code = close.code if close is not None else None
+                if (
+                    not self._closed
+                    and not is_unrecoverable_ws_close_code(code)
+                    and self.state.valid_handle(self._clock())
+                    and await self._rotate(close_code=code, proactive=False)
+                ):
                     continue
                 raise self._ws_closed_error(exc) from exc
             msg = _decode_ws_message(raw)
             self._handle_control_fields(msg)
             return msg
 
-    async def _rotate(self) -> bool:
-        """Open a new socket with the resumption handle (no reconnect budget)."""
-        cm = self._ws_cm
+    async def _wait_backoff(self, delay_s: float) -> bool:
+        if delay_s <= 0:
+            return not self._closed
+        with suppress(TimeoutError):
+            async with asyncio.timeout(delay_s):
+                await self._closed_event.wait()
+        return not self._closed
+
+    async def _rotate(self, *, close_code: int | None = None, proactive: bool = False) -> bool:
+        """Open a new socket with the resumption handle, bounded against rapid reconnect storms."""
+        if is_unrecoverable_ws_close_code(close_code):
+            _log.warning("gemini_live_rotate_aborted_unrecoverable code=%s", close_code)
+            return False
+        cm, ws = self._ws_cm, self._ws
         self._ws_cm = None
         self._ws = None
         if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+            await ws_aexit_bounded(cm, ws, timeout_s=self._close_timeout_s)
+        if self._closed:
+            return False
+        now = self._clock()
+        cutoff = now - self._reconnect_window_s
+        while self._disconnect_times and self._disconnect_times[0] < cutoff:
+            self._disconnect_times.popleft()
+        self._disconnect_times.append(now)
+        recent = len(self._disconnect_times)
+        if recent >= self._max_rapid_disconnects:
+            _log.warning(
+                "gemini_live_rotate_storm_stopped disconnects=%d window_s=%.1f",
+                recent,
+                self._reconnect_window_s,
+            )
+            raise ProviderError(
+                f"Gemini Live stopped reconnecting after {recent} rapid disconnects within "
+                f"{int(self._reconnect_window_s)}s"
+            )
+        if proactive and recent == 1:
+            delay_s = 0.0
+        else:
+            step = (recent - 1) if proactive else recent
+            delay_s = min(
+                self._reconnect_backoff_max_s,
+                self._reconnect_backoff_base_s * (2 ** max(0, step - 1)),
+            )
+        if delay_s > 0:
+            _log.info("gemini_live_rotate_backoff attempt=%d delay_s=%.2f code=%s", recent, delay_s, close_code)
+            if not await self._wait_backoff(delay_s):
+                return False
         self.state.reconnect_count += 1
         self.state.go_away_received = False
         try:
@@ -548,7 +620,9 @@ class GeminiLiveSession:
                     return
                 raw = recv_task.result()
             except ConnectionClosed as exc:
-                if await self.reconnect(timing=timing):
+                close = exc.rcvd or exc.sent
+                code = close.code if close is not None else None
+                if await self.reconnect(timing=timing, close_code=code):
                     continue
                 raise self._ws_closed_error(exc) from exc
 

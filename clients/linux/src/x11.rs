@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
@@ -256,9 +256,7 @@ impl X11 {
         Ok((min, r.keysyms_per_keycode, r.keysyms))
     }
 
-    /// Keycodes whose first two columns hold `keysym`, with whether Shift is needed.
-    fn keycodes_for(&self, keysym: u32) -> Result<Vec<(u8, bool)>, String> {
-        let (min, per, syms) = self.keyboard_map()?;
+    fn keycodes_in_map(min: u8, per: u8, syms: &[u32], keysym: u32) -> Vec<(u8, bool)> {
         let per = per.max(1) as usize;
         let mut out = Vec::new();
         for (i, chunk) in syms.chunks(per).enumerate() {
@@ -268,13 +266,101 @@ impl X11 {
                 out.push((min + i as u8, true));
             }
         }
-        Ok(out)
+        out
+    }
+
+    /// Keycodes whose first two columns hold `keysym`, with whether Shift is needed.
+    fn keycodes_for(&self, keysym: u32) -> Result<Vec<(u8, bool)>, String> {
+        let (min, per, syms) = self.keyboard_map()?;
+        Ok(Self::keycodes_in_map(min, per, &syms, keysym))
     }
 
     /// The pointer position in root coordinates.
     pub fn pointer(&self) -> Result<(i16, i16), String> {
         let p = self.conn.query_pointer(self.root).map_err(e)?.reply().map_err(e)?;
         Ok((p.root_x, p.root_y))
+    }
+
+    /// Resolve the owning process instance of `w` by walking up to the root
+    /// for `_NET_WM_PID` and verifying `/proc` start time.
+    fn window_owner(&self, mut w: Window, probe: &dyn ProcessProbe) -> Option<TargetBinding> {
+        for _ in 0..32 {
+            if let Some(pid) = self
+                .prop32(w, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
+                .first()
+                .copied()
+            {
+                let start_time = probe.start_time(pid)?;
+                return Some(TargetBinding { pid, start_time });
+            }
+            let tree = self.conn.query_tree(w).ok()?.reply().ok()?;
+            if tree.parent == self.root || tree.parent == x11rb::NONE {
+                break;
+            }
+            w = tree.parent;
+        }
+        None
+    }
+
+    /// True iff the currently focused X11 window belongs to `target`.
+    fn focus_owned_by(&self, target: TargetBinding, probe: &dyn ProcessProbe) -> bool {
+        let Some(focus) = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.focus)
+        else {
+            return false;
+        };
+        // X11 InputFocus: NONE (0), PointerRoot (1), or root itself has no app window owner.
+        if focus == x11rb::NONE || focus == 1 || focus == self.root {
+            return false;
+        }
+        self.window_owner(focus, probe) == Some(target)
+    }
+
+    /// True iff the topmost viewable window covering root pixel `(x, y)`
+    /// belongs to `target` (fails closed on any occluding window, including
+    /// one without `_NET_WM_PID`).
+    fn point_owned_by(&self, x: i32, y: i32, target: TargetBinding, probe: &dyn ProcessProbe) -> bool {
+        let Some(children) = self
+            .conn
+            .query_tree(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|t| t.children)
+        else {
+            return false;
+        };
+        let listed = self.list();
+        for child in children.into_iter().rev() {
+            let Some(attrs) = self.conn.get_window_attributes(child).ok().and_then(|c| c.reply().ok()) else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let Some(geo) = self.conn.get_geometry(child).ok().and_then(|c| c.reply().ok()) else {
+                continue;
+            };
+            let left = geo.x as i32;
+            let top = geo.y as i32;
+            let right = left + geo.width as i32;
+            let bottom = top + geo.height as i32;
+            if x < left || x >= right || y < top || y >= bottom {
+                continue;
+            }
+            let owned_frame = listed.iter().any(|w| {
+                w.frame == child
+                    && w.viewable
+                    && !w.hidden
+                    && w.pid == Some(target.pid)
+                    && probe.start_time(target.pid) == Some(target.start_time)
+            });
+            return owned_frame || self.window_owner(child, probe) == Some(target);
+        }
+        false
     }
 
     /// Candidates for `--private`: every process that owns a window, by
@@ -585,9 +671,13 @@ impl Capture for X11Capture {
 // ------------------------------------------------------------------ drive-mode input
 
 /// XTest input for drive mode only: it moves the user's pointer and goes to
-/// the focused window. Refuses while the user holds a modifier.
+/// the focused window. Refuses while the user holds a modifier (excluding
+/// modifiers the agent itself holds), tracks held keys/buttons for cleanup,
+/// and enforces target window ownership when `--private` is combined with Drive.
 pub struct XTestInput {
     x: X11,
+    probe: ProcProbe,
+    held: Held,
 }
 
 impl XTestInput {
@@ -596,19 +686,24 @@ impl XTestInput {
             .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
             .map_err(e)?
             .ok_or("the X server lacks XTest")?;
-        Ok(XTestInput { x })
+        Ok(XTestInput {
+            x,
+            probe: ProcProbe,
+            held: Held::default(),
+        })
     }
 
     fn user_holds_modifier(&self) -> Result<bool, String> {
         let keys = self.x.conn.query_keymap().map_err(e)?.reply().map_err(e)?.keys;
-        for sym in keysyms::MODIFIERS {
-            for (code, _) in self.x.keycodes_for(sym)? {
+        let (min, per, syms) = self.x.keyboard_map()?;
+        keysyms::other_modifier_held(&self.held, |sym| {
+            for (code, _) in X11::keycodes_in_map(min, per, &syms, sym) {
                 if keys[(code / 8) as usize] & (1 << (code % 8)) != 0 {
                     return Ok(true);
                 }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
@@ -670,6 +765,76 @@ impl XTestInput {
         }
         Ok(())
     }
+
+    fn emit_op(&self, op: Op) -> Result<(), String> {
+        match op {
+            Op::Motion { x, y } => self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16),
+            Op::Button { button, press } => {
+                let kind = if press {
+                    xproto::BUTTON_PRESS_EVENT
+                } else {
+                    xproto::BUTTON_RELEASE_EVENT
+                };
+                self.fake(kind, keysyms::x_button(button), 0, 0)
+            }
+            Op::Scroll { x_button, count } => {
+                for _ in 0..count {
+                    self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
+                    self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
+                }
+                Ok(())
+            }
+            Op::Key { keysym, press } => self.key(keysym, press),
+            Op::Sleep { ms } => {
+                self.x.conn.flush().map_err(e)?;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(())
+            }
+        }
+    }
+
+    fn check_private_boundary(&self, events: &[PlannedEvent], target: TargetBinding) -> Result<(), String> {
+        let cursor = self.x.pointer()?;
+        let on_target = |x: f64, y: f64| {
+            self.x
+                .point_owned_by(x.floor() as i32, y.floor() as i32, target, &self.probe)
+        };
+        let focused = self.x.focus_owned_by(target, &self.probe);
+        input::require_on_target(events, (cursor.0 as f64, cursor.1 as f64), &on_target, focused)
+    }
+
+    fn release_with(&mut self, events: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        self.held.clear();
+        let mut first_err: Option<String> = None;
+        for op in input::ops(&events)? {
+            if let Err(err) = self.emit_op(op)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Err(err) = self.x.conn.sync().map_err(e)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(names)
+    }
+}
+
+impl Drop for XTestInput {
+    fn drop(&mut self) {
+        if !self.held.is_empty() {
+            let _ = self.let_go();
+        }
+    }
 }
 
 impl Input for XTestInput {
@@ -689,34 +854,65 @@ impl Input for XTestInput {
         if self.user_holds_modifier()? {
             return Err("bad_command: the user holds a modifier key".into());
         }
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => {
-                    self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
-                }
-                Op::Button { button, press } => {
-                    let kind = if press {
-                        xproto::BUTTON_PRESS_EVENT
-                    } else {
-                        xproto::BUTTON_RELEASE_EVENT
-                    };
-                    self.fake(kind, keysyms::x_button(button), 0, 0)?;
-                }
-                Op::Scroll { x_button, count } => {
-                    for _ in 0..count {
-                        self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
-                        self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
+        if let Some(t) = target {
+            self.check_private_boundary(events, t)?;
+        }
+        // Validate every key/character upfront before sending any OS event.
+        let _ = input::ops(events)?;
+        let mut slept = false;
+        for ev in events {
+            if slept
+                && let Some(t) = target
+                && let Err(err) = self.check_private_boundary(std::slice::from_ref(ev), t)
+            {
+                let _ = self.let_go();
+                return Err(err);
+            }
+            if matches!(ev, PlannedEvent::Sleep { .. }) {
+                slept = true;
+            }
+            let ops = input::ops(std::slice::from_ref(ev))?;
+            let mut held_char: Option<u32> = None;
+            for op in ops {
+                let res = self.emit_op(op.clone());
+                match (&op, &res) {
+                    (Op::Key { keysym, press: true }, Ok(())) if matches!(ev, PlannedEvent::Unicode { .. }) => {
+                        held_char = Some(*keysym);
                     }
+                    (Op::Key { keysym, press: false }, Ok(())) if held_char == Some(*keysym) => {
+                        held_char = None;
+                    }
+                    _ => {}
                 }
-                Op::Key { keysym, press } => self.key(keysym, press)?,
-                Op::Sleep { ms } => {
-                    self.x.conn.flush().map_err(e)?;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                if let Err(err) = res {
+                    if let Some(sym) = held_char {
+                        let _ = self.key(sym, false);
+                    }
+                    let _ = self.let_go();
+                    return Err(err);
                 }
             }
+            self.held.apply(ev);
         }
-        self.x.conn.sync().map_err(e)?;
+        if let Err(err) = self.x.conn.sync().map_err(e) {
+            let _ = self.let_go();
+            return Err(err);
+        }
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        let events = self.held.release_events();
+        self.release_with(events)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        let events = self.held.let_go_events();
+        self.release_with(events)
     }
 }
 

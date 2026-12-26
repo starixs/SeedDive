@@ -14,6 +14,18 @@ import Foundation
 ///   A finished task's summary (model text about the screen) is dropped.
 ///   Every other line is counted, not copied.
 public enum DiagnosticReport {
+    public struct MediaStats: Equatable, Sendable {
+        public var sentFrames: Int
+        public var droppedFrames: Int
+        public var sentEvents: Int
+
+        public init(sentFrames: Int, droppedFrames: Int, sentEvents: Int = 0) {
+            self.sentFrames = sentFrames
+            self.droppedFrames = droppedFrames
+            self.sentEvents = sentEvents
+        }
+    }
+
     public struct Facts: Equatable, Sendable {
         public var appVersion: String
         public var macOS: String
@@ -29,10 +41,15 @@ public enum DiagnosticReport {
         public var lastTask: LastTask?
         /// The problem the app showed last (its own words), if any.
         public var lastProblem: String?
+        /// Transport frame/drop counters for the current session, if any.
+        public var mediaStats: MediaStats?
+        /// Pure-memory FinalReviewGate veto statistics for the current session, if any.
+        public var finalReviewStats: FinalReviewStats?
 
         public init(appVersion: String, macOS: String, macModel: String, mode: String, captureMode: String,
                     provider: String, model: String, modelKey: String, brain: String,
-                    permissions: InputReadiness.Permissions, lastTask: LastTask? = nil, lastProblem: String? = nil) {
+                    permissions: InputReadiness.Permissions, lastTask: LastTask? = nil, lastProblem: String? = nil,
+                    mediaStats: MediaStats? = nil, finalReviewStats: FinalReviewStats? = nil) {
             self.appVersion = appVersion
             self.macOS = macOS
             self.macModel = macModel
@@ -45,6 +62,8 @@ public enum DiagnosticReport {
             self.permissions = permissions
             self.lastTask = lastTask
             self.lastProblem = lastProblem
+            self.mediaStats = mediaStats
+            self.finalReviewStats = finalReviewStats
         }
     }
 
@@ -90,6 +109,12 @@ public enum DiagnosticReport {
         if let t = f.lastTask {
             let elapsed = t.seconds.map { String(format: "%.1f s", $0) } ?? "duration unavailable"
             out.append("Last task: \(t.state), \(t.mode) mode, \(t.steps) steps, \(elapsed)")
+        }
+        if let media = f.mediaStats {
+            out.append("Media: sentFrames=\(media.sentFrames), droppedFrames=\(media.droppedFrames), sentEvents=\(media.sentEvents)")
+        }
+        if let review = f.finalReviewStats {
+            out.append("FinalReview: evaluated=\(review.totalActionsEvaluated), allowed=\(review.actionsAllowed), g1=\(review.vetoedGate1TemporalEpoch), g2=\(review.vetoedGate2ReadOnlyOrTarget), g3=\(review.vetoedGate3SurfaceMutation), g4=\(review.vetoedGate4HighRisk), ann=\(review.annotationsEvaluated)/\(review.annotationsVetoed), waitCredits=\(review.waitCreditsApplied), interrupts=\(review.interruptsRecorded)")
         }
         if let problem = f.lastProblem { out.append("Last problem: \(clean(problem))") }
         for log in logs {
@@ -171,7 +196,7 @@ public enum DiagnosticReport {
             let kept = first.trimmingCharacters(in: .whitespaces)
             return kept.isEmpty ? head : "\(head): \(kept)"
         }
-        let prefixes = ["brain listening", "stardive ", "freefall ", "provider ", "push to talk:", "refused ", "Could not ",
+        let prefixes = ["brain listening", "stardive ", "stardive.client ", "freefall ", "provider ", "push to talk:", "refused ", "Could not ",
                         "WARNING", "ERROR", "error:", "warning:"]
         if prefixes.contains(where: { line.hasPrefix($0) }) { return line }
         if line.firstMatch(of: #/^[A-Za-z_][\w.]*(Error|Exception|Warning|Exit|Interrupt)\b/#) != nil { return line }

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -16,6 +18,8 @@ from freefall.audio.speaker_embedding import (
 from freefall.audio.speaker_profile import SpeakerProfileRecord
 from freefall.audio.utterance import is_stop
 from freefall.skydive.eou import is_abort_phrase
+
+_log = logging.getLogger(__name__)
 
 UploadPolicy = Literal["strict_zero_upload", "speculative_lock"]
 Status = Literal["idle", "collecting", "verifying", "verified", "rejected", "fast_stop", "disabled"]
@@ -146,8 +150,18 @@ class SpeakerExecutionLock:
         return data
 
     def _reject(self, reason, score=None) -> Decision:
+        voiced_bytes = self._voiced_bytes
         self._clear()
         self._state = replace(self.state, verified=False, status="rejected", reason=reason, similarity=score)
+        _log.info(
+            "speaker_lock_rejected session_id=%s epoch=%d utterance_id=%s reason=%s similarity=%s voiced_bytes=%d",
+            self._state.session_id,
+            self._state.epoch,
+            self._state.utterance_id,
+            reason,
+            f"{score:.3f}" if score is not None else "none",
+            voiced_bytes,
+        )
         return "cancel_to_closed"
 
     def too_short(self, epoch, utterance_id) -> bool:
@@ -184,6 +198,7 @@ class SpeakerExecutionLock:
         return self._run_verify(ticket, done, bytes(self._speech), final=final, minimum_s=minimum_s)
 
     async def _run_verify(self, ticket, done, audio: bytes, *, final: bool, minimum_s: float) -> Decision:
+        t0 = time.perf_counter()
         # The worker owns the serial lock until native inference actually ends.
         async def extract():
             async with self._serial:
@@ -203,8 +218,17 @@ class SpeakerExecutionLock:
                 if self.state is ticket:
                     self._reject("cancelled")
                 raise
-            except Exception:
+            except Exception as exc:
+                _log.warning(
+                    "speaker_lock_model_error session_id=%s epoch=%d utterance_id=%s exc_type=%s dur_ms=%.1f",
+                    ticket.session_id,
+                    ticket.epoch,
+                    ticket.utterance_id,
+                    type(exc).__name__,
+                    (time.perf_counter() - t0) * 1000.0,
+                )
                 return self._reject("model_error") if self.state is ticket else "cancel_to_closed"
+            dur_ms = (time.perf_counter() - t0) * 1000.0
             if self.state is not ticket:
                 return "cancel_to_closed"
             if not self._valid():
@@ -213,6 +237,13 @@ class SpeakerExecutionLock:
                 if not final:
                     # Quiet/hesitant onset: defer once to full-utterance check at EOU close.
                     self._state = replace(ticket, status="collecting", reason="borderline_deferred")
+                    _log.info(
+                        "speaker_lock_deferred session_id=%s epoch=%d utterance_id=%s reason=no_vector dur_ms=%.1f",
+                        ticket.session_id,
+                        ticket.epoch,
+                        ticket.utterance_id,
+                        dur_ms,
+                    )
                     return "pending"
                 return self._reject("insufficient_speech")
             try:
@@ -223,11 +254,28 @@ class SpeakerExecutionLock:
                 self._speech.clear()
                 self._trailing_silence.clear()
                 self._state = replace(ticket, status="verified", verified=True, similarity=score, reason="")
+                _log.info(
+                    "speaker_lock_verified session_id=%s epoch=%d utterance_id=%s final=%s similarity=%.3f dur_ms=%.1f",
+                    ticket.session_id,
+                    ticket.epoch,
+                    ticket.utterance_id,
+                    final,
+                    score,
+                    dur_ms,
+                )
                 return "verified"
             if not final and score >= self._defer_floor:
                 # Borderline 1s score: hold upload (zero bytes sent in strict mode) and
                 # re-verify once on the full natural utterance when the user finishes speaking.
                 self._state = replace(ticket, status="collecting", similarity=score, reason="borderline_deferred")
+                _log.info(
+                    "speaker_lock_deferred session_id=%s epoch=%d utterance_id=%s similarity=%.3f dur_ms=%.1f",
+                    ticket.session_id,
+                    ticket.epoch,
+                    ticket.utterance_id,
+                    score,
+                    dur_ms,
+                )
                 return "pending"
             return self._reject("mismatch", score)
         finally:

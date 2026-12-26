@@ -68,6 +68,18 @@ final class GlobalShortcutTap {
     /// resumes immediately without waiting for the 0.8s safety cap.
     var onSwallowedModifierRelease: (() -> Void)?
 
+    private struct DisableStats {
+        var timeoutCount = 0
+        var userInputCount = 0
+        var reenableFailureCount = 0
+    }
+
+    private let disableStats = OSAllocatedUnfairLock(initialState: DisableStats())
+    var timeoutDisableCount: Int { disableStats.withLock { $0.timeoutCount } }
+    var userInputDisableCount: Int { disableStats.withLock { $0.userInputCount } }
+    var reenableFailureCount: Int { disableStats.withLock { $0.reenableFailureCount } }
+    var logger: ClientLogStore = .shared
+
     private var bindings: [Binding] = []
     private var swallowedKeyCodes: Set<UInt16> = []
     private var deferredLeftShiftDown: CGEvent?
@@ -328,6 +340,34 @@ final class GlobalShortcutTap {
         }
     }
 
+    /// Records a system tap-disable event (`.tapDisabledByTimeout` or
+    /// `.tapDisabledByUserInput`), clears deferred state, attempts re-enabling,
+    /// and logs the outcome + cumulative counters to `logger`.
+    @discardableResult
+    func handleTapDisabled(type: CGEventType, reenable: () -> Bool) -> Bool {
+        swallowedKeyCodes.removeAll()
+        resetDeferredLeftShift()
+        let reenabled = reenable()
+        let reason = type == .tapDisabledByTimeout ? "timeout" : "user_input"
+        let counts = disableStats.withLock { stats -> (Int, Int, Int) in
+            if type == .tapDisabledByTimeout {
+                stats.timeoutCount += 1
+            } else {
+                stats.userInputCount += 1
+            }
+            if !reenabled {
+                stats.reenableFailureCount += 1
+            }
+            return (stats.timeoutCount, stats.userInputCount, stats.reenableFailureCount)
+        }
+        logger.log(
+            .input,
+            level: reenabled ? .warning : .error,
+            "global_shortcut_tap disabled reason=\(reason) reenabled=\(reenabled) timeout_count=\(counts.0) user_input_count=\(counts.1) reenable_failures=\(counts.2)"
+        )
+        return reenabled
+    }
+
     /// Install on the main run loop. Needs Accessibility permission; returns
     /// false when the system refuses (the caller retries when permission arrives).
     @discardableResult
@@ -351,9 +391,11 @@ final class GlobalShortcutTap {
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let me = Unmanaged<GlobalShortcutTap>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                me.swallowedKeyCodes.removeAll()
-                me.resetDeferredLeftShift()
-                if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                me.handleTapDisabled(type: type) {
+                    guard let t = me.tap else { return false }
+                    CGEvent.tapEnable(tap: t, enable: true)
+                    return CGEvent.tapIsEnabled(tap: t)
+                }
                 return Unmanaged.passUnretained(event)
             }
             let forwarded = me.handleCGEvent(type: type, event: event, dispatchAsync: true) { saved in
@@ -369,13 +411,19 @@ final class GlobalShortcutTap {
             callback: cb,
             userInfo: ref
         ) else {
+            logger.log(.input, level: .warning, "global_shortcut_tap start failed: tapCreate returned nil")
             return false
         }
         tap = t
         source = CFMachPortCreateRunLoopSource(nil, t, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
-        return CGEvent.tapIsEnabled(tap: t)
+        let enabled = CGEvent.tapIsEnabled(tap: t)
+        if !enabled {
+            logger.log(.input, level: .error, "global_shortcut_tap start failed: tap not enabled")
+            stop()
+        }
+        return enabled
     }
 
     func stop() {
