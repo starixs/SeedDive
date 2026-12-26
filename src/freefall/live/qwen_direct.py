@@ -4504,6 +4504,7 @@ class QwenDirectLiveAgent:
             if pause_reason and not self._cancel_event.is_set() and not self._closed:
                 if (
                     progress.click_zones
+                    and raw_frame is not None
                     and last_action
                     and last_action.verb in ("click", "double_click", "right_click")
                 ):
