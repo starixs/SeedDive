@@ -2619,7 +2619,7 @@ function island(){
     }
     if(recording){
       if(!recording.recorder){generation++;recording.cancel();ready();}
-      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      else recording.finish();
       return;
     }
     if(busy)return;
@@ -2670,7 +2670,7 @@ function island(){
     }
     if(recording){
       if(!recording.recorder){generation++;recording.cancel();ready();}
-      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      else recording.finish();
       return;
     }
     if(busy)return;
@@ -2680,14 +2680,33 @@ function island(){
     edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;
     // getUserMedia cannot be aborted. Release the controls now and discard
     // late permission results without touching a newer recording.
-    const take={cancel(){
-      if(take.recorder?.state==="recording")take.recorder.stop();
-      release();
-    }};
+    let track,finishing=false;
+    const parts=[];
+    const take={
+      finish(){
+        if(recording!==take||finishing)return;
+        if(track.readyState!=="live"||take.recorder.state!=="recording")return interrupted();
+        finishing=true;
+        try{take.recorder.stop();}catch{interrupted();return;}
+        if(recording===take){signal?.update();say("正在结束录音","请稍候");}
+      },
+      cancel(){
+        parts.length=0;release();
+        if(!finishing&&take.recorder?.state==="recording"){
+          try{take.recorder.stop();}catch{} // The tracks are already closed.
+        }
+      }
+    };
+    function interrupted(){
+      if(recording!==take)return;
+      take.cancel();
+      say("录音中断","未提交指令，请检查麦克风后重试。");
+    }
     recording=take;publishActivity();
     function release(){
       if(recording!==take)return;
       recording=null;publishActivity();clearTimeout(timer);
+      track?.removeEventListener("ended",interrupted);
       if(signal)signal.close();else voiceSignal("idle");
       stream?.getTracks().forEach(t=>t.stop());
       $("mic").classList.remove("recording");
@@ -2696,11 +2715,16 @@ function island(){
       voiceSignal("loading");say("正在加载语音","正在连接麦克风");
       stream=await navigator.mediaDevices.getUserMedia(micOptions(recordingPrefs));
       if(recording!==take){stream.getTracks().forEach(t=>t.stop());return;}
-      const parts=[], recorder=new MediaRecorder(stream);
-      take.recorder=recorder;
-      recorder.ondataavailable=e=>parts.push(e.data);
+      track=stream.getAudioTracks()[0];
+      if(track?.readyState!=="live")return interrupted();
+      track.addEventListener("ended",interrupted);
+      const recorder=take.recorder=new MediaRecorder(stream);
+      recorder.onerror=interrupted;
+      recorder.ondataavailable=e=>{if(recording===take&&e.data?.size)parts.push(e.data);};
       recorder.onstop=async()=>{
         if(recording!==take)return;
+        // An error or source loss can still deliver a decodable final chunk and stop.
+        if(!finishing||track.readyState!=="live"||!parts.length)return interrupted();
         stamp("recording_stop");release();
         if(gen!==generation)return;
         const {speech,speechLanguage,asrModel}=recordingPrefs;
@@ -2733,7 +2757,7 @@ function island(){
         await submitTask(spokenText,currentPrefs,{clearInput:false,originDraftId:spokenDraftId});
       };
       recorder.start();startLog("recording_start");signal=watchCapture(stream,()=>recorder.state==="recording");signal.update();
-      timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
+      timer=setTimeout(take.finish,30000);
       $("mic").classList.add("recording");say("正在听","再次点麦克风结束录音");
     }catch(e){
       if(recording!==take)return;
