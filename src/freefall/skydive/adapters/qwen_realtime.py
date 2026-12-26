@@ -126,6 +126,7 @@ def hosted_error(exc: Exception) -> str:
         4401: "锐识登录已过期，请重新登录。",
         4402: "锐识积分不足，请充值后恢复监听。",
         4403: "请确认锐识账号已开通千问实时语音。",
+        4422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
         4429: "锐识实时连接过多，请关闭其他监听后重试。",
         4500: "锐识实时服务暂不可用，请稍后重试。",
         4502: "锐识实时服务暂不可用，请稍后重试。",
@@ -161,6 +162,7 @@ def direct_error(exc: Exception) -> str:
         4401: "千问 API 密钥无效或已过期，请检查密钥设置。",
         4402: "千问账户欠费或额度不足，请充值后再试。",
         4403: "当前千问 API 密钥无权访问所选实时模型，请检查模型权限。",
+        4422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
         4429: "千问实时请求过于频繁或并发超限，请稍后重试。",
         4500: "千问实时服务暂不可用，请稍后重试。",
         4502: "千问实时服务暂不可用，请稍后重试。",
@@ -215,8 +217,8 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
         return "锐识实时请求过于频繁，请稍后重试。" if hosted else "千问实时请求过于频繁，请稍后重试。"
     if status == 402:
         return "锐识积分不足，请充值后恢复监听。" if hosted else "千问账户欠费或额度不足，请充值后再试。"
-    if any(k in code for k in ("datainspection", "content_filter", "safety", "inappropriate")):
-        return "当前内容未通过安全审核，请换一种说法重试。"
+    if any(k in code for k in ("data_inspection", "datainspection", "content_filter", "safety", "inappropriate")):
+        return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
     if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found", "404")):
         return "所选千问实时模型不可用，请检查模型配置。"
     if any(k in code for k in ("invalidparameter", "invalid_request", "bad_request", "400")):
