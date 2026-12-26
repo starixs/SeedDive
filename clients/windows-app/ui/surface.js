@@ -162,6 +162,7 @@
       try { globalThis.navigator?.clipboard?.writeText?.(text).catch?.(() => {}); } catch {}
     });
     const onChange = (opts && opts.onChange) || (() => {});
+    const onTick = (opts && opts.onTick) || onChange;
 
     let ephemeral = null;
     let pinned = [];
@@ -346,8 +347,12 @@
           } else if (cd.isPaused){
             cd.isPaused = false;
             cd.deadline = now + cd.remaining;
+          } else if (cd.deadline !== null && cd.deadline <= now){
+            // Use the normal finish path if the pause beat the next tick.
+            tickNow();
+            return;
           } else {
-            cd.remaining = Math.max(0, (cd.deadline || now) - now);
+            cd.remaining = Math.max(0, (cd.deadline ?? now) - now);
             cd.isPaused = true;
             cd.deadline = null;
           }
@@ -453,7 +458,10 @@
         if (item.cb) onAction(item.cb);
       }
       syncTickTimer();
-      if (dirty) onChange();
+      if (dirty){
+        if (finishedQueue.length) onChange();
+        else onTick();
+      }
     }
 
     function dispose(){
@@ -472,7 +480,61 @@
     };
   }
 
+  // Each WebView owns one layout request and the clocks in its current DOM.
+  // Normal ticks must not replace buttons or ask the native window to resize.
+  function createView(doc){
+    const updates = [];
+    let frame = null, generation = 0, disposed = false;
+    function reset(){
+      generation++;
+      updates.length = 0;
+      if (frame != null) cancelAnimationFrame(frame);
+      frame = null;
+    }
+    function layout(measure){
+      if (disposed) return;
+      const current = generation;
+      frame = requestAnimationFrame(() => {
+        if (current !== generation) return;
+        frame = null;
+        measure();
+      });
+    }
+    function tick(){
+      if (!doc.hidden) for (const update of updates) update();
+    }
+    function connect(store, listen){
+      const handlers = [
+        ["ui_surface", store.apply],
+        ["ui_surface_close", store.close],
+        ["ui_surface_escape", store.handleEscapeStop],
+      ].map(([name, fn]) => listen(name, event => {
+        if (!disposed) fn(event?.payload);
+      }));
+      function shutdown(event){
+        if (event.persisted) return;
+        disposed = true;
+        reset();
+        store.dispose();
+        doc.removeEventListener("visibilitychange", tick);
+        globalThis.removeEventListener("pagehide", shutdown);
+        for (const handler of handlers) Promise.resolve(handler).then(off => off?.()).catch(() => {});
+      }
+      doc.addEventListener("visibilitychange", tick);
+      globalThis.addEventListener("pagehide", shutdown);
+    }
+    return { reset, layout, tick, connect, updates };
+  }
+
   function renderEntryDom(doc, entry, store, opts){
+    function bind(read, write){
+      let value = read();
+      write(value);
+      opts?.view?.updates.push(() => {
+        const next = read();
+        if (value !== next){ value = next; write(next); }
+      });
+    }
     const compact = Boolean(opts && opts.compact);
     const data = entry.surface.data;
     const el = (tag, cls, text) => {
@@ -507,15 +569,18 @@
         const cd = entry.countdowns[id];
         const finished = Boolean(cd && cd.isFinished);
         const paused = Boolean(cd && cd.isPaused);
-        const displaySec = finished ? 0 : Math.ceil(cd ? cd.remaining : 0);
-        const ratio = finished ? 1 : (cd && cd.total > 0 ? Math.max(0, Math.min(1, cd.remaining / cd.total)) : 0);
         const wrap = el("div", `sf-countdown${finished ? " is-finished" : ""}${paused ? " is-paused" : ""}`);
         const head = el("div", "sf-countdown-head");
-        head.appendChild(el("span", "sf-clock", formatClock(displaySec)));
+        const clock = el("span", "sf-clock");
+        bind(() => finished ? 0 : Math.ceil(cd ? cd.remaining : 0), n => { clock.textContent = formatClock(n); });
+        head.appendChild(clock);
         head.appendChild(el("span", "sf-label", finished ? "时间到" : (node.label || "倒计时")));
         const track = el("div", "sf-progress-track");
         const fill = el("div", "sf-progress-fill");
-        fill.style.width = `${Math.round(ratio * 100)}%`;
+        bind(() => {
+          const ratio = finished ? 1 : (cd && cd.total > 0 ? Math.max(0, Math.min(1, cd.remaining / cd.total)) : 0);
+          return Math.round(ratio * 100);
+        }, n => { fill.style.width = n + "%"; });
         track.appendChild(fill);
         wrap.appendChild(head);
         wrap.appendChild(track);
@@ -526,7 +591,9 @@
         const sw = entry.stopwatches[id];
         const paused = Boolean(sw && sw.isPaused);
         const wrap = el("div", `sf-stopwatch${paused ? " is-paused" : ""}`);
-        wrap.appendChild(el("span", "sf-clock", formatClock(sw ? sw.elapsed : 0)));
+        const clock = el("span", "sf-clock");
+        bind(() => Math.floor(sw ? sw.elapsed : 0), n => { clock.textContent = formatClock(n); });
+        wrap.appendChild(clock);
         wrap.appendChild(el("span", "sf-label", node.label || "计时"));
         return wrap;
       }
@@ -638,6 +705,7 @@
     mergeData,
     formatClock,
     createStore,
+    createView,
     renderEntryDom,
   };
 });

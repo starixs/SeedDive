@@ -482,6 +482,10 @@ def validate_surface_payload(
     if lifecycle not in ALLOWED_LIFECYCLES:
         raise SurfaceValidationError(f"lifecycle must be one of {sorted(ALLOWED_LIFECYCLES)}")
 
+    # An ephemeral surface belongs in the island. The corner window renders only pinned cards.
+    if op == "upsert" and lifecycle == "ephemeral" and placement == "corner_pill":
+        placement = "island"
+
     # Downgrade pinned/corner_pill cleanly when client only advertises ui.surface.v1.
     if CAP_UI_PINNED not in capabilities and (placement == "corner_pill" or lifecycle == "pinned"):
         placement = "island"
@@ -662,29 +666,18 @@ def build_checklist_surface(
     epoch: int | None = None,
 ) -> dict[str, Any]:
     """Construct a locally checkable pinned note/checklist micro-surface payload."""
-    if not isinstance(items, list) or not items:
-        raise SurfaceValidationError("checklist preset requires non-empty items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_CHECKLIST_ITEMS:
+        raise SurfaceValidationError(f"checklist preset requires 1..{MAX_CHECKLIST_ITEMS} items")
     clean_title = _clean_text(title, max_len=MAX_LABEL_LEN, field_name="title")
-    normalized_items: list[dict[str, Any]] = []
-    summary_parts: list[str] = []
-    for idx, entry in enumerate(items[:MAX_CHECKLIST_ITEMS]):
+    rows: list[dict[str, Any]] = []
+    for idx, entry in enumerate(items):
         if isinstance(entry, str):
-            text = _clean_text(entry, max_len=200, field_name=f"items[{idx}]")
-            normalized_items.append({"id": f"todo_{idx + 1}", "text": text, "checked": False})
-            summary_parts.append(text)
-        elif isinstance(entry, dict):
-            text = _clean_text(entry.get("text"), max_len=200, field_name=f"items[{idx}].text")
-            normalized_items.append(
-                {
-                    "id": str(entry.get("id") or f"todo_{idx + 1}"),
-                    "text": text,
-                    "checked": bool(entry.get("checked", False)),
-                }
-            )
-            summary_parts.append(text)
-        else:
+            entry = {"text": entry}
+        if not isinstance(entry, dict):
             raise SurfaceValidationError(f"items[{idx}] must be string or object")
-    fallback = f"{clean_title}：" + "、".join(summary_parts[:5])
+        rows.append({"id": f"todo_{idx + 1}", **entry})
+    normalized_items = _validate_checklist_items(rows, comp_id="list")
+    fallback = f"{clean_title}：" + "、".join(row["text"] for row in normalized_items[:5])
     payload: dict[str, Any] = {
         "surface_id": surface_id or f"checklist_{uuid.uuid4().hex[:8]}",
         "op": "upsert",
@@ -758,11 +751,11 @@ def build_choices_surface(
     epoch: int | None = None,
 ) -> dict[str, Any]:
     """Construct a rich ephemeral island disambiguation choice card."""
-    if not isinstance(items, list) or not items:
-        raise SurfaceValidationError("choices preset requires non-empty items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_CHOICE_ITEMS:
+        raise SurfaceValidationError(f"choices preset requires 1..{MAX_CHOICE_ITEMS} items")
     clean_title = _clean_text(title, max_len=MAX_LABEL_LEN, field_name="title")
     normalized: list[dict[str, Any]] = []
-    for idx, entry in enumerate(items[:MAX_CHOICE_ITEMS]):
+    for idx, entry in enumerate(items):
         if isinstance(entry, str):
             normalized.append({"id": f"choice_{idx + 1}", "title": entry})
         elif isinstance(entry, dict):
@@ -786,6 +779,13 @@ def build_choices_surface(
     if epoch is not None:
         payload["epoch"] = epoch
     return payload
+
+
+def _preset_flag(args: dict[str, Any], key: str, default: bool) -> bool:
+    value = args.get(key, default)
+    if not isinstance(value, bool):
+        raise SurfaceValidationError(f"{key} must be boolean")
+    return value
 
 
 def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -824,7 +824,7 @@ def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             raw_dur,
             label=str(args.get("label") or "倒计时"),
             surface_id=args.get("surface_id"),
-            sound_on_end=args.get("sound_on_end", True) if isinstance(args.get("sound_on_end", True), bool) else True,
+            sound_on_end=_preset_flag(args, "sound_on_end", True),
             on_finish=args.get("on_finish"),
         )
         if args.get("fallback_text"):
@@ -834,7 +834,7 @@ def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if preset == "stopwatch":
         payload = build_stopwatch_surface(
             label=str(args.get("label") or "计时"),
-            autostart=args.get("autostart", True) if isinstance(args.get("autostart", True), bool) else True,
+            autostart=_preset_flag(args, "autostart", True),
             surface_id=args.get("surface_id"),
         )
         if args.get("fallback_text"):
@@ -842,7 +842,7 @@ def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         return "surface", payload
 
     if preset == "checklist":
-        pinned = args.get("pinned", True) if isinstance(args.get("pinned", True), bool) else True
+        pinned = _preset_flag(args, "pinned", True)
         payload = build_checklist_surface(
             args.get("items") or [],
             title=str(args.get("title") or args.get("label") or "待办清单"),
@@ -854,7 +854,7 @@ def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         return "surface", payload
 
     if preset == "keyvalue":
-        pinned = args.get("pinned", False) if isinstance(args.get("pinned", False), bool) else False
+        pinned = _preset_flag(args, "pinned", False)
         payload = build_keyvalue_surface(
             args.get("items") or [],
             title=str(args.get("title") or args.get("label") or "提取结果"),

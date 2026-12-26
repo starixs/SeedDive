@@ -65,4 +65,29 @@ import Testing
         #expect(receivedSurface?.surface_id == "cd_10")
         #expect(receivedClose == close)
     }
+
+    @MainActor
+    @Test func surfaceEventsPrecedeAStopInTheSameMainQueueTurn() throws {
+        var config = SessionConfig()
+        config.captureEnabled = false
+        config.inputTap = false
+        config.recordInputOnly = true
+        let session = ClientSession(config: config, overlay: nil)
+        var order: [String] = []
+        session.events.uiSurface = { _ in order.append("open") }
+        session.events.uiSurfaceClose = { _ in order.append("close") }
+        session.events.stoppedInput = { order.append("stop") }
+        let wire = UISurface(
+            surfaceID: "card", placement: "island", lifecycle: "ephemeral", fallbackText: "Ready",
+            components: [["id": "root", "type": "Text", "text": "Ready"]]
+        )
+        let event = Envelope(type: EventType.uiSurface, session: "s", ts: 1, data: try JSONValue.from(wire))
+        session.handle(event)
+        session.userStop()
+        #expect(order == ["open", "stop"])
+        session.handle(event)
+        let close = UISurfaceClose(surfaceID: "card")
+        session.handle(Envelope(type: EventType.uiSurfaceClose, session: "s", ts: 2, data: try JSONValue.from(close)))
+        #expect(order == ["open", "stop", "close"])
+    }
 }

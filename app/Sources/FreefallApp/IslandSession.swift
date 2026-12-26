@@ -222,7 +222,12 @@ final class IslandSession: ObservableObject {
             self.schedule()
         }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
-        state.surfaceStore.$ephemeralSurface.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
+        state.surfaceStore.$ephemeralSurface.sink { [weak self] _ in
+            // The renderer receives a value snapshot. A data-only change can leave
+            // both the island phase and fallback text unchanged.
+            self?.objectWillChange.send()
+            self?.schedule()
+        }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         // DrawingStore also publishes a 60 Hz clock. Only real board changes

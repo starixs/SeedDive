@@ -96,6 +96,7 @@ struct SurfaceView: View {
                 checkedMap: checkedMap,
                 compact: compact
             ) { itemID in
+                guard store.isCurrent(entry) else { return }
                 store.toggleChecklistItem(surfaceID: entry.id, componentID: cid, itemID: itemID)
             })
 
@@ -104,8 +105,8 @@ struct SurfaceView: View {
                 items: items,
                 data: entry.surface.data,
                 compact: compact,
-                onCopy: { store.copyValue($0) },
-                onInsert: { store.insertValue($0) }
+                onCopy: { if store.isCurrent(entry) { store.copyValue($0) } },
+                onInsert: { if store.isCurrent(entry) { store.insertValue($0) } }
             ))
 
         case .choiceList(_, let items, let actionName):
@@ -113,6 +114,7 @@ struct SurfaceView: View {
                 items: items,
                 compact: compact
             ) { item, index in
+                guard store.isCurrent(entry) else { return }
                 store.selectChoice(surfaceID: entry.id, action: actionName, item: item, index: index)
             })
 
@@ -123,6 +125,7 @@ struct SurfaceView: View {
                 tone: tone,
                 compact: compact
             ) {
+                guard store.isCurrent(entry) else { return }
                 if let localOp {
                     let effectiveOp: SurfaceLocalOp
                     if localOp.op == .togglePause, entry.countdowns[localOp.target]?.isFinished == true {
@@ -333,7 +336,7 @@ private struct KeyValueWidgetView: View {
     let onCopy: (String) -> Void
     let onInsert: (String) -> Void
 
-    @State private var copiedIndex: Int?
+    @ViewState private var copiedIndex: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -415,7 +418,7 @@ private struct ChoiceListWidgetView: View {
     let compact: Bool
     let onSelect: (SurfaceChoiceItem, Int) -> Void
 
-    @State private var hoveredID: String?
+    @ViewState private var hoveredID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
