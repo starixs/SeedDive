@@ -620,3 +620,42 @@ def test_chinese_spatial_qualifier_does_not_override_ordinal_or_conflict_guards(
         )
         is None
     )
+
+
+def test_chinese_spatial_qualifier_requires_the_exact_visible_name():
+    # "下载" must not select either "取消下载" link: on main this is a miss,
+    # and a spatial retry must not turn it into the opposite action.
+    links = [
+        _control("AXLink", "取消下载", 40, 30),
+        _control("AXLink", "取消下载", 400, 30),
+    ]
+    assert match_ax("最右边的下载链接", links) is None
+    assert match_ax("最右边的下载链接", links[::-1]) is None
+    assert match_ax("最右边的下载链接", links[:1]) is None
+    resolver = Resolver(AsyncMock(return_value=links), None, lambda: None)
+    assert asyncio.run(resolver.lookup("最右边的下载链接", wait_s=0)) is None
+
+
+def test_chinese_spatial_qualifier_narrows_the_spoken_role_before_ranking():
+    button = _control("AXButton", "下载", 40, 30)
+    link = _control("AXLink", "下载", 400, 30)
+    for controls in ([button, link], [link, button]):
+        assert match_ax("最右边的下载按钮", controls)[0] is button
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        found = asyncio.run(resolver.lookup("最右边的下载按钮", wait_s=0))
+        assert found is not None and found.x == button["x"] + button["w"] // 2
+    tab = _control("AXTab", "下载", 400, 30)
+    assert match_ax("最右边的下载按钮", [button, tab])[0] is button
+
+
+def test_chinese_spatial_corner_groups_controls_on_the_same_row():
+    left = _control("AXButton", "关闭", 40, 30)
+    right = _control("AXButton", "关闭", 400, 31)
+    # One pixel of vertical jitter must not outweigh the horizontal side.
+    assert match_ax("点击右上角的关闭按钮", [left, right])[0] is right
+    assert match_ax("点击右上角的关闭按钮", [right, left])[0] is right
+    resolver = Resolver(AsyncMock(return_value=[left, right]), None, lambda: None)
+    found = asyncio.run(resolver.lookup("点击右上角的关闭按钮", wait_s=0))
+    assert found is not None and found.x == right["x"] + right["w"] // 2
+    # Two rightmost controls on the same row remain ambiguous.
+    assert match_ax("点击右上角的关闭按钮", [left, right, _control("AXButton", "关闭", 400, 32)]) is None

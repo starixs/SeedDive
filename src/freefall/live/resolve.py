@@ -867,16 +867,8 @@ def _spatial_point(
     if len(points) == 1:
         return next(iter(points.values()))[0], score
 
-    def rank(point: tuple[int, int]) -> tuple[int, ...]:
+    def edge_rank(point: tuple[int, int]) -> tuple[int, ...]:
         x, y = point
-        if direction == "top-left":
-            return (y, x)
-        if direction == "top-right":
-            return (y, -x)
-        if direction == "bottom-left":
-            return (-y, x)
-        if direction == "bottom-right":
-            return (-y, -x)
         if direction == "top":
             return (y,)
         if direction == "bottom":
@@ -885,8 +877,39 @@ def _spatial_point(
             return (x,)
         return (-x,)
 
-    best = min(map(rank, points))
-    winners = [point for point in points if rank(point) == best]
+    def same_row(a: dict, b: dict) -> bool:
+        # One pixel of vertical jitter must not split one visual row.
+        top, bottom = a["y"], a["y"] + a["h"]
+        other_top, other_bottom = b["y"], b["y"] + b["h"]
+        overlap = min(bottom, other_bottom) - max(top, other_top)
+        return overlap > 0 and overlap * 2 >= min(a["h"], b["h"])
+
+    if direction not in {"top-left", "top-right", "bottom-left", "bottom-right"}:
+        best = min(map(edge_rank, points))
+        winners = [point for point in points if edge_rank(point) == best]
+        if len(winners) != 1:
+            return Ambiguous(target)
+        return points[winners[0]][0], score
+
+    # A corner first groups controls into visual rows: one pixel of vertical
+    # difference must not outweigh the horizontal side. An extreme row or
+    # column shared by two controls stays ambiguous.
+    rows: list[list[tuple[int, int]]] = []
+    for point in sorted(points, key=lambda p: (p[1], p[0])):
+        for row in rows:
+            if any(same_row(points[point][0], points[other][0]) for other in row):
+                row.append(point)
+                break
+        else:
+            rows.append([point])
+    row_keys = [min(p[1] for p in row) for row in rows]
+    y_extreme = min(row_keys) if direction.startswith("top") else max(row_keys)
+    chosen = [row for row, key in zip(rows, row_keys) if key == y_extreme]
+    if len(chosen) != 1:
+        return Ambiguous(target)
+    row = chosen[0]
+    x_extreme = max(p[0] for p in row) if direction.endswith("right") else min(p[0] for p in row)
+    winners = [point for point in row if point[0] == x_extreme]
     if len(winners) != 1:
         return Ambiguous(target)
     return points[winners[0]][0], score
@@ -952,6 +975,18 @@ def _match_ax_once(
         content.extend(words(name))
     if conflicting:
         return Ambiguous(target)
+    if spatial and ordinal is None:
+        # A spatial retry must name a visible control exactly once the
+        # qualifier and role are removed: a partial match ("下载" against
+        # "取消下载") would turn a miss into the opposite action. The role,
+        # when spoken, narrows the candidates before ranking.
+        name = " ".join(content)
+        if not name:
+            return None
+        roles = _position_roles(roles) if roles else None
+        candidates = [c for c in candidates if (not roles or c.get("role") in roles) and name in _normalized_labels(c)]
+        if not candidates:
+            return None
     # Count the requested control type across client role spellings. A
     # hidden automation ID must not add a row to "7th Download link".
     explicit_role = (positional or ordinal is not None) and bool(roles)

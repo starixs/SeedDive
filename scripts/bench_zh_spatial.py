@@ -63,6 +63,36 @@ def cases() -> list[dict]:
             controls=[ctrl("关闭", 40, 30), ctrl("关闭", 40, 300), ctrl("关闭", 40, 300, enabled=False)],
             expected=1,
         ),
+        dict(
+            id="guard-opposite-action",
+            query="最右边的下载链接",
+            controls=[ctrl("取消下载", 40, 30, "AXLink"), ctrl("取消下载", 400, 30, "AXLink")],
+            expected=None,
+        ),
+        dict(
+            id="role-button-over-link",
+            query="最右边的下载按钮",
+            controls=[ctrl("下载", 40, 30), ctrl("下载", 400, 30, "AXLink")],
+            expected=0,
+        ),
+        dict(
+            id="role-button-over-tab",
+            query="最右边的下载按钮",
+            controls=[ctrl("下载", 40, 30), ctrl("下载", 400, 30, "AXTab")],
+            expected=0,
+        ),
+        dict(
+            id="corner-row-jitter",
+            query="点击右上角的关闭按钮",
+            controls=[ctrl("关闭", 40, 30), ctrl("关闭", 400, 31)],
+            expected=1,
+        ),
+        dict(
+            id="corner-row-jitter-reversed",
+            query="点击右上角的关闭按钮",
+            controls=[ctrl("关闭", 400, 31), ctrl("关闭", 40, 30)],
+            expected=0,
+        ),
     ]
 
 
