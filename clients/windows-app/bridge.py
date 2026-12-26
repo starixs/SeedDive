@@ -779,6 +779,10 @@ def problem(message, provider="raixis"):
 
 
 REFUSAL_DETAILS = {
+    "stale_context": "操作已中断，请核对当前画面和已执行的步骤。",
+    "readonly_mode": "只读模式已拦截输入，请核对当前任务。",
+    "local_ax_guard_timeout": "本地安全核验超时，请核对当前画面。",
+    "local_ax_guard_cancelled": "本地安全核验已取消，请核对当前画面。",
     "hit": "点击位置在共享范围外，或被其他窗口遮挡。已停止，请核对目标。",
     "landing": "实际光标偏离目标，已阻止按下。请核对已执行的步骤。",
     "changed": "落点处的窗口已变化，已阻止按下。请核对已执行的步骤。",
@@ -1600,6 +1604,10 @@ class Task:
                 emit("pointer_end", ok=False)
                 reason = msg.get("reason")
                 if reason not in (
+                    "stale_context",
+                    "readonly_mode",
+                    "local_ax_guard_timeout",
+                    "local_ax_guard_cancelled",
                     "off_target_window",
                     "no_frame_mapping",
                     "stale_target",

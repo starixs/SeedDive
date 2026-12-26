@@ -1065,6 +1065,22 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
+def _confirmation_offer(item: dict, observed: dict) -> tuple[str, str] | None:
+    """Only the first request can offer a single-use confirmation."""
+    if item.get("confirm_handoff") is not True or "confirm_token" in item:
+        return None
+    # Older refusals may omit a delivery count. Asking to send again requires an explicit zero.
+    if observed.get("via") != "none" or observed.get("posted") != "0":
+        return None
+    token = observed.get("confirm_token")
+    summary = observed.get("confirm_summary")
+    if not isinstance(token, str) or not token.strip() or len(token) > 128:
+        return None
+    if not isinstance(summary, str) or not summary.strip():
+        return None
+    return token, summary
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1095,21 +1111,12 @@ class LiveStep:
     target_valid: Callable[[], bool] | None = None
     opened: tuple[str | None, str | None] | None = None
     open_cmd_id: str | None = None
+    scroll_receipt: tuple[float, int, int] | None = None
 
     def record_command(self, item, reply):
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
-        if (
-            reply
-            and reply.get("ok") is False
-            and error_code(reply.get("error")) == "local_ax_guard_confirm"
-            and isinstance(observed, dict)
-        ):
-            token = observed.get("confirm_token")
-            summary = observed.get("confirm_summary")
-            if isinstance(token, str) and token and isinstance(summary, str) and summary:
-                self.confirm_pending = (token, summary)
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
@@ -1196,6 +1203,7 @@ class WireSink(Executor):
         self.releasing = lambda: False
         self.live_action = None
         self.live_step: LiveStep | None = None
+        self._wait_after: float | None = None
         self.strategy_guard = None
         self.display_read_only = False
         self.display_request = None
@@ -1235,6 +1243,8 @@ class WireSink(Executor):
 
     async def execute(self, cmd, frame):
         result = await self._execute(cmd, frame)
+        if result.error is None and (cmd.verb in SHOW_VERBS or cmd.verb in {"wait", "move", "release"}):
+            self._wait_after = result.posted_t
         step = self.live_step
         if step is not None and not step.sent and result.error and step.error == "not_dispatched":
             step.error = error_code(result.error)
@@ -1251,10 +1261,9 @@ class WireSink(Executor):
             self.only_replies = False
         if self.display_read_only and requires_display_target(cmd):
             return ExecResult(cmd, error="read_only_display")
-        if cmd.verb in MUTATING and cmd.verb != "scroll":
-            # "again" repeats a scroll only while nothing else has gone out
-            # since: after a click, key or typed text (even one that failed)
-            # the old scroll is no longer what the user is looking at.
+        if cmd.verb in MUTATING and (cmd.verb != "scroll" or self.live_step is None):
+            # A failed input must not make "again" replay an older scroll.
+            # Live scrolls still need the previous receipt for the final check.
             s.last_scroll = None
         # Desktop drawings go straight to the local UI, before the input checks below.
         desktop = getattr(s, "desktop", None)
@@ -1708,6 +1717,8 @@ class WireSink(Executor):
                     item["confirm_handoff"] = step.confirm_handoff
                 if step.confirm_token is not None:
                     item["confirm_token"] = step.confirm_token
+            if cmd.verb == "scroll":
+                s.last_scroll = None
             step.sent = True
             step.error = "no_ack"
             if self.gate is not None:
@@ -1719,7 +1730,12 @@ class WireSink(Executor):
             and self.strategy_guard is None
             and not (step and step.after_click and s.platform == "windows")
         ):
-            raw_elapsed = (s.clock.now() - frame.t) * 1000.0
+            # Commands in a turn can share one frame. Time before a previous
+            # action or wait completed cannot count toward this delay.
+            start = frame.t
+            if self._wait_after is not None and math.isfinite(start):
+                start = max(start, self._wait_after)
+            raw_elapsed = (s.clock.now() - start) * 1000.0
             if math.isfinite(raw_elapsed) and raw_elapsed > 0.0:
                 item["elapsed_credit_ms"] = round(raw_elapsed, 1)
         s.sent_cmd_id = s.cmd_id
@@ -1793,8 +1809,11 @@ class WireSink(Executor):
         client_t = float(at) if type(at) in (int, float) and -sys.float_info.max <= at <= sys.float_info.max else None
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
+            code = error_code(error)
+            if code in FINAL_REVIEW_HINTS:
+                error = code
             if step and reply:
-                step.error = error_code(error)
+                step.error = code
                 observed_err = reply.get("observed")
                 if reply.get("ok") is False and (
                     (
@@ -1809,9 +1828,12 @@ class WireSink(Executor):
                     )
                 ):
                     step.not_executed = True
+                    if code == "local_ax_guard_confirm" and isinstance(observed_err, dict):
+                        step.confirm_pending = _confirmation_offer(item, observed_err)
             if _windows_desktop(s):
                 category = str(error).partition(":")[0]
                 known = {
+                    *FINAL_REVIEW_HINTS,
                     "off_target_window",
                     "no_frame_mapping",
                     "stale_target",
@@ -1854,7 +1876,7 @@ class WireSink(Executor):
                     reason=category if category in known else "other",
                     **({"detail": detail} if detail else {}),
                 )
-            if approved and error == "stale_target":
+            if approved and error in ("stale_target", "stale_context"):
                 return _expired_approval(s, cmd, "client")
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (s.target_app, frame.seq, typed_table)
@@ -1971,6 +1993,7 @@ class WireSink(Executor):
             step.error = ""
         if cmd.verb in MUTATING:
             acked = s.clock.now()
+            self._wait_after = acked  # include any subsequent desktop pacing in the credit
             s.acted.append((acked, cmd.verb, cmd.raw))
             s.action_times.append(
                 dict(
@@ -1995,6 +2018,8 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
+            if step:
+                step.scroll_receipt = s.last_scroll
         if native_open or (cmd.verb in MUTATING and _windows_readback(s)):
             self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
@@ -2036,6 +2061,16 @@ class WireSink(Executor):
             if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
                 return True
         return await _stale_async(cmd, frame, latest, s.clock.now())
+
+
+# A final-review veto stops the task. The code must never authorize a retry
+# or expose the client's optional explanation to the next planner call.
+FINAL_REVIEW_HINTS = {
+    "stale_context": "screen changed after interruption",
+    "readonly_mode": "read-only mode blocked input",
+    "local_ax_guard_timeout": "local safety check timed out",
+    "local_ax_guard_cancelled": "local safety check cancelled",
+}
 
 
 # Client refusals the planner can work around. Nothing was posted for any of
@@ -2569,7 +2604,7 @@ class SessionBrain(Brain):
             with self._line_receipts():
                 await super()._dispatch(cmd, timing, frame, assessment, plan)
             # Report the refusal now. Keep the next request off this frame even if reporting stalls.
-            if one_shot and timing.extra.get("error") == "stale_target" and s.fresh_after is None:
+            if one_shot and timing.extra.get("error") in ("stale_target", "stale_context") and s.fresh_after is None:
                 latest = s.ring.newest()
                 if latest is None or latest.seq <= frame.seq:
                     s.fresh_after = s.clock.now()

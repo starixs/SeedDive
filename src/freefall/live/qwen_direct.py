@@ -39,6 +39,7 @@ from ..config import (
     Config,
     split_spec,
 )
+from ..instant import REPEAT_WINDOW_S
 from ..providers.base import ProviderError
 from freefall.redact import batch_redactor, error_text, redact_provider_text
 from ..skydive.adapters.base import ModelSessionAdapter
@@ -1810,6 +1811,7 @@ class QwenDirectLiveAgent:
         self._interrupt_reason = "voice_barge_in"
         self._last_barge_was_stop = stop
         if stop:
+            self._forget_fast_scroll()
             self._checkpoint_paused = False
             self._takeover_paused = False
             self._inspect_next_turn = None
@@ -1925,6 +1927,7 @@ class QwenDirectLiveAgent:
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
         self._interrupt_reason = "memory_revoked"
+        self._forget_fast_scroll()
         self._cancel_event.set()
         self._clear_audio_input(speech_reason="cancelled", cancel_tx=True, keep_text_turns=False)
         active = self._active_turn
@@ -2124,6 +2127,7 @@ class QwenDirectLiveAgent:
         return True
 
     def cancel_tools(self) -> list[asyncio.Task]:
+        self._forget_fast_scroll()
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
         takeover_input = self._last_takeover_scope == "input"
@@ -2198,6 +2202,24 @@ class QwenDirectLiveAgent:
             with suppress(Exception):
                 await self.adapter.clear_live_audio()
 
+    def _forget_fast_scroll(self) -> None:
+        scroll, self._last_fast_lane_scroll = self._last_fast_lane_scroll, None
+        self._clear_scroll_receipt(scroll)
+
+    def _clear_scroll_receipt(self, scroll: tuple[float, int, int] | None) -> None:
+        # A concurrent input may have installed a different, equal-valued receipt.
+        if scroll is not None and scroll is getattr(self.s, "last_scroll", None):
+            self.s.last_scroll = None
+
+    def _can_repeat_scroll(self, scroll: tuple[float, int, int] | None) -> bool:
+        # WireSink makes a new tuple for each successful scroll. Even identical
+        # deltas on the same clock tick must not authorize a different command.
+        return (
+            scroll is not None
+            and scroll is getattr(self.s, "last_scroll", None)
+            and 0 <= self.s.clock.now() - scroll[0] <= REPEAT_WINDOW_S
+        )
+
     async def _try_local_fast_lane(
         self,
         text: str,
@@ -2216,13 +2238,17 @@ class QwenDirectLiveAgent:
         app_name = self.s.target_app or (
             self.s.state.get("frontmost_app") if isinstance(self.s.state.get("frontmost_app"), str) else None
         )
+        if self._last_fast_lane_scroll is not None and not self._can_repeat_scroll(self._last_fast_lane_scroll):
+            self._forget_fast_scroll()
+        scroll = self._last_fast_lane_scroll
         intent, match_ms = match_fast_lane(
             cleaned,
             mode=self.s.mode,
             capture_mode=self.s.capture_mode,
             platform=getattr(self.s, "platform", None),
             app=app_name,
-            last_scroll=self._last_fast_lane_scroll,
+            last_scroll=scroll,
+            now=self.s.clock.now() if scroll is not None else None,
             pending_ask_options=self._pending_ask_options,
             readonly=readonly,
             allow_open=self._can_open() and self._target_valid(),
@@ -2289,11 +2315,17 @@ class QwenDirectLiveAgent:
                     return False
 
         # Retire pre-streamed audio via LazyTransport ONLY after fast-lane has confirmed takeover.
-        if prestreamed_audio:
-            await self._retire_prestreamed_audio("local_fast_lane")
-
-        self._pending_ask_options.clear()
-        await self.s.label("Working")
+        self._last_fast_lane_scroll = None
+        try:
+            if prestreamed_audio:
+                await self._retire_prestreamed_audio("local_fast_lane")
+            self._pending_ask_options.clear()
+            await self.s.label("Working")
+        except (asyncio.CancelledError, Exception):
+            # Dispatch and its cleanup have not started. A subsequent planner
+            # request must not repeat the scroll that this turn superseded.
+            self._clear_scroll_receipt(scroll)
+            raise
         frame_ts = time.monotonic()
         wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
         from freefall.server.dispatch import LiveStep
@@ -2308,7 +2340,9 @@ class QwenDirectLiveAgent:
             confirm_handoff=True if self.s.direct_live_client else None,
         )
         step.target_valid = lambda: (
-            self._turn_block_reason(turn_authority) is None and (intent.kind != "open" or self._target_valid())
+            self._turn_block_reason(turn_authority) is None
+            and (intent.kind != "open" or self._target_valid())
+            and (intent.kind != "repeat" or self._can_repeat_scroll(scroll))
         )
         if self.flywheel is not None:
             step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
@@ -2325,6 +2359,7 @@ class QwenDirectLiveAgent:
             results = await self.s.live_act(planned.lines, step=step) or []
             busy_rejected = any(isinstance(r, str) and r.startswith("busy:") for r in results)
         finally:
+            self._clear_scroll_receipt(scroll)
             self.stats["commands_dispatched"] += int(step.sent)
             actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
             for cmd in began_ai_cmds:
@@ -2402,13 +2437,8 @@ class QwenDirectLiveAgent:
                 name, bundle = step.opened
                 self._opened = (name or str(planned.commands[0].args.get("text", "")), bundle)
                 self._opened_windows_fg = None
-            if intent.kind in ("scroll", "repeat") and planned.commands:
-                c0 = planned.commands[0]
-                self._last_fast_lane_scroll = (
-                    time.monotonic(),
-                    int(c0.args.get("dx", 0)),
-                    int(c0.args.get("dy", 0)),
-                )
+            if step.epoch == self._interrupt_seq and self._can_repeat_scroll(step.scroll_receipt):
+                self._last_fast_lane_scroll = step.scroll_receipt
 
         self._trace(
             "local_fast_lane",

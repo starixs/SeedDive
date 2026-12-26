@@ -276,6 +276,7 @@ _REASONS = frozenset(
     invalid_text unexpected_eof model_refusal stream_error stream_busy no_ack stale_target off_target_window bad_command
     ambiguous_app unsupported_app app_not_foreground_on_display open_failed open_needs_location
     open_not_found focus_unverified off_target_app element_disabled no_target_app input
+    stale_context readonly_mode local_ax_guard_timeout local_ax_guard_cancelled
     modifier_held no_frame_mapping strategy_frame_advanced folder_target_changed
     folder_target_mismatch selection_unverified no_frame missing_frame not_executed
     step_limit turn_limit time_limit budget blocked agent_acting acting_lock unverified stuck max_turns

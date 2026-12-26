@@ -1459,6 +1459,9 @@ impl<T: Transport> Client<T> {
                     } else {
                         "unknown"
                     };
+                    if self.sharing_stopped()? {
+                        return Ok(());
+                    }
                     return self.send(
                         ev::AX_RESULT,
                         &AxResult {
@@ -4147,6 +4150,28 @@ mod tests {
         );
         drain(&mut peer);
         (c, peer, h, s, handle)
+    }
+
+    #[test]
+    fn readonly_batch_blocks_bound_typing_and_guarded_clicks() {
+        let (mut c, mut peer, h, s, handle) = bind_at_seq1();
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        let before = h.posted.borrow().len();
+        let batch = json!({"readonly_mode":true, "cmds":[btype("t", "hi", 2, "c1"), pclick("p", 1, 2)]});
+        peer.send_text(encode(ev::COMMANDS, Some("s1"), 1.0, 101, &batch))
+            .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let events = drain(&mut peer);
+        let reply = events.iter().find(|m| m["type"] == ev::COMMAND_RESULTS).unwrap();
+        let results = reply["data"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        for item in results {
+            assert_eq!(item["ok"], false);
+            assert_eq!(item["error"], "readonly_mode");
+        }
+        assert!(handle.inserted.borrow().is_empty() && s.borrow().guarded.is_empty());
+        assert_eq!(h.posted.borrow().len(), before);
     }
 
     #[test]

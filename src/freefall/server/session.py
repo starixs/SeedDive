@@ -74,7 +74,7 @@ from freefall.ui_surface import (
     normalize_ui_tool_args,
     validate_surface_payload,
 )
-from .dispatch import MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .dispatch import FINAL_REVIEW_HINTS, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines, strategy
 from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, DisplayRequest, overview
 
@@ -279,6 +279,7 @@ def timed_out(text: str) -> bool:
 # The client may append private details to a code. Only fixed hints reach
 # the task note and the Mac's 40-character overlay.
 _COMMAND_STOP_HINTS = {
+    **FINAL_REVIEW_HINTS,
     "open_not_found": "check app or folder name",
     "off_target_app": "use the shared app",
     "off_target_window": "check the target window",
@@ -814,7 +815,7 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
-        # The current Mac app omits platform. This label is a prompt hint only, never an authority check.
+        # Older Mac clients omitted platform. This label is a prompt hint only, never an authority check.
         self.live_mac_client = data.get("client") == "StarDive.app/0.0"
         if platform == "windows" and self.owner:
             from . import windows_ui
@@ -3249,6 +3250,7 @@ class Session:
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
+        **FINAL_REVIEW_HINTS,
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
@@ -4155,6 +4157,9 @@ class Session:
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
         """
+        if step is not None:
+            # A new call can be rejected before it reaches the wire.
+            step.confirm_pending = None
         nested = self.acting and self.acting_owner is asyncio.current_task()
         with self.live_turn() as held:
             if not held:

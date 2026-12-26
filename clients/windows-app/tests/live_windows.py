@@ -53,6 +53,25 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(t.answers, ["isolated test"])
         self.assertEqual(t.refusal, "off_target_window")
 
+    def test_final_review_reasons_reach_only_fixed_notices(self):
+        for reason, hint in (
+            ("stale_context", "已中断"),
+            ("readonly_mode", "只读"),
+            ("local_ax_guard_timeout", "超时"),
+            ("local_ax_guard_cancelled", "已取消"),
+        ):
+            t = bridge.Task()
+            t.record = Mock()
+            msg = {"event": "input_refused", "reason": reason, "detail": "private detail"}
+            t.service = SimpleNamespace(stdout=[b"SDUI " + json.dumps(msg).encode()])
+            with patch.object(bridge, "emit"):
+                t.read_events()
+            self.assertEqual(t.refusal, reason)
+            self.assertIn(hint, bridge.live_problem("stopped", "", t.refusal))
+            with self.assertRaisesRegex(bridge.Failure, hint):
+                t.finish("SD terminal task_stopped\n", 1)
+            self.assertNotIn("private detail", str(t.record.call_args_list))
+
     def test_pending_dialog_does_not_block_live_or_approve_after_dismiss(self):
         task = bridge.Task()
         task.live_id = "call"

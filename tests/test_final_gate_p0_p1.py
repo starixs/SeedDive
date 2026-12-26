@@ -140,3 +140,40 @@ def test_dispatcher_populates_elapsed_credit_ms_for_wait_and_marks_zero_delivery
         asyncio.run(disp_v.execute(click_cmd, frame))
         assert step.error == expected_code
         assert step.not_executed is True
+
+
+def test_automatic_wait_credit_starts_at_the_later_of_frame_and_last_success():
+    async def run(previous):
+        frame = Frame(jpeg=b"synthetic", width=1280, height=720, t=10.0, seq=1, meta={"meta_received": True})
+        # The client's posted time is on a different clock from the session.
+        s = _FakeSession(frame, now=10.8, reply={"ok": True, "at": 9000.0})
+        s.acted, s.action_times = [], []
+        sink = WireSink(s)
+        assert not (await sink.execute(parse_line(previous), frame)).error
+        wait = parse_line("wait 500")
+        assert not (await sink.execute(wait, frame)).error
+        assert "elapsed_credit_ms" not in s.sent_batches[-1][0]
+        s.clock._now += 0.125
+        assert not (await sink.execute(wait, frame)).error
+        assert s.sent_batches[-1][0]["elapsed_credit_ms"] == 125
+        newer = Frame(jpeg=b"synthetic", width=1280, height=720, t=11.0, seq=2, meta={"meta_received": True})
+        s.ring = _FakeRing(newer)
+        s.clock._now = 11.025
+        assert not (await sink.execute(wait, newer)).error
+        assert s.sent_batches[-1][0]["elapsed_credit_ms"] == 25
+
+    for line in ("click 10 10", "move 10 10", "box 5 5 50 50", "wait 500"):
+        asyncio.run(run(line))
+
+
+def test_refused_input_does_not_consume_wait_credit():
+    async def run():
+        frame = Frame(jpeg=b"synthetic", width=1280, height=720, t=10.0, seq=1, meta={"meta_received": True})
+        s = _FakeSession(frame, now=10.425, reply={"ok": False, "error": "stale_target"})
+        sink = WireSink(s)
+        assert (await sink.execute(parse_line("press a"), frame)).error == "stale_target"
+        s._reply = {"ok": True, "at": 20.0}
+        assert not (await sink.execute(parse_line("wait 1000"), frame)).error
+        assert s.sent_batches[-1][0]["elapsed_credit_ms"] == 425
+
+    asyncio.run(run())

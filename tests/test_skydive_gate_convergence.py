@@ -481,6 +481,81 @@ def test_model_cannot_self_approve_without_pending_confirm():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "partial",
+        "no-via",
+        "no-posted",
+        "wrong-via",
+        "unsolicited",
+        "resubmitted",
+        "empty-token",
+        "blank-token",
+        "long-token",
+        "limit-token",
+        "blank-summary",
+        "missing-summary",
+        "legacy",
+    ],
+)
+def test_only_explicit_zero_delivery_can_offer_local_confirmation(case):
+    async def run():
+        holder = [None]
+
+        def reply(ws, s, item):
+            observed = {"via": "none", "posted": "0", "confirm_token": "fixture", "confirm_summary": "继续吗？"}
+            error = "local_ax_guard_confirm"
+            if case == "partial":
+                observed["posted"] = "1"
+            elif case == "wrong-via":
+                observed["via"] = "hid-events"
+            elif case == "no-via":
+                del observed["via"]
+            elif case == "no-posted":
+                del observed["posted"]
+            elif case == "empty-token":
+                observed["confirm_token"] = ""
+            elif case == "blank-token":
+                observed["confirm_token"] = "  "
+            elif case in ("long-token", "limit-token"):
+                observed["confirm_token"] = "a" * (129 if case == "long-token" else 128)
+            elif case == "blank-summary":
+                observed["confirm_summary"] = "  "
+            elif case == "missing-summary":
+                del observed["confirm_summary"]
+            elif case == "legacy":
+                observed = {"via": "none"}
+                error = "skipped:readonly_mode"
+            s.resolve(item["cmd_id"], {"ok": False, "error": error, "observed": observed})
+
+        ws = _FakeMacWS(holder, on_command=reply)
+        s = holder[0] = _make_mac_session(ws)
+        frame = _push_frame(s, 1, 640, 400, _jpeg(640, 400, (20, 20, 20)))
+        step = LiveStep(
+            frame,
+            "drive",
+            confirm_handoff=True if case not in ("unsolicited", "resubmitted") else None,
+            confirm_token="previous" if case == "resubmitted" else None,
+        )
+        try:
+            await s.live_act(["press cmd+return"], step=step)
+            assert step.not_executed == (case not in ("partial", "wrong-via", "no-via"))
+            valid_token = {"valid": "fixture", "limit-token": "a" * 128}.get(case)
+            assert step.confirm_pending == ((valid_token, "继续吗？") if valid_token else None)
+            if case == "legacy":
+                assert step.error == "readonly_mode"
+            if case == "valid":
+                await s.live_act(["press tab", "press enter"], step=step)
+                assert step.confirm_pending is None
+            assert len(ws.commands) == 1
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_live_act_populates_step_error_on_pre_send_refusal():
     """Pre-send refusals in live_act must populate step.error rather than leaving not_dispatched."""
 
