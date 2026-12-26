@@ -138,6 +138,7 @@ public final class LocalAXGuard {
         // Destructive / deletion
         "删除", "刪除", "永久删除", "永久刪除", "删掉", "刪掉", "移除",
         "清空", "抹掉", "永久清除", "格式化", "卸载", "卸載", "注销账号", "註銷帳號",
+        "清除", "重置", "解散", "作废", "作廢", "注销", "註銷",
         "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站", "🗑",
         "delete", "permanently delete", "remove", "erase", "trash", "uninstall",
         "wipe", "empty trash", "discard changes", "format disk", "format drive", "format volume",
@@ -196,6 +197,7 @@ public final class LocalAXGuard {
     private static let safeCompoundExclusions: [String: [String]] = [
         "支付": ["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
         "清空": ["清空搜索", "清空筛选", "清空过滤"],
+        "清除": ["清除搜索", "清除筛选", "清除过滤", "清除格式", "清除缓存"],
         "payment": ["payment details", "payment method", "payment methods", "payment settings", "payment history", "payment info"],
         "买入": ["买入价", "买入价格", "买入评级", "买入建议", "买入信号", "买入记录", "买入明细", "买入榜", "买入量"],
         "買入": ["買入價", "買入價格", "買入評級", "買入建議", "買入信號", "買入記錄", "買入明細", "買入榜", "買入量"],

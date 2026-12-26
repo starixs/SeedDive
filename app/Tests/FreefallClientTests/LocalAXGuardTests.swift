@@ -74,6 +74,20 @@ struct LocalAXGuardTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: tradeCancel) == nil)
     }
 
+    @Test("Chinese clear, reset and dissolve labels confirm while search clear stays safe")
+    func chineseClearResetAndDissolveKeywords() {
+        for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "解散群聊", "作废发票", "注销账户", "註銷帳號"] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
+        }
+        for name in ["清空搜索", "清除搜索", "清除筛选", "清除缓存", "打开设置"] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(name)")
+        }
+        let clearConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "要清除所有内容吗？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: clearConfirm) != nil)
+    }
+
     @Test("safe controls pass immediately without ClickPacing prompt")
     func safeControlsProceed() {
         var prompted = false
