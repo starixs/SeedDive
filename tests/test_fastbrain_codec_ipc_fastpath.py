@@ -180,6 +180,12 @@ def test_local_ws_disables_deflate(monkeypatch):
     assert listen.call_args.kwargs["compression"] is None
 
 
+def test_jpeg_padding_after_eoi_is_accepted(mac):
+    msg = packet(1) + b"\x00 \t\r\n\x00"
+    mac.media(msg)
+    assert mac.ring.newest().jpeg == msg[HEADER.size :]
+
+
 def test_invalid_jpeg_never_enters_ring(mac):
     jpeg = packet(1)[HEADER.size :]
     sof = jpeg.index(b"\xff\xc0")
@@ -187,7 +193,18 @@ def test_invalid_jpeg_never_enters_ring(mac):
     start = sos + 2 + int.from_bytes(jpeg[sos + 2 : sos + 4], "big")
     png = BytesIO()
     Image.new("RGB", (10, 10)).save(png, "PNG")
-    for bad in (png.getvalue(), b"\xff\xd8\xff\xd9", jpeg[:-2], jpeg[:-10], jpeg[:start] + jpeg[-2:]):
+    empty_scan = jpeg[:start] + jpeg[-2:]
+    for bad in (
+        png.getvalue(),
+        b"\xff\xd8\xff\xd9",
+        jpeg[:-2],
+        jpeg[:-10],
+        jpeg[:-2] + b"\x00\n",
+        jpeg + b"junk\x00",
+        empty_scan,
+        empty_scan + b"\x00\n",
+        jpeg[:start] + b"\xff\x02" * 100 + jpeg[-2:] + b"\x00",
+    ):
         with pytest.raises(OSError):
             mac.media(HEADER.pack(1, 1, 1) + bad)
     for edge in (4001, 65535):

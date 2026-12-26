@@ -181,6 +181,8 @@ class NoModel:
 
 
 def _jpeg_size(payload: bytes) -> tuple[int, int]:
+    # Padding after EOI must not count as entropy data in the empty-scan check.
+    payload = payload.rstrip(b"\x00 \t\r\n")
     if not payload.startswith(b"\xff\xd8\xff") or not payload.endswith(b"\xff\xd9"):
         raise OSError("invalid or truncated JPEG")
     stream = BytesIO(payload)
