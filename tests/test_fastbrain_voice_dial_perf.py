@@ -1,13 +1,13 @@
 """Offline regressions for the voice path from confirmed onset through reconnect."""
 
 import asyncio
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from freefall import raixis_auth as auth
 from freefall.skydive.adapters import qwen_realtime as wire
-from test_fastbrain_full_duplex_e2e import live, until, uploaded
+from test_fastbrain_full_duplex_e2e import SILENCE, live, make_lock, until, uploaded
 from test_skydive_ws_window import _Peer
 from test_skydive_hosted import MODEL
 
@@ -106,5 +106,39 @@ def test_epoch_change_before_pump_wakes(monkeypatch, caplog, clear):
                 assert dial.call_count == 1
             else:
                 assert agent.adapter._ws is None and peer.transport.abort.called
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("trailing_silence", [False, True])
+def test_short_noise_never_starts_unavailable_probe(monkeypatch, trailing_silence):
+    async def run():
+        lock = make_lock(lambda _: pytest.fail("too short for inference"))
+        async with live(monkeypatch, [], lock) as (agent, _, mic, dial):
+            duplex = agent.duplex
+            duplex.recognizer = None
+            monkeypatch.setattr(duplex, "has_bundled_speech", lambda: False)
+            transcribe = AsyncMock(return_value=None)
+            monkeypatch.setattr(duplex, "transcribe", transcribe)
+            await mic.feed(22)
+            if trailing_silence:
+                await mic.feed(30, SILENCE)
+            else:
+                agent.flush_audio()
+            await duplex.events.join()
+            assert lock.state.reason == "too_short"
+            assert not transcribe.called
+            dial.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_short_local_stop_still_precedes_too_short(monkeypatch):
+    async def run():
+        lock = make_lock(lambda _: pytest.fail("stop must stay local"))
+        async with live(monkeypatch, [], lock) as (agent, _, mic, dial):
+            await mic.say("停", n=10)
+            assert lock.state.status == "fast_stop"
+            dial.assert_not_called()
 
     asyncio.run(run())

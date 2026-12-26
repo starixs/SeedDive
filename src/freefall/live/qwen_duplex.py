@@ -635,7 +635,10 @@ class QwenDuplex:
             await self.send(c, data)
         for action in actions:
             if action.kind == "probe_asr":
-                c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
+                if self.recognizer is not None or self.has_bundled_speech():
+                    c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
+                else:
+                    self.put("probe", (c, action.utterance_id, None))
             elif action.kind == "start_speculation" and c.eou.state != EOUState.COMMITTED:
                 if c.sent and self.speaker.can_dispatch_action(*c.key):
                     self.preview(c)
@@ -688,21 +691,14 @@ class QwenDuplex:
         paused_resume_eligible = bool(
             a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
         )
+        arbitrate = c.busy or self.rebind or paused_resume_eligible
+        check_stop = self.speaker.state.status == "collecting" and 0 < c.eou.voiced_ms < 800
+        wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
         if c.probe:
-            wait_s = (
-                ARBITER_PROBE_WAIT_S
-                if (c.busy or self.rebind or paused_resume_eligible or self.speaker.state.status == "collecting")
-                else IDLE_PROBE_WAIT_S
-            )
             c.transcript = await _await_probe_bounded(c.probe, wait_s)
-        elif (
-            c.busy
-            or self.rebind
-            or self.speaker.state.status == "collecting"
-            or (paused_resume_eligible and (self.recognizer is not None or self.has_bundled_speech()))
-        ):
+        elif (arbitrate or check_stop) and (self.recognizer is not None or self.has_bundled_speech()):
             try:
-                async with asyncio.timeout(ARBITER_PROBE_WAIT_S):
+                async with asyncio.timeout(wait_s):
                     c.transcript = await self.transcribe(pcm)
             except Exception:
                 c.transcript = None
