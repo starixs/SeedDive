@@ -380,10 +380,10 @@ impl BrainManager {
     /// Return the currently running managed Brain endpoint snapshot, if still alive.
     pub fn current_endpoint(&self) -> Option<BrainEndpoint> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(running) = inner.running.as_mut() {
-            if matches!(running.child.try_wait(), Ok(None)) {
-                return Some(running.endpoint.clone());
-            }
+        if let Some(running) = inner.running.as_mut()
+            && matches!(running.child.try_wait(), Ok(None))
+        {
+            return Some(running.endpoint.clone());
         }
         None
     }
@@ -1179,7 +1179,7 @@ fn collect_redaction_secrets(keys: &BTreeMap<String, String>, owner_token: &str)
     if owner_token.len() >= 8 {
         secrets.push(owner_token.to_string());
     }
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     secrets.dedup();
     secrets
 }
@@ -1448,7 +1448,7 @@ mod tests {
         let unique = format!(
             "stardive-bm-{name}-{}-{}",
             std::process::id(),
-            generate_owner_token().unwrap()[..8].to_string()
+            &generate_owner_token().unwrap()[..8]
         );
         let dir = std::env::temp_dir().join(unique);
         let root = dir.join("app");

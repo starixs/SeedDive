@@ -107,7 +107,10 @@ struct LiveAudioBridge {
 
 impl LiveAudioBridge {
     fn send_20ms(&self, stream_id: &str, pcm: &[u8]) {
-        if stream_id != self.stream_id || !self.active.load(Ordering::Acquire) || pcm.is_empty() {
+        if stream_id != self.stream_id
+            || !self.active.load(Ordering::Acquire)
+            || pcm.len() != freefall_windows::audio::LIVE_PACKET_BYTES
+        {
             return;
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
@@ -390,10 +393,7 @@ fn run_session_worker(
     voice_enabled: Arc<AtomicBool>,
     raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
 ) {
-    let _com = match freefall_windows::win::init() {
-        Ok(guard) => Some(guard),
-        Err(_) => None,
-    };
+    let _com = freefall_windows::win::init().ok();
 
     let mut session: Option<PersistentSession> = None;
 
@@ -421,10 +421,10 @@ fn run_session_worker(
                 }
             }
             Ok(HostCmd::MemorySync { text, enabled, clear }) => {
-                if let Some(ref mut s) = session {
-                    if s.client.send_memory_set(&text, enabled, clear).is_err() {
-                        session = None;
-                    }
+                if let Some(ref mut s) = session
+                    && s.client.send_memory_set(&text, enabled, clear).is_err()
+                {
+                    session = None;
                 }
             }
             Ok(HostCmd::LiveAudio { .. })
@@ -496,12 +496,10 @@ fn run_session_worker(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Idle keepalive: drain pings or detect disconnected resident Brain cleanly.
-                if let Some(ref mut s) = session {
-                    if s.sender.is_closed() || s.sender.fatal_error().is_some() {
-                        session = None;
-                    } else if s.client.pump(Duration::ZERO).is_err() {
-                        session = None;
-                    }
+                if session.as_mut().is_some_and(|s| {
+                    s.sender.is_closed() || s.sender.fatal_error().is_some() || s.client.pump(Duration::ZERO).is_err()
+                }) {
+                    session = None;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -638,13 +636,12 @@ fn ensure_connected_session<'a>(
         // Sync initial local DPAPI memory via `memory.set` (replaces STARDIVE_CONTEXT_PIPE).
         if let Ok(paths) = BrainRuntimePaths::discover_desktop()
             && matches!(service.provider.as_str(), "raixis" | "ark")
+            && let Ok(mem) = load_dpapi_memory(&paths.service_home, &service.provider)
         {
-            if let Ok(mem) = load_dpapi_memory(&paths.service_home, &service.provider) {
-                if mem.enabled {
-                    let _ = client.send_memory_set(&mem.format_context(), Some(true), None);
-                } else {
-                    let _ = client.send_memory_set("", Some(false), None);
-                }
+            if mem.enabled {
+                let _ = client.send_memory_set(&mem.format_context(), Some(true), None);
+            } else {
+                let _ = client.send_memory_set("", Some(false), None);
             }
         }
 
@@ -974,14 +971,12 @@ fn execute_task(
     // Record completed user task into local DPAPI memory so Settings UI stays in sync.
     if let Ok(paths) = BrainRuntimePaths::discover_desktop()
         && matches!(service.provider.as_str(), "raixis" | "ark")
+        && let Ok(mut mem) = load_dpapi_memory(&paths.service_home, &service.provider)
+        && mem.record_task(&text)
     {
-        if let Ok(mut mem) = load_dpapi_memory(&paths.service_home, &service.provider) {
-            if mem.record_task(&text) {
-                let _ = save_dpapi_memory(&paths.service_home, &service.provider, &mem);
-                if let Some(ref mut s) = *slot {
-                    let _ = s.client.send_memory_set(&mem.format_context(), Some(mem.enabled), None);
-                }
-            }
+        let _ = save_dpapi_memory(&paths.service_home, &service.provider, &mem);
+        if let Some(ref mut s) = *slot {
+            let _ = s.client.send_memory_set(&mem.format_context(), Some(mem.enabled), None);
         }
     }
 
@@ -1160,26 +1155,24 @@ fn execute_live(
                             stop_now = true;
                             break;
                         }
+                    } else if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
+                        let _ = app.emit_to(
+                            "island",
+                            "live",
+                            json!({
+                                "stream": stream_id,
+                                "kind": "audio_paused",
+                                "paused": true,
+                                "error": format!("恢复收音失败：{err}")
+                            }),
+                        );
                     } else {
-                        if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
-                            let _ = app.emit_to(
-                                "island",
-                                "live",
-                                json!({
-                                    "stream": stream_id,
-                                    "kind": "audio_paused",
-                                    "paused": true,
-                                    "error": format!("恢复收音失败：{err}")
-                                }),
-                            );
-                        } else {
-                            bridge.active.store(true, Ordering::Release);
-                            let _ = app.emit_to(
-                                "island",
-                                "live",
-                                json!({"stream": stream_id, "kind": "audio_paused", "paused": false}),
-                            );
-                        }
+                        bridge.active.store(true, Ordering::Release);
+                        let _ = app.emit_to(
+                            "island",
+                            "live",
+                            json!({"stream": stream_id, "kind": "audio_paused", "paused": false}),
+                        );
                     }
                 }
                 HostCmd::LiveText { stream_id: sid, text } if sid == stream_id => {
@@ -1766,7 +1759,7 @@ fn verify_disclosure(created: &SessionCreated, service: &ResolvedService) -> Res
 // ---------------------------------------------------------------------------
 
 pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(encrypted.len()).map_err(|_| "DPAPI 数据过大".to_string())?,
         pbData: encrypted.as_ptr() as *mut u8,
     };
@@ -1774,7 +1767,7 @@ pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
     // SAFETY: valid input buffer and out-blob; Windows allocates `out_blob.pbData` freed via `LocalFree`.
     unsafe {
         CryptUnprotectData(
-            &mut in_blob,
+            &in_blob,
             None,
             None,
             None,
@@ -1791,7 +1784,7 @@ pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plain.len()).map_err(|_| "DPAPI 数据过大".to_string())?,
         pbData: plain.as_ptr() as *mut u8,
     };
@@ -1799,7 +1792,7 @@ pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     // SAFETY: valid input buffer and out-blob; Windows allocates `out_blob.pbData` freed via `LocalFree`.
     unsafe {
         CryptProtectData(
-            &mut in_blob,
+            &in_blob,
             None,
             None,
             None,
@@ -2101,11 +2094,10 @@ fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &
     let tmp = path.with_extension("tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(&items)
         && fs::write(&tmp, bytes).is_ok()
+        && fs::rename(&tmp, &path).is_err()
     {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&path);
-            let _ = fs::rename(&tmp, &path);
-        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::rename(&tmp, &path);
     }
 }
 
@@ -2163,6 +2155,38 @@ fn friendly_problem(message: &str, provider: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_uplink_rejects_muted_stale_and_partial_audio_without_advancing_sequence() {
+        use freefall_client_core::media::{self, MediaKind};
+        use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+        let (client, mut peer) = mem_pair();
+        let transport = PrioritizedWsTransport::from_transport(client, BackpressureConfig::default());
+        let (error_tx, errors) = mpsc::channel();
+        let bridge = LiveAudioBridge {
+            stream_id: "current".into(),
+            sender: transport.sender(),
+            started: Instant::now(),
+            seq: AtomicU32::new(0),
+            active: AtomicBool::new(false),
+            error_tx,
+        };
+        let pcm = [0x55; freefall_windows::audio::LIVE_PACKET_BYTES];
+        bridge.send_20ms("current", &pcm);
+        bridge.active.store(true, Ordering::Release);
+        bridge.send_20ms("previous", &pcm);
+        bridge.send_20ms("current", &pcm[..pcm.len() - 2]);
+        bridge.send_20ms("current", &pcm);
+        let Some(Incoming::Binary(frame)) = peer.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("missing audio frame");
+        };
+        let (kind, _, seq, bytes) = media::decode(&frame).unwrap();
+        assert_eq!(kind, MediaKind::AudioIn);
+        assert_eq!(seq, 1);
+        assert_eq!(bytes, pcm);
+        assert_eq!(bridge.seq.load(Ordering::Relaxed), 1);
+        assert!(errors.try_recv().is_err());
+    }
 
     #[test]
     fn official_edition_blocks_non_raixis_providers_and_oss_allows_custom_models() {

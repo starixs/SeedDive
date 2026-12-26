@@ -12,14 +12,13 @@ use freefall_windows::win::overlay as native_overlay;
 
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
     io::{BufRead, BufReader, Write},
     os::windows::io::AsRawHandle,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
@@ -45,7 +44,7 @@ impl ActiveChild {
     }
 
     /// Last-resort kill used only when `Running.0` is stuck behind a full 4 KB pipe
-    /// on a hung child during `stop()`, breaking the pipe so the audio writer unblocks.
+    /// on a hung child during `stop()`, breaking the pipe so the control writer unblocks.
     fn terminate_if_running(&self) {
         let pid = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(pid) = pid else { return };
@@ -88,8 +87,7 @@ impl ChildJob {
         unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             if SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -125,129 +123,6 @@ impl Drop for ChildJob {
 }
 
 struct ChildJobState(Option<ChildJob>);
-
-/// Bounded audio PCM forwarding queue decoupled from `Running.0` so WASAPI's
-/// `on_packet` callback never blocks on a 4 KB stdin pipe or deadlocks `stop()`.
-const AUDIO_QUEUE_CAP: usize = 12;
-
-#[derive(Default)]
-struct AudioQueue {
-    frames: VecDeque<(u64, String)>,
-    dropped: u64,
-    generation: u64,
-    closed: bool,
-}
-
-impl AudioQueue {
-    fn push(&mut self, line: String) {
-        if self.closed {
-            return;
-        }
-        while self.frames.len() >= AUDIO_QUEUE_CAP {
-            self.frames.pop_front();
-            self.dropped = self.dropped.saturating_add(1);
-        }
-        let gen_id = self.generation;
-        self.frames.push_back((gen_id, line));
-    }
-
-    fn clear_and_take_dropped(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.frames.clear();
-        std::mem::replace(&mut self.dropped, 0)
-    }
-}
-
-struct AudioPipeForwarder {
-    queue: Arc<(Mutex<AudioQueue>, Condvar)>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl Default for AudioPipeForwarder {
-    fn default() -> Self {
-        Self {
-            queue: Arc::new((Mutex::new(AudioQueue::default()), Condvar::new())),
-            worker: Mutex::new(None),
-        }
-    }
-}
-
-impl AudioPipeForwarder {
-    fn ensure_worker(&self, app: &AppHandle) {
-        let mut w = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if w.is_some() {
-            return;
-        }
-        let queue = Arc::clone(&self.queue);
-        let app = app.clone();
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("stardive-audio-pipe-writer".into())
-            .spawn(move || {
-                let (lock, cv) = &*queue;
-                loop {
-                    let item = {
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.frames.is_empty() && !q.closed {
-                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if q.closed {
-                            return;
-                        }
-                        q.frames.pop_front().map(|(gen_id, line)| (gen_id, q.generation, line))
-                    };
-                    let Some((frame_gen, cur_gen, line)) = item else {
-                        continue;
-                    };
-                    if frame_gen != cur_gen || !app.state::<NativeMicGate>().open.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    write_line_to_running(&app, &line, true);
-                }
-            })
-        {
-            *w = Some(handle);
-        }
-    }
-
-    /// Non-blocking enqueue from `on_packet` (drops oldest frame when full).
-    fn enqueue(&self, app: &AppHandle, line: String) {
-        self.ensure_worker(app);
-        let (lock, cv) = &*self.queue;
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(line);
-        cv.notify_one();
-    }
-
-    /// Discard queued PCM frames immediately and log any drops.
-    fn clear(&self) {
-        let (lock, cv) = &*self.queue;
-        let dropped = {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let d = q.clear_and_take_dropped();
-            cv.notify_all();
-            d
-        };
-        if dropped > 0 {
-            log_bridge_note("WARNING", "audio_pipe_dropped", None, None, Some(dropped as i64));
-        }
-    }
-
-    fn shutdown(&self) {
-        let (lock, cv) = &*self.queue;
-        {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            q.closed = true;
-            q.frames.clear();
-            cv.notify_all();
-        }
-    }
-}
-
-impl Drop for AudioPipeForwarder {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
 
 /// RAII guard ensuring `Running.0` and `ActiveChild` are always cleared even if
 /// `execute()` returns early or unwinds via panic.
@@ -417,11 +292,7 @@ fn sanitize_log_token(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         .take(40)
         .collect();
-    if cleaned.is_empty() {
-        "unknown".into()
-    } else {
-        cleaned
-    }
+    if cleaned.is_empty() { "unknown".into() } else { cleaned }
 }
 
 fn append_bridge_log_line(line: &str) {
@@ -459,33 +330,18 @@ fn log_bridge_note(level: &str, stage: &str, op: Option<&str>, os_err: Option<i3
 }
 
 pub(crate) fn log_bridge_error(stage: &str, op: Option<&str>, os_err: Option<i32>, exit_code: Option<i32>) {
-    log_bridge_note(
-        "ERROR",
-        stage,
-        op,
-        os_err,
-        exit_code.map(i64::from),
-    );
-}
-
-fn write_line_to_running(app: &AppHandle, line: &str, is_audio: bool) {
-    let running = app.state::<Running>();
-    let mut lock = running.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pipe) = lock.as_mut() {
-        if let Err(err) = writeln!(pipe, "{line}").and_then(|()| pipe.flush()) {
-            log_bridge_note(
-                "WARNING",
-                if is_audio { "audio_pipe_write" } else { "control_pipe_write" },
-                None,
-                err.raw_os_error(),
-                None,
-            );
-        }
-    }
+    log_bridge_note("ERROR", stage, op, os_err, exit_code.map(i64::from));
 }
 
 fn notify(app: &AppHandle, msg: Value) {
-    write_line_to_running(app, &msg.to_string(), false);
+    let line = msg.to_string();
+    let running = app.state::<Running>();
+    let mut lock = running.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pipe) = lock.as_mut()
+        && let Err(err) = writeln!(pipe, "{line}").and_then(|()| pipe.flush())
+    {
+        log_bridge_note("WARNING", "control_pipe_write", None, err.raw_os_error(), None);
+    }
 }
 
 fn notify_stop(app: &AppHandle) {
@@ -495,10 +351,10 @@ fn notify_stop(app: &AppHandle) {
     loop {
         match running.0.try_lock() {
             Ok(mut lock) => {
-                if let Some(pipe) = lock.as_mut() {
-                    if let Err(err) = writeln!(pipe, "{payload}").and_then(|()| pipe.flush()) {
-                        log_bridge_note("WARNING", "stop_pipe_write", None, err.raw_os_error(), None);
-                    }
+                if let Some(pipe) = lock.as_mut()
+                    && let Err(err) = writeln!(pipe, "{payload}").and_then(|()| pipe.flush())
+                {
+                    log_bridge_note("WARNING", "stop_pipe_write", None, err.raw_os_error(), None);
                 }
                 return;
             }
@@ -511,7 +367,7 @@ fn notify_stop(app: &AppHandle) {
             }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
-                    // The audio writer thread is blocked on a full 4 KB pipe to a hung child.
+                    // The control writer is blocked on a full 4 KB pipe to a hung child.
                     // Terminate the child so the pipe breaks immediately without freezing the UI thread.
                     log_bridge_note("WARNING", "stop_pipe_stalled_kill", None, None, None);
                     app.state::<ActiveChild>().terminate_if_running();
@@ -524,12 +380,8 @@ fn notify_stop(app: &AppHandle) {
 }
 
 fn stop(app: &AppHandle) {
-    // Stop order breaks any UI <-> capture-thread pipe deadlock:
-    // 1) close mic gate and clear/wake the bounded audio forwarder first;
-    // 2) join WASAPI capture & loopback threads (on_packet never blocks on Running.0);
-    // 3) stop resident WS session and deliver {"stop": true} (with stalled-pipe fallback kill if bridge froze).
+    // Gate new samples before joining the capture threads and stopping the WS session.
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
-    app.state::<AudioPipeForwarder>().clear();
     app.state::<native_audio::NativeAudioService>().stop(None);
     app.state::<session_host::SessionHost>().stop_active();
     notify_stop(app);
@@ -578,7 +430,6 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             stop(&app);
             app.state::<session_host::SessionHost>().shutdown();
             app.state::<brain_manager::BrainManager>().shutdown();
-            app.state::<AudioPipeForwarder>().shutdown();
             app.exit(0);
         }
         _ => return Err("未知命令".into()),
@@ -746,10 +597,10 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     // An automatic account lookup must not occupy the island's task/stop pipe.
     let memory_op = matches!(op, "memory" | "notes");
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
-    let job = !read_memory
-        && !(key_op && op.ends_with("_status"))
-        && !(op == "voice_profile" && req["action"] == "status")
-        && !matches!(
+    let job = !(read_memory
+        || (key_op && op.ends_with("_status"))
+        || (op == "voice_profile" && req["action"] == "status")
+        || matches!(
             op,
             "screens"
                 | "apps"
@@ -761,7 +612,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 | "history"
                 | "diagnostic_report"
                 | "feedback_qr"
-        );
+        ));
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let use_boot = !matches!(
@@ -936,28 +787,20 @@ fn voice_played(app: AppHandle, window: WebviewWindow, stream: String) {
 
 #[tauri::command]
 async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: String) -> Result<(), String> {
-    if window.label() != "island"
-        || stream.len() != 36
-        || pcm.len() != 2732
-        || !pcm.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-    {
+    if window.label() != "island" || stream.len() != 36 {
         return Err("实时音频格式不符".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Some(raw) = decode_base64_pcm(&pcm) {
-            for chunk in raw.chunks(freefall_windows::audio::LIVE_PACKET_BYTES) {
-                if chunk.len() == freefall_windows::audio::LIVE_PACKET_BYTES {
-                    app.state::<session_host::SessionHost>()
-                        .push_live_pcm20ms(&stream, chunk);
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| "实时音频传输失败".to_string())
+    let raw = decode_base64_pcm(&pcm).ok_or("实时音频格式不符")?;
+    app.state::<session_host::SessionHost>()
+        .push_live_pcm20ms(&stream, &raw);
+    Ok(())
 }
 
 fn decode_base64_pcm(input: &str) -> Option<Vec<u8>> {
+    // A single 960-byte frame encodes without padding.
+    if input.len() != freefall_windows::audio::LIVE_PACKET_BYTES / 3 * 4 || input.contains('=') {
+        return None;
+    }
     let val = |b: u8| -> Option<u32> {
         match b {
             b'A'..=b'Z' => Some((b - b'A') as u32),
@@ -1051,7 +894,6 @@ async fn native_mic_start(
     tauri::async_runtime::spawn_blocking(move || {
         let gate_state = app.state::<NativeMicGate>();
         gate_state.open.store(false, Ordering::Release);
-        app.state::<AudioPipeForwarder>().clear();
         if let Ok(mut s) = gate_state.stream.lock() {
             *s = Some(stream.clone());
         }
@@ -1123,9 +965,6 @@ fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: 
     let gate = app.state::<NativeMicGate>();
     if gate.stream.lock().ok().and_then(|s| s.clone()).as_deref() == Some(stream.as_str()) {
         gate.open.store(open, Ordering::Release);
-        if !open {
-            app.state::<AudioPipeForwarder>().clear();
-        }
     }
 }
 
@@ -1146,7 +985,6 @@ async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<S
             if let Ok(mut s) = gate.stream.lock() {
                 *s = None;
             }
-            app.state::<AudioPipeForwarder>().clear();
         }
         app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
     })
@@ -1355,7 +1193,6 @@ fn main() {
         .manage(Running::default())
         .manage(ActiveChild::default())
         .manage(ChildJobState(ChildJob::create()))
-        .manage(AudioPipeForwarder::default())
         .manage(brain_manager::BrainManager::for_desktop(official_build()))
         .manage(OverlayVisibility::default())
         .manage(overlay_service.clone())
@@ -1520,20 +1357,16 @@ mod shell_tests {
     use super::*;
 
     #[test]
-    fn audio_queue_bounds_frames_drops_oldest_and_resets_generation() {
-        let mut q = AudioQueue::default();
-        for i in 0..(AUDIO_QUEUE_CAP + 5) {
-            q.push(format!("frame-{i}"));
-        }
-        assert_eq!(q.frames.len(), AUDIO_QUEUE_CAP);
-        assert_eq!(q.dropped, 5);
-        assert_eq!(q.frames.front().unwrap().1, "frame-5");
-        assert_eq!(q.frames.back().unwrap().1, format!("frame-{}", AUDIO_QUEUE_CAP + 4));
-        let prev_gen = q.generation;
-        assert_eq!(q.clear_and_take_dropped(), 5);
-        assert_eq!(q.frames.len(), 0);
-        assert_eq!(q.dropped, 0);
-        assert_eq!(q.generation, prev_gen + 1);
+    fn webview_pcm_accepts_only_one_complete_live_frame() {
+        let packet = "A".repeat(1280);
+        assert_eq!(
+            decode_base64_pcm(&packet).unwrap(),
+            vec![0; freefall_windows::audio::LIVE_PACKET_BYTES]
+        );
+        assert!(decode_base64_pcm(&"A".repeat(2732)).is_none());
+        assert!(decode_base64_pcm(&packet[..1276]).is_none());
+        assert!(decode_base64_pcm(&format!("{}=", &packet[..1279])).is_none());
+        assert!(decode_base64_pcm(&format!("!{}", &packet[1..])).is_none());
     }
 
     #[test]
@@ -1556,7 +1389,10 @@ mod shell_tests {
             }
         });
         assert_eq!(fallback.unwrap(), "fallback");
-        assert_eq!(seen, vec![CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW]);
+        assert_eq!(
+            seen,
+            vec![CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW]
+        );
 
         let mut seen = Vec::new();
         let other_err = spawn_breakaway_with(0, |flags| -> std::io::Result<()> {

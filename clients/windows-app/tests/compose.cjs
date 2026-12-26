@@ -281,7 +281,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
-    const openedMics=[];
+    const openedMics=[], pcmFrames=[];
+    let capture;
     vm.runInNewContext(src,{
       crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
       window:{__TAURI__:{
@@ -291,6 +292,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
           if(name==="island_focus")return Promise.resolve();
           if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(false);}};
           if(name==="live_text"){liveTexts.push(payload);return Promise.resolve();}
+          if(name==="live_pcm"){pcmFrames.push(Buffer.from(payload.pcm,"base64"));return Promise.resolve();}
           if(name==="live_audio"){liveAudio.push(payload);return Promise.resolve();}
           if(name==="panel"){panelCalls.push(payload);return Promise.resolve();}
           if(name==="request"){tasks.push(payload.req);return nextReply(payload.req);}
@@ -304,7 +306,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
         constructor(){this.state="running";this.destination={};}
         async resume(){}
         close(){this.state="closed";}
-        createScriptProcessor(){return {connect(){},disconnect(){}};}
+        createScriptProcessor(){capture={connect(){},disconnect(){}};return capture;}
         createMediaStreamSource(){return {connect(){return {connect(){}};}};}
         createBiquadFilter(){return {frequency:{},Q:{},connect(){}};}
       },
@@ -336,6 +338,21 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await new Promise(resolve=>setImmediate(resolve));
     const liveStream=tasks.at(-1).stream;
     events.live({payload:{stream:liveStream,kind:"state",on:true}});
+    // Fifteen 1,024-sample callbacks contain exactly 32 packets of 480 samples.
+    const feed=async samples=>{
+      capture.onaudioprocess({inputBuffer:{getChannelData:()=>samples}});
+      await new Promise(resolve=>setImmediate(resolve));
+    };
+    const expected=Buffer.alloc(15*1024*2);
+    for(let block=0;block<15;block++){
+      const samples=Float32Array.from({length:1024},(_,i)=>(block*1024+i-8192)/32768);
+      samples.forEach((v,i)=>expected.writeInt16LE(v*32768,(block*1024+i)*2));
+      await feed(samples);
+    }
+    assert.equal(pcmFrames.length,32,"20 ms packets must carry every sample");
+    assert.ok(pcmFrames.every(frame=>frame.length===960));
+    assert.deepEqual(Buffer.concat(pcmFrames),expected);
+    await feed(new Float32Array(1024).fill(.25)); // leaves 64 samples in the current capture
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"要删哪个窗口的草稿？",question:true,options:["微信","浏览器"]}});
     events.live({payload:{stream:liveStream,kind:"turn",state:"asked"}});
     assert.equal(ids.choices.hidden,false,"turn.asked must preserve visible choices");
@@ -368,6 +385,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     // Unmuting re-acquires microphone and sends live_audio active=true.
     await ids.mic.onclick({isTrusted:true});
     assert.equal(openedMics.length,2,"unmuting opens fresh mic track");
+    const beforeResume=pcmFrames.length;
+    await feed(new Float32Array(1024));
+    assert.equal(pcmFrames.length,beforeResume+2);
+    assert.deepEqual(pcmFrames[beforeResume],Buffer.alloc(960),"no old samples after mute");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream:liveStream,active:false},{stream:liveStream,active:true}]));
     // Backend audio_paused(paused: true, error) stops hardware mic track and shows error without cancelling live.
     events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,error:"恢复收音失败，当前任务继续执行。"}});

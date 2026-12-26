@@ -1953,19 +1953,27 @@ function island(){
       mic=stream;
       signal=watchCapture(mic,()=>connected&&!muted);
       mic.getAudioTracks()[0].onended=()=>{if(current()&&!muted)panel("stop");};
+      // Keep incomplete 20 ms frames only for this capture, never across mute or device changes.
+      const frame=new Int16Array(480);
+      let filled=0;
       processor=ctx.createScriptProcessor(1024,1,1);
+      const capture=processor;
       processor.onaudioprocess=e=>{
-        if(!current()||!connected||muted)return;
-        if(queued>=8){connected=false;panel("stop");return;}
+        if(!current()||!connected||muted||processor!==capture)return;
         const samples=e.inputBuffer.getChannelData(0);
         let energy=0;
         for(let i=0;i<samples.length;i++)energy+=samples[i]*samples[i];
         if(samples.length&&Math.sqrt(energy/samples.length)>=0.015)scheduleIdlePause(true);
-        const bytes=new Uint8Array(Int16Array.from(samples,
-          v=>Math.max(-32768,Math.min(32767,Math.round(v*32768)))).buffer);
-        const pcm=btoa(String.fromCharCode(...bytes));queued++;
-        tail=tail.then(()=>current()&&connected&&!muted?invoke("live_pcm",{stream:id,pcm}):null)
-          .catch(()=>{if(current()&&!muted)panel("stop");}).finally(()=>queued--);
+        for(const sample of samples){
+          frame[filled++]=Math.max(-32768,Math.min(32767,Math.round(sample*32768)));
+          if(filled<frame.length)continue;
+          filled=0;
+          if(queued>=8){connected=false;panel("stop");return;}
+          const pcm=btoa(String.fromCharCode(...new Uint8Array(frame.buffer)));
+          queued++;
+          tail=tail.then(()=>current()&&connected&&!muted&&processor===capture?invoke("live_pcm",{stream:id,pcm}):null)
+            .catch(()=>{if(current()&&!muted&&processor===capture)panel("stop");}).finally(()=>queued--);
+        }
       };
       const inputNode=ctx.createMediaStreamSource(mic);
       {
