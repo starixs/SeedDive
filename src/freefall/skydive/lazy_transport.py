@@ -241,10 +241,17 @@ class LazyTransport:
         if self._last == key and self._turn is None:
             await self._adapter.disconnect_idle()
 
+    def mark_cancelled(self, epoch: int, *, clear_audio: bool = False) -> None:
+        """Publish cancellation on the owner loop before its authority or epoch changes."""
+        self._cancelled = max(epoch, self._cancelled)
+        t = self._turn
+        if t and t.key[0] <= epoch:
+            t.preserve_socket = clear_audio and not t.committing
+
     async def clear_uncommitted_audio(self, epoch: int):
         """Discard uncommitted pre-streamed audio on `epoch` while keeping the warm WS open."""
+        self.mark_cancelled(epoch, clear_audio=True)
         async with self._lock:
-            self._cancelled = max(epoch, self._cancelled)
             t = self._turn
             if not t or t.key[0] > epoch:
                 return
@@ -255,14 +262,15 @@ class LazyTransport:
                 await asyncio.gather(t.task, return_exceptions=True)
                 return
             self._turn = None
-            t.preserve_socket = True
             t.task.cancel("clear_audio")
             await asyncio.gather(t.task, return_exceptions=True)
-            await self._adapter.clear_live_audio()
+            if t.ws is not None and self._adapter._ws is t.ws:
+                await self._adapter.clear_live_audio()
+                self._idle = asyncio.create_task(self._expire(t.key))
 
     async def cancel(self, epoch: int, reason: str):
+        self.mark_cancelled(epoch)
         async with self._lock:
-            self._cancelled = max(epoch, self._cancelled)
             t = self._turn
             if not t or t.key[0] > epoch:
                 return

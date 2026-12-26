@@ -350,6 +350,7 @@ class QwenDuplex:
     async def clear_active_audio(self):
         """Clear pre-streamed uncommitted audio on the active turn without tearing down the warm WS."""
         epoch = self.wire_epoch
+        self.transport.mark_cancelled(epoch, clear_audio=True)
         self.wire_epoch += 1
         c = self.active
         self.owner = None
@@ -364,6 +365,7 @@ class QwenDuplex:
     def retire(self, reason, *, preserve_goal: bool = True):
         _log.info("duplex_retire reason=%s epoch=%s wire_epoch=%s", reason, self.epoch, self.wire_epoch)
         epoch = self.wire_epoch
+        self.transport.mark_cancelled(epoch)
         self.wire_epoch += 1
         owner, self.owner = self.owner, None
         self.agent.context.previewing = False

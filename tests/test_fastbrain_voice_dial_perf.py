@@ -7,6 +7,8 @@ import pytest
 
 from freefall import raixis_auth as auth
 from freefall.skydive.adapters import qwen_realtime as wire
+from test_fastbrain_full_duplex_e2e import live, until, uploaded
+from test_skydive_ws_window import _Peer
 from test_skydive_hosted import MODEL
 
 pytest_plugins = ["test_hosted_dial"]
@@ -69,5 +71,40 @@ def test_account_cache_scope_and_expiry(dial, monkeypatch):
             await reconnect()
         assert fetch.call_count == 2
         await dial.adapter.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_epoch_change_before_pump_wakes(monkeypatch, caplog, clear):
+    async def run():
+        peer = _Peer()
+        async with live(monkeypatch, [peer]) as (agent, _, mic, dial):
+            await mic.feed(5)
+            await until(lambda: uploaded(peer))
+            duplex = agent.duplex
+            transport = duplex.transport
+            turn = transport._turn
+            duplex.active = duplex.current
+            # Wake the pump only after the epoch changes, while async cleanup is waiting for the lock.
+            if clear:
+                cleanup = asyncio.create_task(duplex.clear_active_audio())
+            await duplex.send(duplex.active, b"xx")
+            async with transport._lock:
+                if not clear:
+                    cleanup = duplex.retire("takeover")
+                await asyncio.gather(turn.task, return_exceptions=True)
+            await cleanup
+            assert "lazy_transport_pump_failed" not in caplog.text
+            assert turn.task.cancelled()
+            assert not uploaded(peer).endswith(b"xx")
+            if clear:
+                assert agent.adapter._ws is peer and not peer.transport.abort.called
+                assert peer.sent[-1]["type"] == "input_audio_buffer.clear"
+                await duplex.send(duplex.active, b"yy")
+                await until(lambda: uploaded(peer).endswith(b"yy"))
+                assert dial.call_count == 1
+            else:
+                assert agent.adapter._ws is None and peer.transport.abort.called
 
     asyncio.run(run())
