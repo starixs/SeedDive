@@ -38,7 +38,7 @@ class Speech:
     key: tuple[int, str]
     onset: float
     busy: bool
-    interrupted_on_open: bool = False
+    interrupted_early: bool = False
     blocked: str | None = None
     eou: EOUController = field(default_factory=EOUController)
     released: tuple = ()
@@ -100,6 +100,8 @@ class ObserverLane:
 
 IDLE_PROBE_WAIT_S = 0.12
 ARBITER_PROBE_WAIT_S = 0.6
+# The 100 ms onset plus this delay samples two seconds of speech.
+_ONSET_HOLD_S = 1.9
 
 
 async def _await_probe_bounded(task, timeout_s: float):
@@ -160,7 +162,7 @@ class QwenDuplex:
         self.worker = None
         self.draining = None
         self.cleanup = set()
-        self.holds = set()
+        self.holds: dict[int, asyncio.Task] = {}
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
 
     def report_dial_failure(self, exc):
@@ -273,8 +275,7 @@ class QwenDuplex:
                 busy = a._busy or not a._queue.empty() or not self.events.empty() or self.current is not None
                 speech = Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy)
                 if busy:
-                    self.holds.add(event.utterance_id)
-                    a._speech_ready.clear()
+                    self._hold(speech)
                     if (
                         self.speaker.state.status == "disabled"
                         and self.recognizer is None
@@ -283,7 +284,7 @@ class QwenDuplex:
                     ):
                         # No local verdict can arrive. Keep recording for upstream
                         # verification, but stop the old input at confirmed onset.
-                        speech.interrupted_on_open = True
+                        speech.interrupted_early = True
                         a._interrupt_for_voice()
                 if self.audio_eval:
                     speech.metrics = self.gate.last_utterance_metrics()
@@ -341,9 +342,66 @@ class QwenDuplex:
             self.gate.close_utterance()
             self.put("flush", ("flush", self.gate.last_utterance_metrics() if self.audio_eval else {}))
 
+    def _hold(self, c):
+        uid = int(c.key[1])
+        if c.busy and uid not in self.holds:
+            self.agent._speech_ready.clear()
+            self.holds[uid] = asyncio.create_task(self._bound_hold(c))
+
+    def _decide(self, c, text):
+        a = self.agent
+        return self.arbiter.decide(
+            text,
+            is_busy=c.busy,
+            has_active_goal=a._has_resumable_goal(),
+            pending_ask_options=a._pending_ask_options,
+            epoch=self.epoch,
+            speech_ts=c.onset,
+            frame_ts=self.frame_ts(),
+        )
+
+    async def _bound_hold(self, c):
+        a = self.agent
+
+        def can_interrupt():
+            return (
+                (a._busy or a._has_queued_task())
+                and self.speaker.can_dispatch_action(*c.key)
+                and not a._authority_block_reason(c.authority)
+            )
+
+        await asyncio.sleep(_ONSET_HOLD_S)
+        if self.current is not c or c.interrupted_early or not can_interrupt():
+            self.release(c)
+            return
+        if c.eou.state == EOUState.COMMITTED:
+            # finish() already owns the bounded final transcription.
+            return
+
+        # Classify the prefix locally without committing, uploading or cutting
+        # the utterance. Only the final verdict may enqueue a new instruction.
+        probe = c.probe or asyncio.create_task(self.transcribe(bytes(c.eou.pcm_buf)))
+        try:
+            done, _ = await asyncio.wait([probe], timeout=ARBITER_PROBE_WAIT_S)
+            text = probe.result() if done and not probe.cancelled() else None
+        finally:
+            if probe is not c.probe:
+                probe.cancel()
+        if self.current is not c or c.eou.state == EOUState.COMMITTED:
+            return
+        if can_interrupt():
+            decision = self._decide(c, text or "")
+            if text is None or decision.cancel_inflight_step:
+                c.interrupted_early = True
+                self.keep_live_connection = a._busy and decision.force_steering and decision.keep_live_connection
+                a._interrupt_for_voice(stop=decision.clear_mailbox)
+        self.release(c)
+
     def release(self, c):
         if c:
-            self.holds.discard(int(c.key[1]))
+            timer = self.holds.pop(int(c.key[1]), None)
+            if timer and timer is not asyncio.current_task():
+                timer.cancel()
         if not self.holds:
             self.agent._speech_ready.set()
 
@@ -405,6 +463,8 @@ class QwenDuplex:
             c.probe.cancel()
         if c and c is self.owner:
             self.retire(reason, preserve_goal=preserve_goal)
+        for timer in self.holds.values():
+            timer.cancel()
         self.holds.clear()
         self.release(None)
 
@@ -436,7 +496,7 @@ class QwenDuplex:
             kind, value = queue.get_nowait()
             try:
                 if kind == "begin":
-                    if value.interrupted_on_open:
+                    if value.interrupted_early:
                         # A prior segment can have queued its turn since feed().
                         self.agent._discard_queued_turns("superseded")
                     self.current = value
@@ -606,10 +666,17 @@ class QwenDuplex:
         prefix = event.pcm16[:-3200]
         if prefix:
             await self.speaker.feed_16k(*c.key, prefix, voiced=False)
+        previous = self.speaker.state
         result = await self.speaker.feed_16k(*c.key, event.pcm16[-3200:], voiced=voiced)
         if result == "cancel_to_closed":
             await self.discard(c, "speaker_rejected")
             return
+        if self.speaker.state.reason == "borderline_deferred" and not previous.reason:
+            # The lock will retry at the endpoint. This candidate has no
+            # authority over the independently verified task in the meantime.
+            self.release(c)
+        elif result == "verified" and not previous.verified:
+            self._hold(c)
         # Stop speculative work, but keep the utterance intact until endpointing.
         if reason := c.blocked or a._authority_block_reason(c.authority):
             c.blocked = reason
@@ -633,6 +700,8 @@ class QwenDuplex:
             await self.send(c, data)
         for action in actions:
             if action.kind == "probe_asr":
+                if self.speaker.can_dispatch_action(*c.key):
+                    self._hold(c)
                 c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
             elif action.kind == "start_speculation" and c.eou.state != EOUState.COMMITTED:
                 if c.sent and self.speaker.can_dispatch_action(*c.key):
@@ -677,6 +746,7 @@ class QwenDuplex:
 
     async def finish(self, c):
         a = self.agent
+        self._hold(c)
         if self.gate.utterance_id == int(c.key[1]):
             self.gate.close_utterance()
         if c.eou.state != EOUState.COMMITTED:
@@ -722,26 +792,19 @@ class QwenDuplex:
                 return
             if reason := a._authority_block_reason(c.authority) or c.blocked:
                 await self.discard(c, reason)
-                if (not c.busy or c.interrupted_on_open) and reason != "cancelled":
+                if (not c.busy or c.interrupted_early) and reason != "cancelled":
                     await a._reject_blocked(reason)
                 return
         self._evaluate(c, "finished", c.close_reason)
-        decision = self.arbiter.decide(
-            text,
-            is_busy=c.busy,
-            has_active_goal=a._has_resumable_goal(),
-            pending_ask_options=a._pending_ask_options,
-            epoch=self.epoch,
-            speech_ts=c.onset,
-            frame_ts=self.frame_ts(),
-        )
+        decision = self._decide(c, text)
         if fast or decision.clear_mailbox:
             had_pending_confirm = a._pending_confirm is not None
             a._skip_speech(c.replay_id, "cancelled")
             self.current = None
             self.epoch += 1
             self.mailbox.clear_stale(self.epoch)
-            a._interrupt_for_voice(stop=True)
+            if not (c.interrupted_early and a._last_barge_was_stop):
+                a._interrupt_for_voice(stop=True)
             if had_pending_confirm:
                 await a._emit_reply("已取消该操作。", text_input=False)
             await a.s.label("Listening")
@@ -767,7 +830,7 @@ class QwenDuplex:
             # Unknown speech needs upstream ASR. Cancel before releasing the
             # dispatch hold, but only after the speaker and scope checks above.
             c.steering = decision.force_steering or resume or resume_paused
-            if not c.interrupted_on_open and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
+            if not c.interrupted_early and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
                 self.keep_live_connection = c.steering and decision.keep_live_connection
                 a._interrupt_for_voice()
             if decision.enqueue_mailbox:
@@ -865,15 +928,13 @@ class QwenDuplex:
         uid = int(c.key[1]) if c else 0
         if pcm and not (c and c.sent):
             await self.transport.send(epoch, uid, 0, pcm)
-        queue = asyncio.Queue()
-        consumed = asyncio.Event()
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
 
-        async def deliver(delta):
-            # Do not read past a command until its authority has been checked.
-            if self.draining is not task:
-                consumed.clear()
+        def deliver(delta):
+            # LazyTransport checks authority on receipt. The execution lane
+            # checks again at dispatch, independently of the socket reader.
+            if self.draining is not task and not a._cancel_event.is_set():
                 queue.put_nowait(delta)
-                await consumed.wait()
 
         async def generate():
             try:
@@ -892,26 +953,28 @@ class QwenDuplex:
         task = asyncio.create_task(generate())
         try:
             while (delta := await queue.get()) is not None:
+                if a._cancel_event.is_set() or epoch != self.wire_epoch:
+                    return
+                if task.done() and (task.cancelled() or task.exception() is not None):
+                    break
                 yield delta
-                consumed.set()
             await task
         except PermissionError:
             # Let the caller report the precise scope change after the handshake.
             if not a._turn_block_reason(authority):
                 raise
         finally:
-            if not task.done():
-                if self.keep_live_connection and a._cancel_event.is_set():
-                    # A partial response cannot be reused. Discard its tail before
-                    # submitting the correction on the same socket.
-                    self.draining = task
-                    consumed.set()
-                else:
-                    # Release the producer before cancellable client I/O.
-                    cleanup = self.retire("interrupted")
-                    consumed.set()
-                    await asyncio.shield(asyncio.gather(cleanup, task, return_exceptions=True))
-                    if a._interrupt_reason == "voice_barge_in" and a._cancel_event.is_set() and not a._closed:
-                        await a.s.label("Listening")
+            if task.done():
+                # The consumer may have been cancelled with unread deltas.
+                if not task.cancelled():
+                    task.exception()
+            elif self.keep_live_connection and a._cancel_event.is_set():
+                # Discard the old tail before submitting a correction on this socket.
+                self.draining = task
+            else:
+                cleanup = self.retire("interrupted")
+                await asyncio.shield(asyncio.gather(cleanup, task, return_exceptions=True))
+                if a._interrupt_reason == "voice_barge_in" and a._cancel_event.is_set() and not a._closed:
+                    await a.s.label("Listening")
             if self.wire_epoch == epoch:
                 self.owner = None

@@ -1,0 +1,235 @@
+"""Exercise speech holds at the desktop boundary with an offline realtime peer."""
+
+import asyncio
+import json
+import threading
+
+import pytest
+
+pytest.importorskip("numpy")
+
+from test_fastbrain_full_duplex_e2e import BusyClient, live, until, uploaded  # noqa: E402
+from test_mac_speaker_lock import OTHER, OWNER, make_lock  # noqa: E402
+from test_skydive_ws_window import _Peer, _Turn  # noqa: E402
+
+
+class PausedReply(_Peer):
+    def __init__(self, *replies):
+        super().__init__([_Turn(reply) for reply in replies])
+        self.started = asyncio.Event()
+        self.send_delta = asyncio.Event()
+        self.send_done = asyncio.Event()
+        self.send_done.set()
+        self.reading_done = asyncio.Event()
+        self.done_read = asyncio.Event()
+
+    async def recv(self):
+        raw = await super().recv()
+        kind = json.loads(raw)["type"]
+        if self._turn == 1:
+            if kind == "response.text.delta":
+                self.started.set()
+                await self.send_delta.wait()
+            elif kind == "response.done":
+                self.reading_done.set()
+                await self.send_done.wait()
+                self.done_read.set()
+        return raw
+
+
+@pytest.mark.parametrize("terminal", ["done", "ask"])
+def test_reply_and_observations_finish_while_mic_stays_open(monkeypatch, terminal):
+    async def run():
+        peer = PausedReply("note alpha\ndraw_label 100 200 这里\nclear\nwait 0\n", f"{terminal} 已记录\n")
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("看一下")
+            await peer.started.wait()
+            await mic.feed(200)
+            peer.send_delta.set()
+            async with asyncio.timeout(1):
+                await asyncio.shield(agent.turn)
+            assert agent.duplex.gate.state == "open"
+            assert client.answers == ["已记录"]
+            assert "alpha" in agent.context._live_notes
+            assert agent.stats["draws_emitted"] >= 1
+            assert not client.commands
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", ["", "嗯。", "停", "改成右边"])
+def test_unresolved_speech_holds_click_until_local_verdict(monkeypatch, text):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        lock = make_lock(lambda _: OWNER)
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, _):
+            await mic.say("开始任务", n=50)
+            await peer.started.wait()
+            old = agent.turn
+            original = uploaded(peer)
+            await mic.feed(12 if text == "停" else 50)
+            peer.send_delta.set()
+            await until(peer.done_read.is_set)
+            assert not client.commands and not old.done()
+            assert uploaded(peer) == original
+            mic.text = text
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            await until(old.done)
+            if text in ("", "嗯。"):
+                assert client.commands == ["click 320 200"]
+                assert agent.stats["barge_ins"] == 0
+            else:
+                if text == "改成右边":
+                    await until(lambda: agent.turn is not old and agent.turn.done())
+                    assert client.answers == ["好"]
+                assert not client.commands and agent.stats["barge_ins"] == 1
+
+    asyncio.run(run())
+
+
+def test_borderline_bystander_does_not_wait_for_end_of_speech_or_upload(monkeypatch):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        borderline = OWNER * 0.4 + OTHER * (1 - 0.4**2) ** 0.5
+        scores = iter([OWNER, borderline, OTHER])
+        lock = make_lock(lambda _: next(scores))
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, _):
+            await mic.say("开始任务", n=50)
+            await peer.started.wait()
+            original = uploaded(peer)
+            await mic.feed(750)
+            peer.send_delta.set()
+            await until(agent.turn.done)
+            assert client.commands == ["click 320 200"]
+            assert client.answers == ["好"] and agent.duplex.gate.state == "open"
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            assert lock.state.status == "rejected"
+            assert uploaded(peer) == original + bytes(1280)
+            assert not agent.stats["barge_ins"]
+
+    asyncio.run(run())
+
+
+def test_delayed_speaker_check_cannot_freeze_owner_input(monkeypatch):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        checking, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def verify(_):
+            loop.call_soon_threadsafe(checking.set)
+            assert release.wait(5)
+            return OTHER
+
+        lock = make_lock(verify)
+        async with live(monkeypatch, [peer], lock) as (agent, client, mic, _):
+            agent.submit_text("整理清单")
+            await peer.started.wait()
+            feeding = asyncio.create_task(mic.feed(50))
+            try:
+                await checking.wait()
+                peer.send_delta.set()
+                async with asyncio.timeout(3):
+                    await asyncio.shield(agent.turn)
+                assert client.commands == ["click 320 200"]
+                assert uploaded(peer) == bytes(2 * 1280)
+            finally:
+                release.set()
+                await feeding
+            assert lock.state.status == "rejected" and not agent.stats["barge_ins"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", ["", "改成右边", "停"])
+def test_long_open_mic_checks_for_correction_before_resuming_click(monkeypatch, text):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            old = agent.turn
+            original = uploaded(peer)
+            mic.text = text
+            await mic.feed(150)
+            peer.send_delta.set()
+            done, _ = await asyncio.wait([old], timeout=3)
+            assert old in done
+            assert agent.duplex.gate.state == "open"
+            assert client.commands == ([] if text else ["click 320 200"])
+            await mic.feed(50)
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            if text == "改成右边":
+                await until(lambda: agent.turn is not old and agent.turn.done())
+                assert client.answers == ["好"]
+                assert len(uploaded(peer)) == len(original) + 200 * 640
+            assert agent.stats["barge_ins"] == int(bool(text))
+
+    asyncio.run(run())
+
+
+def test_response_usage_arrives_before_slow_click_returns(monkeypatch):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        peer.send_delta.set()
+        peer.send_done.clear()
+        async with live(monkeypatch, [peer], client=BusyClient()) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await client.waiting.wait()
+            peer.send_done.set()
+            await until(lambda: agent.adapter.last_telemetry.output_tokens == 8)
+            assert not client.commands and peer.done_read.is_set()
+            client.release.set()
+            await until(agent.turn.done)
+            assert client.commands == ["click 320 200"] and client.answers == ["好"]
+
+    asyncio.run(run())
+
+
+def test_steering_drains_old_response_before_reusing_connection(monkeypatch):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 已纠正")
+        peer.send_done.clear()
+        async with live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            old = agent.turn
+            await mic.feed(15)
+            peer.send_delta.set()
+            await peer.reading_done.wait()
+            mic.text = "改成右边"
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            await until(old.done)
+            assert not client.commands and peer._turn == 1
+            peer.send_done.set()
+            await until(lambda: agent.turn is not old and agent.turn.done())
+            assert peer.done_read.is_set() and dial.call_count == 1
+            assert not client.commands and client.answers == ["已纠正"]
+
+    asyncio.run(run())
+
+
+def test_response_cancelled_while_click_held_cannot_dispatch_after_filler(monkeypatch):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        peer._turns[0].status = "cancelled"
+        peer.send_done.clear()
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            await mic.feed(15)
+            peer.send_delta.set()
+            await peer.reading_done.wait()
+            peer.send_done.set()
+            await until(peer.done_read.is_set)
+            mic.text = "嗯"
+            agent.flush_audio()
+            await agent.duplex.events.join()
+            await until(agent.turn.done)
+            assert not client.commands and agent.stats["last_error"] == "response_cancelled"
+
+    asyncio.run(run())
