@@ -156,6 +156,9 @@ struct SettingsView: View {
             if !state.usesRaixis { lastOpenSourceProvider = state.provider }
             syncKeyAccount()
         }
+        .onChange(of: verifiableProviderForKeyAccount.flatMap { state.modelEndpointRevision[$0.name] }) { _, _ in
+            keyCheckPhase = .idle
+        }
         .onChange(of: state.provider) { _, newValue in
             if newValue != RaixisAccount.providerName { lastOpenSourceProvider = newValue }
             syncKeyAccount()
@@ -519,18 +522,22 @@ struct SettingsView: View {
         }
         let account = keyAccount
         let raw = keyDraft.value
+        let replacing = keyDraft.replacing
+        let revision = state.modelEndpointRevision[target.name]
         keyCheckPhase = .checking
         Task { @MainActor in
+            guard keyAccount == account, state.modelEndpointRevision[target.name] == revision else { return }
             let (inspection, saved) = await state.verifyAndSaveKey(
                 provider: target.name,
                 keyAccount: account,
                 rawKey: raw,
+                replacing: replacing,
                 save: { _ in
                     guard keyAccount == account, keyDraft.value == raw else { return false }
                     return keyDraft.save(using: { KeychainStore.save($0, account: account) })
                 }
             )
-            guard keyAccount == account else { return }
+            guard keyAccount == account, state.modelEndpointRevision[target.name] == revision else { return }
             if saved || (!inspection.verdict.saves && keyDraft.value == raw) {
                 keyCheckPhase = .done(inspection.verdict)
             } else if keyDraft.value == raw {
@@ -542,10 +549,12 @@ struct SettingsView: View {
     private func verifySavedSettingsKey() {
         guard let target = verifiableProviderForKeyAccount, keyCheckPhase != .checking else { return }
         let account = keyAccount
+        let revision = state.modelEndpointRevision[target.name]
         keyCheckPhase = .checking
         Task { @MainActor in
+            guard keyAccount == account, state.modelEndpointRevision[target.name] == revision else { return }
             let inspection = await state.discoverModelsForSavedKey(provider: target.name)
-            guard keyAccount == account else { return }
+            guard keyAccount == account, state.modelEndpointRevision[target.name] == revision else { return }
             if let inspection {
                 keyCheckPhase = .done(inspection.verdict)
             } else {
@@ -696,7 +705,7 @@ struct SettingsView: View {
                             ) {
                                 state.brainSettingsChanged()
                                 if !preview {
-                                    Task { @MainActor in await state.discoverLocalModels() }
+                                    state.refreshModels(for: "Local")
                                 }
                             }
                         }
@@ -705,7 +714,7 @@ struct SettingsView: View {
                             CustomBaseURLControl(state: state, provider: state.provider, width: 324) {
                                 state.brainSettingsChanged()
                                 if !preview {
-                                    Task { @MainActor in await state.discoverCompatibleModels() }
+                                    state.refreshModels(for: OpenAICompatible.name)
                                 }
                             }
                         }

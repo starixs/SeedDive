@@ -470,7 +470,7 @@ extension OnboardingView {
             CustomBaseURLControl(state: state, provider: chosen.name) {
                 state.applyBrainSettings()
                 if !isStatic && chosen.name == OpenAICompatible.name {
-                    Task { @MainActor in await state.discoverCompatibleModels() }
+                    state.refreshModels(for: OpenAICompatible.name)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -494,7 +494,7 @@ extension OnboardingView {
             ) {
                 state.applyBrainSettings()
                 if !isStatic {
-                    Task { @MainActor in await state.discoverLocalModels() }
+                    state.refreshModels(for: "Local")
                 }
             }
             .frame(maxWidth: .infinity)
@@ -526,18 +526,22 @@ extension OnboardingView {
     func checkAndSaveKey() {
         guard let account = chosen.keyAccount, keyDraft.canSave, keyCheck != .checking else { return }
         let provider = chosen.name, key = keyDraft.value
+        let replacing = keyDraft.replacing
+        let revision = state.modelEndpointRevision[provider]
         keyCheck = .checking
         Task { @MainActor in
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             let (inspection, saved) = await state.verifyAndSaveKey(
                 provider: provider,
                 keyAccount: account,
                 rawKey: key,
+                replacing: replacing,
                 save: { _ in
                     guard state.provider == provider, keyDraft.value == key else { return false }
                     return keyDraft.save(using: { KeychainStore.save($0, account: account) })
                 }
             )
-            guard state.provider == provider else { return }
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             if saved || (!inspection.verdict.saves && keyDraft.value == key) {
                 keyCheck = .done(inspection.verdict)
             } else if keyDraft.value == key {
@@ -549,10 +553,12 @@ extension OnboardingView {
     func checkSavedKeyModels() {
         guard chosen.keyAccount != nil, keyCheck != .checking else { return }
         let provider = chosen.name
+        let revision = state.modelEndpointRevision[provider]
         keyCheck = .checking
         Task { @MainActor in
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             let inspection = await state.discoverModelsForSavedKey(provider: provider)
-            guard state.provider == provider else { return }
+            guard state.provider == provider, state.modelEndpointRevision[provider] == revision else { return }
             if let inspection {
                 keyCheck = .done(inspection.verdict)
             } else {

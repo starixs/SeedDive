@@ -72,6 +72,9 @@ extension AppState {
     /// A saved key was removed from the Keychain (e.g. switching an OpenAI-compatible endpoint to keyless).
     func keyRemoved(account: String) {
         AppState.keyPresence.clear()
+        if let service = KeyCheck.provider(forKeyAccount: account, edition: edition) {
+            invalidateModelDiscovery(for: service.name)
+        }
         brainSettingsChanged()
     }
 
