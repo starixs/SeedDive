@@ -1416,7 +1416,21 @@ class QwenDirectLiveAgent:
                     break
         finally:
             self._writer_closing_store = True
-            self.context.store.close()
+            store = self.context.store
+            if store.path == ":memory:":
+                store.close()
+            else:
+                # SQLite close can wait for the writer lock or checkpoint the WAL.
+                # The session tracks this task until the connection is really closed.
+                closing = asyncio.get_running_loop().run_in_executor(None, store.close)
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    while not closing.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.wait([closing])
+                    closing.result()
+                    raise
 
     def spoken(self, text: str) -> None:
         return None

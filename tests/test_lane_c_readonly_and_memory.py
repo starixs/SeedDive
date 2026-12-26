@@ -507,6 +507,62 @@ def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_p
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_path, monkeypatch, cancel):
+    import threading
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "q" * 32)
+
+    async def run():
+        ws = _RecordingWS()
+        s = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        s.owner, s.memory, s.platform = True, "synthetic", "macos"
+        agent = s._qwen_text_agent = _new_hosted_agent(s)
+        await agent.start()
+        store = agent.context.store
+        assert store.path != ":memory:"
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        entered = asyncio.Event()
+        release = threading.Event()
+        calls = []
+        close = store.close
+
+        def close_store():
+            calls.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            # An inline close cannot wait for an event on its own thread.
+            if calls[-1] != loop_thread:
+                assert release.wait(5)
+            close()
+
+        monkeypatch.setattr(store, "close", close_store)
+        agent.context.queue_goal("synthetic task", "active")
+        writer = agent._write_worker
+        try:
+            await s._close_qwen_text_agent()
+            await asyncio.wait_for(entered.wait(), 5)
+            assert calls[0] != loop_thread
+            assert writer in s._live_writes and not writer.done()
+            assert agent._writer_closing_store
+            if cancel:
+                for _ in range(2):
+                    writer.cancel()
+                    resumed = asyncio.Event()
+                    loop.call_soon(resumed.set)
+                    await resumed.wait()
+                    assert not writer.done()
+        finally:
+            release.set()
+            await s.close()
+        assert writer.done() and not s._live_writes
+        assert writer.cancelled() is cancel
+        assert len(calls) == 1
+        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["tasks"] == 1
+
+    asyncio.run(run())
+
+
 # ---------------------------------------------------------------------------
 # 3. 25-frame encrypted async write event-loop jitter < 2ms
 # ---------------------------------------------------------------------------
