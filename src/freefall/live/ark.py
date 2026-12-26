@@ -7,6 +7,7 @@ import base64
 import json
 import re
 from collections import deque
+from typing import Literal
 
 from ..windows_timing import mark as timeline_mark
 from ..audio.stt import pcm_to_wav
@@ -59,10 +60,15 @@ async def recognize(provider: ArkProvider, pcm: bytes, rate: int) -> str:
 
 
 class SpeechGatewayError(Exception):
-    """A fixed status for the Windows island. Never forward the provider's exception text."""
+    """Only fixed recognition notices may be shown to a client."""
 
-    def __init__(self, status: int, *, upstream: bool):
-        self.notice = "锐识上游语音服务认证失败，请稍后重试。" if upstream else raixis_voice_notice(status)
+    def __init__(self, status: int, *, route: Literal["ark", "raixis", "upstream"]):
+        if route == "ark":
+            self.notice = f"Transcription failed (HTTP {status})."
+        elif route == "upstream":
+            self.notice = "锐识上游语音服务认证失败，请稍后重试。"
+        else:
+            self.notice = raixis_voice_notice(status)
         super().__init__(self.notice)
 
 
@@ -336,14 +342,19 @@ class ArkConversation:
         try:
             return await recognize(self.backend, pcm, self.rate)
         except ProviderError as exc:
-            if (
-                (self.s.desktop or (self.s.platform == "windows" and self.s.stream_audio_live_client))
-                and exc.vendor == "raixis"
-                and exc.stream_output is None
-                and type(exc.status) is int
-                and 400 <= exc.status < 600
+            if exc.stream_output is not None or type(exc.status) is not int or not 400 <= exc.status < 600:
+                raise
+            # The direct Ark adapter keeps the HTTP status but may omit the vendor.
+            # Never infer it from an error body or an in-stream error code.
+            vendor, _ = split_spec(self.backend.name)
+            if vendor == "ark" and exc.vendor in (None, "ark"):
+                raise SpeechGatewayError(exc.status, route="ark") from None
+            if vendor == exc.vendor == "raixis" and (
+                self.s.desktop or (self.s.platform == "windows" and self.s.stream_audio_live_client)
             ):
-                raise SpeechGatewayError(exc.status, upstream=isinstance(exc, UpstreamAuthError)) from None
+                raise SpeechGatewayError(
+                    exc.status, route="upstream" if isinstance(exc, UpstreamAuthError) else "raixis"
+                ) from None
             raise
 
     async def _listen_for_decision(self, key, pcm, decision):

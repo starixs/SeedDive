@@ -249,6 +249,52 @@ def test_malformed_speech_never_starts_a_job(session, monkeypatch, data):
 
 
 @pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 503, 200, "stale"])
+def test_direct_ark_speech_keeps_the_http_status_but_not_the_response(session, monkeypatch, filtered, status):
+    s = session
+    live = s.live = ark.ArkConversation(s, ARK_SEED)
+    requests = []
+
+    def fail(request):
+        requests.append(request.url.path)
+        if status == "stale":
+            if filtered:
+                live._caption_seq += 1
+            else:
+                live.generation += 1
+            return httpx.Response(403, json={"error": {"message": "private"}})
+        if status == 200:
+            return sse([{"type": "error", "error": {"code": 403, "message": "private"}}])
+        return httpx.Response(status, json={"error": {"message": "private, quotes HTTP 418"}})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
+            monkeypatch.setattr(_http, "client", lambda *_: client)
+            live.scope = live._scope()
+            live.previous_job = s.job
+            if filtered:
+                live.microphone = SimpleNamespace(process=lambda pcm: pcm)
+                live._pending_phrases = 1
+                await live._check_phrase((live.scope, s.job), WORD, live._caption_seq)
+            else:
+                ready = asyncio.get_running_loop().create_future()
+                ready.set_result(None)
+                await live._finish(live.generation, ready, WORD)
+        assert len(requests) == 1 and requests[0].endswith("/responses")
+        assert not s.job and not events(s, "computer.commands") and not events(s, "live.transcript")
+        if status == "stale":
+            assert not events(s, "error")
+            return
+        fallback = (
+            "语音核对失败，未提交此句。" if filtered else "Doubao Live could not process that request. Try again."
+        )
+        message = fallback if status == 200 else f"Transcription failed (HTTP {status})."
+        assert events(s, "error") == [{"code": "audio", "message": message}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("filtered", [False, True])
 @pytest.mark.parametrize(
     "source", ["account", "upstream", "busy", "other", "no_status", "old", "no_proof", "in_band", "legacy"]
 )
