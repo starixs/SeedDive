@@ -1136,6 +1136,7 @@ class WireSink(Executor):
         self.releasing = lambda: False
         self.live_action = None
         self.live_step: LiveStep | None = None
+        self._wait_after: float | None = None
         self.strategy_guard = None
         self.display_read_only = False
         self.display_request = None
@@ -1175,6 +1176,8 @@ class WireSink(Executor):
 
     async def execute(self, cmd, frame):
         result = await self._execute(cmd, frame)
+        if result.error is None and (cmd.verb in SHOW_VERBS or cmd.verb in {"wait", "move", "release"}):
+            self._wait_after = result.posted_t
         step = self.live_step
         if step is not None and not step.sent and result.error and step.error == "not_dispatched":
             step.error = error_code(result.error)
@@ -1657,7 +1660,12 @@ class WireSink(Executor):
             and self.strategy_guard is None
             and not (step and step.after_click and s.platform == "windows")
         ):
-            raw_elapsed = (s.clock.now() - frame.t) * 1000.0
+            # Commands in a turn can share one frame. Time before a previous
+            # action or wait completed cannot count toward this delay.
+            start = frame.t
+            if self._wait_after is not None and math.isfinite(start):
+                start = max(start, self._wait_after)
+            raw_elapsed = (s.clock.now() - start) * 1000.0
             if math.isfinite(raw_elapsed) and raw_elapsed > 0.0:
                 item["elapsed_credit_ms"] = round(raw_elapsed, 1)
         s.sent_cmd_id = s.cmd_id
@@ -1907,6 +1915,7 @@ class WireSink(Executor):
             step.error = ""
         if cmd.verb in MUTATING:
             acked = s.clock.now()
+            self._wait_after = acked  # include any subsequent desktop pacing in the credit
             s.acted.append((acked, cmd.verb, cmd.raw))
             s.action_times.append(
                 dict(
