@@ -198,6 +198,30 @@ class NoModel:
         raise RuntimeError("instant commands never call a model")
 
 
+def _jpeg_size(payload: bytes) -> tuple[int, int]:
+    # Padding after EOI must not count as entropy data in the empty-scan check.
+    payload = payload.rstrip(b"\x00 \t\r\n")
+    if not payload.startswith(b"\xff\xd8\xff") or not payload.endswith(b"\xff\xd9"):
+        raise OSError("invalid or truncated JPEG")
+    stream = BytesIO(payload)
+    try:
+        image = Image.open(stream, formats=["JPEG"])
+    except Image.DecompressionBombError as exc:
+        raise ValueError("frame too large") from exc
+    with image:
+        w, h = image.size
+        if w * h > 16_000_000:
+            raise ValueError("frame too large")
+        # Image.open stops at SOS. EOI alone is not an entropy stream, and
+        # libjpeg may synthesize missing pixels if the scan ends immediately.
+        if stream.tell() >= len(payload) - 2:
+            raise OSError("empty JPEG scan")
+        # Keep the decoder's checks on the scan without allocating a full RGB frame.
+        image.draft("L", (1, 1))
+        image.load()
+        return w, h
+
+
 def _point(value):
     """A client-sent {x, y} in global points, or None."""
     if not isinstance(value, dict):
@@ -885,6 +909,13 @@ class Session:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
     def media(self, msg):
+        """Synchronous ingress for in-process callers. The socket uses receive()."""
+        if pending := self._ingest_media(msg):
+            ts, seq, payload = pending
+            self._accept_frame(ts, seq, payload, *_jpeg_size(payload))
+
+    def _ingest_media(self, msg) -> tuple[float, int, bytes] | None:
+        """Handle audio, linked displays and heartbeats inline. Return only new JPEGs."""
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
@@ -943,18 +974,11 @@ class Session:
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
         previous = self._validated_jpeg
-        if previous is not None and payload == previous[0]:
-            payload, w, h = previous
-        else:
-            try:
-                image = Image.open(BytesIO(payload), formats=["JPEG"])
-            except Image.DecompressionBombError as exc:
-                raise ValueError("frame too large") from exc
-            with image as im:
-                if im.width * im.height > 16000000:
-                    raise ValueError("frame too large")
-                im.load()
-                w, h = im.size
+        if previous is None or payload != previous[0]:
+            return ts, seq, payload
+        self._accept_frame(ts, seq, *previous)
+
+    def _accept_frame(self, ts, seq, payload, w, h):
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -1258,7 +1282,15 @@ class Session:
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
-            self.media(msg)
+            if pending := self._ingest_media(msg):
+                ts, seq, payload = pending
+                scope = self._observe_epoch, self._frame_generation
+                w, h = await asyncio.to_thread(_jpeg_size, payload)
+                # Stop or a capture hold can invalidate the frame during validation.
+                if self._closed or scope != (self._observe_epoch, self._frame_generation):
+                    return
+                if self.ring.newest() is None or seq > self.ring.seq:
+                    self._accept_frame(ts, seq, payload, w, h)
             return
         event = json.loads(msg)
         d = event["data"]
@@ -1727,7 +1759,13 @@ class Session:
         model: a provider object to use instead of building one (instant commands).
         direct: these lines are already provided and will only go through raw()."""
         cfg = self.cfg
-        if model is None:
+        gate_direct = self.direct_live_client and (current_action.get() is not None or live_step is not None)
+        if direct and live_step is not None and not planning and gate_direct:
+            # The authorized live gate runs local rules only. Each step still
+            # owns its own mutable gate, sink and command bookkeeping.
+            decision = None
+            model = NoModel()
+        elif model is None:
             decision = get_decider(decider or cfg.decider, cfg)
         else:
             try:
@@ -1745,12 +1783,7 @@ class Session:
             model = NoModel()
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.sync_held()
-        gate = WireGate(
-            self,
-            decision,
-            direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
-            live_step=live_step,
-        )
+        gate = WireGate(self, decision, direct=gate_direct, live_step=live_step)
         sink.gate = gate
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
@@ -1765,7 +1798,7 @@ class Session:
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             instructions=load_instructions(cfg.data_dir)
-            if self.instructions and getattr(cfg, "data_dir", "")
+            if not direct and self.instructions and getattr(cfg, "data_dir", "")
             else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,

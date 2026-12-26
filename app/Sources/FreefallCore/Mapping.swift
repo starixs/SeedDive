@@ -51,6 +51,52 @@ public struct Mapping: Equatable, Sendable {
         return (max(1, Int((pw * k).rounded())), max(1, Int((ph * k).rounded())))
     }
 
+    /// Match skydive.vision.compute_tile_dimensions, including Python's ties-to-even rounding.
+    public static func alignedFrameSize(widthPt: Double, heightPt: Double, scale: Double,
+                                        budgetTokens: Int = 768, tileSize: Int = 32) -> (Int, Int) {
+        precondition(budgetTokens > 0 && tileSize > 0)
+        let tile = Double(tileSize)
+        let w = max(tile, (widthPt * scale).rounded(.towardZero))
+        let h = max(tile, (heightPt * scale).rounded(.towardZero))
+        let pixels = w * h
+        let target = Double(budgetTokens) * tile * tile
+        let minimum = target * (0.41 * 0.41)
+        let factor: Double
+        if pixels > target {
+            factor = sqrt(target / pixels)
+        } else if pixels < minimum {
+            factor = min(1.5, sqrt(minimum / pixels))
+        } else {
+            factor = 1
+        }
+
+        let cols = w * factor / tile, rows = h * factor / tile
+        let ideal = min(budgetTokens, max(1, Int((cols * rows).rounded(.toNearestOrEven))))
+        let minTiles = max(1, Int(Double(ideal) * 0.88))
+        func candidates(_ count: Double) -> ClosedRange<Int> {
+            max(1, Int(floor(count)) - 3)...(Int(ceil(count)) + 2)
+        }
+        // Prefer the closest aspect ratio, then the most tiles, then the first grid.
+        var best: (Double, Int, Int, Int)?
+        for c in candidates(cols) {
+            for r in candidates(rows) {
+                let tiles = c * r
+                guard tiles >= minTiles, tiles <= budgetTokens else { continue }
+                let candidate = (abs((Double(c) / Double(r)) / (w / h) - 1), -tiles, c, r)
+                if let best, best <= candidate { continue }
+                best = candidate
+            }
+        }
+        if let (_, _, c, r) = best { return (c * tileSize, r * tileSize) }
+
+        var c = max(1, Int(cols.rounded(.toNearestOrEven)))
+        var r = max(1, Int(rows.rounded(.toNearestOrEven)))
+        while c * r > budgetTokens {
+            if c >= r { c -= 1 } else { r -= 1 }
+        }
+        return (c * tileSize, r * tileSize)
+    }
+
     public func toGlobal(_ x: Double, _ y: Double) -> (x: Double, y: Double) {
         let cx = min(max(x, 0), Double(shotW - 1))
         let cy = min(max(y, 0), Double(shotH - 1))
