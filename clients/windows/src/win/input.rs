@@ -373,14 +373,17 @@ fn background_with_guard(
                 };
                 // SAFETY: plain queries; the result is checked before use.
                 let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id) {
+                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id || !scoped(h, Some(screen))) {
                     return Err("off_target_window".into());
                 }
                 let lp = message_point(h, screen, true)?;
                 if !checked && let Some(guard) = before_dispatch {
                     guard()?;
                     // SAFETY: re-confirm the exact receiver right before PostMessageW.
-                    if unsafe { WindowFromPoint(screen) } != h || !owned_by(h, target) {
+                    if unsafe { WindowFromPoint(screen) } != h
+                        || !owned_by(h, target)
+                        || (clicked.is_some() && !scoped(h, Some(screen)))
+                    {
                         return Err("off_target_window".into());
                     }
                     checked = true;
@@ -394,7 +397,7 @@ fn background_with_guard(
                 };
                 // SAFETY: as above.
                 let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id || !in_scope(h)) {
+                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id || !scoped(h, Some(screen))) {
                     return Err("off_target_window".into());
                 }
                 posted_at = Some(post(
@@ -1030,19 +1033,22 @@ impl Input for WinInput {
                 }
                 let (binding, id, is_wheel) = match first_point {
                     Some((x, y, wheel)) => {
-                        // SAFETY: hit test only. background rechecks scope and owner before posting.
-                        let h = unsafe {
-                            WindowFromPoint(POINT {
-                                x: x.floor() as i32,
-                                y: y.floor() as i32,
-                            })
+                        let point = POINT {
+                            x: x.floor() as i32,
+                            y: y.floor() as i32,
                         };
-                        if !in_scope(h) {
+                        // SAFETY: hit test only. background rechecks scope and owner before posting.
+                        let h = unsafe { WindowFromPoint(point) };
+                        if !scoped(h, Some(point)) {
                             return Err("off_target_window".into());
                         }
-                        let pid = probe::pid_of(h);
+                        let (pid, owner_hwnd) = probe::owner_of(h);
+                        let path = probe::image_path(pid).ok_or("off_target_window")?;
+                        if winlist::refusal(&path).is_some() {
+                            return Err("off_target_window".into());
+                        }
                         let start_time = probe::start_time(pid).ok_or("off_target_window")?;
-                        (TargetBinding { pid, start_time }, h.0 as isize, wheel)
+                        (TargetBinding { pid, start_time }, owner_hwnd, wheel)
                     }
                     None => {
                         let (b, id) = previous.ok_or("off_target_window")?;

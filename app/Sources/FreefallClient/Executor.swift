@@ -77,6 +77,10 @@ public final class Executor {
     public let poster: EventPoster
     public let clock: SessionClock
     private let stateLock = NSLock()
+    /// Fine-grained lock serializing `postAll` event dispatch + `held` updates
+    /// against `releaseAll()`, while keeping `cancel()` strictly on `stateLock`
+    /// so `cancel()` can run re-entrantly or from `CGEventTap` without deadlocking.
+    private let postLock = NSLock()
     private var _held = HeldState()
     public var held: HeldState {
         get { stateLock.withLock { _held } }
@@ -92,7 +96,11 @@ public final class Executor {
     /// Where the last posted pointer event went, and where the held mouse
     /// button went down (global points). A stop lets go there, not over
     /// whatever the pointer was dragged onto.
-    var lastPoint: CGPoint?
+    private var _lastPoint: CGPoint?
+    var lastPoint: CGPoint? {
+        get { stateLock.withLock { _lastPoint } }
+        set { stateLock.withLock { _lastPoint = newValue } }
+    }
     private var _pressedAt: CGPoint?
     public var pressedAt: CGPoint? {
         get { stateLock.withLock { _pressedAt } }
@@ -109,7 +117,11 @@ public final class Executor {
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
     /// OS events actually posted (not planned), for proofs and tests.
-    public private(set) var postedCount = 0
+    private var _postedCount = 0
+    public private(set) var postedCount: Int {
+        get { stateLock.withLock { _postedCount } }
+        set { stateLock.withLock { _postedCount = newValue } }
+    }
     /// Only the next command can use a verified background Cmd+A.
     private var _selectedAll: SelectedAll?
     private(set) var selectedAll: SelectedAll? {
@@ -335,15 +347,16 @@ public final class Executor {
                         folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
                         singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil,
                         preDispatchCheck: (() -> String?)? = nil) -> ExecOutcome {
-        cancelled = false
-        // An element or directory can fall back to this executor. Keep
-        // its original fence in force for every event in the nested call.
+        // Evaluate pre-dispatch fence BEFORE clearing `cancelled`, so a stale command
+        // queued before an emergency stop can never overwrite `executor.cancelled = false`.
         let outerCheck = activePreDispatchCheck
-        activePreDispatchCheck = preDispatchCheck ?? outerCheck
-        defer { activePreDispatchCheck = outerCheck }
-        if let veto = activePreDispatchCheck?() {
+        let effectiveCheck = preDispatchCheck ?? outerCheck
+        if let veto = effectiveCheck?() {
             return ExecOutcome(ok: false, error: veto, via: "none")
         }
+        cancelled = false
+        activePreDispatchCheck = effectiveCheck
+        defer { activePreDispatchCheck = outerCheck }
         let directory = takeFileRowSelection()
         let (binding, selection): (ClickedField?, SelectedAll?) = stateLock.withLock {
             defer {
@@ -414,14 +427,34 @@ public final class Executor {
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
         }
-        if let guardCheck = localAXGuard, cmd.isMutating, let pt = cursor {
-            switch guardCheck.review(point: pt, verb: cmd.verb) {
-            case .proceed:
-                break
-            case .cancelled(let reason):
-                return ExecOutcome(ok: false, error: "local_ax_guard_cancelled:\(reason)", via: "none", planned: planned, cursor: cursor)
-            case .timedOut:
-                return ExecOutcome(ok: false, error: "local_ax_guard_timeout", via: "none", planned: planned, cursor: cursor)
+        if case .wait(let ms) = cmd {
+            guard waitCancelable(ms: ms) else {
+                return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned)
+            }
+            return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
+        }
+        if let guardCheck = localAXGuard, cmd.isMutating || LocalAXGuard.needsPointerReview(cmd) {
+            var reviewPoints: [CGPoint] = []
+            if case .holdMouse = cmd {
+                let current = pointerLocation()
+                let pt = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
+                if let pt { reviewPoints.append(pt) }
+            } else {
+                if let pt = cursor { reviewPoints.append(pt) }
+                if case .drag(_, _, let x2, let y2) = cmd, let m = mapping {
+                    let drop = m.toGlobal(Double(x2), Double(y2))
+                    reviewPoints.append(CGPoint(x: drop.x, y: drop.y))
+                }
+            }
+            for pt in reviewPoints {
+                switch guardCheck.review(point: pt, verb: cmd.verb) {
+                case .proceed:
+                    continue
+                case .cancelled(let reason):
+                    return ExecOutcome(ok: false, error: "local_ax_guard_cancelled:\(reason)", via: "none", planned: planned, cursor: cursor)
+                case .timedOut:
+                    return ExecOutcome(ok: false, error: "local_ax_guard_timeout", via: "none", planned: planned, cursor: cursor)
+                }
             }
         }
         switch mode {
@@ -558,6 +591,21 @@ public final class Executor {
                            planned: planned, cursor: cursor)
     }
 
+    /// Sleeps up to `ms` milliseconds in small 20 ms slices while polling `cancelled`
+    /// so `halt()` is never blocked behind a long `.wait(ms)` command.
+    @discardableResult
+    func waitCancelable(ms: Int) -> Bool {
+        var remaining = max(0, ms)
+        let stepMs = 20
+        while remaining > 0 {
+            if cancelled { return false }
+            let slice = min(stepMs, remaining)
+            usleep(useconds_t(slice) * 1000)
+            remaining -= slice
+        }
+        return !cancelled
+    }
+
     /// `beforeKey`: checked before each key down and unicode chunk; false
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
@@ -574,7 +622,7 @@ public final class Executor {
                 // Let the receiver process the first up before the second
                 // down. Cancellation during this gap must suppress that down.
                 if case .process = target, e.kind == .mouseDown, e.clickState > 1 {
-                    usleep(40_000)
+                    guard waitCancelable(ms: 40) else { throw CancellationError() }
                 }
                 // Pace consecutive 20-unit UTF-16 chunks slightly so Electron/Chromium
                 // and IME queues do not drop or reorder long typed strings.
@@ -606,27 +654,43 @@ public final class Executor {
                 // Window, focus and AX checks can block. Fence after these
                 // reads, including cancellation that arrived during a read.
                 if let veto = activePreDispatchCheck?() { throw FinalReviewVetoed(error: veto) }
-                if cancelled { throw CancellationError() }
-                if e.kind == .mouseUp, evs.contains(where: { $0.kind == .mouseDrag }) {
-                    droppedAt = clock.now()
+                if e.kind == .sleep {
+                    if poster is CGEventPoster {
+                        guard waitCancelable(ms: e.ms) else { throw CancellationError() }
+                    } else {
+                        if cancelled { throw CancellationError() }
+                        try poster.post(e, to: target)
+                    }
+                    continue
                 }
-                try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
-                if e.kind != .sleep { postedCount += 1 }
-                let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
-                // Track only events actually posted, including partial chords and drags.
-                switch e.kind {
-                case .keyDown:
-                    if let key = e.key, !held.keys.contains(key) { held.keys.append(key) }
-                case .keyUp: held.keys.removeAll { $0 == e.key }
-                case .mouseDown:
-                    held.button = e.button
-                    pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
-                case .mouseUp:
-                    held.button = nil
-                    pressedAt = nil
-                default: break
+                // Atomically check `cancelled`, post the OS event, and register held state
+                // under `postLock` so `cancel()` + `releaseAll()` after a halt() timeout
+                // can never race a late `keyDown`/`mouseDown` and leave a stuck key.
+                try postLock.withLock {
+                    if stateLock.withLock({ _cancelled }) { throw CancellationError() }
+                    if e.kind == .mouseUp, evs.contains(where: { $0.kind == .mouseDrag }) {
+                        droppedAt = clock.now()
+                    }
+                    try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
+                    let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
+                    stateLock.withLock {
+                        _postedCount += 1
+                        // Track only events actually posted, including partial chords and drags.
+                        switch e.kind {
+                        case .keyDown:
+                            if let key = e.key, !_held.keys.contains(key) { _held.keys.append(key) }
+                        case .keyUp: _held.keys.removeAll { $0 == e.key }
+                        case .mouseDown:
+                            _held.button = e.button
+                            _pressedAt = at ?? _lastPoint  // `hold mouse` goes down where the last move left the pointer
+                        case .mouseUp:
+                            _held.button = nil
+                            _pressedAt = nil
+                        default: break
+                        }
+                        if let at { _lastPoint = at }
+                    }
                 }
-                if let at { lastPoint = at }
             }
             return droppedAt
         } catch {
@@ -657,7 +721,9 @@ public final class Executor {
         case .say, .done, .note, .taskAdd, .taskActivate, .taskDone:
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
         case .wait(let ms):
-            usleep(useconds_t(max(0, ms)) * 1000)
+            guard waitCancelable(ms: ms) else {
+                return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned)
+            }
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
         case .inspect:
             guard let p = cursor, let pid = targetPID(at: p) else { return fail("no_target_app") }
@@ -1509,7 +1575,7 @@ public final class Executor {
             if cancelled { return nil }
             if let pid = runningPID(path) { return pid }
             if Date() >= deadline { return nil }
-            usleep(50_000)
+            waitCancelable(ms: 50)
         }
     }
 
@@ -1719,33 +1785,64 @@ public final class Executor {
 
     // MARK: - Stop
 
-    /// Release every held key and button. Returns the names released
-    /// (for `computer.input.nack.released`). Thread-safe: takes and clears
-    /// held state atomically under `stateLock` before posting events outside the lock.
-    @discardableResult
-    public func releaseAll() -> [String] {
-        let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
+    /// Snapshot of held OS inputs cleared atomically in memory so a `CGEventTap`
+    /// callback can drain held state synchronously without blocking on `CGEventPost`.
+    public struct ReleasePlan: Sendable {
+        public let names: [String]
+        let events: [OSEvent]
+        let keysPID: pid_t?
+        let bgPID: pid_t?
+    }
+
+    public func takeHeldForRelease() -> ReleasePlan {
+        stateLock.withLock {
             _selectedAll = nil
             clickedField = nil
             fileRowSelection = nil
             openedLive = nil
             let names = _held.names
-            guard !names.isEmpty else { return ([], [], nil, nil) }
+            guard !names.isEmpty else {
+                return ReleasePlan(names: [], events: [], keysPID: nil, bgPID: nil)
+            }
             // Esc twice, a takeover, a closed connection or a crash: the button
             // goes back to where it went down before it is let go.
             let evs = EventPlanner.releaseAll(&_held, at: _pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
             _pressedAt = nil
-            return (names, evs, _keyPID, _lastPID)
+            return ReleasePlan(names: names, events: evs, keysPID: _keyPID, bgPID: _lastPID)
         }
-        guard !names.isEmpty else { return [] }
-        switch mode {
-        case .drive:
-            // Private Drive posted keys to the shared app: release them there.
-            let keys: PostTarget = keysPID.map { .process($0) } ?? .system
-            for e in evs { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
-        case .background:
-            if let pid = bgPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
+    }
+
+    public func postRelease(_ plan: ReleasePlan) {
+        guard !plan.names.isEmpty else { return }
+        postLock.withLock {
+            switch mode {
+            case .drive:
+                // Private Drive posted keys to the shared app: release them there.
+                let keys: PostTarget = plan.keysPID.map { .process($0) } ?? .system
+                for e in plan.events { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
+            case .background:
+                if let pid = plan.bgPID { for e in plan.events { try? poster.post(e, to: .process(pid)) } }
+            }
         }
-        return names
+    }
+
+    /// Release every held key and button. Returns the names released
+    /// (for `computer.input.nack.released`). Thread-safe: serialized against
+    /// `postAll` via `postLock` so after `cancel()` no late `keyDown`/`mouseDown`
+    /// can be posted after release completes.
+    @discardableResult
+    public func releaseAll() -> [String] {
+        postLock.withLock {
+            let plan = takeHeldForRelease()
+            guard !plan.names.isEmpty else { return [] }
+            switch mode {
+            case .drive:
+                let keys: PostTarget = plan.keysPID.map { .process($0) } ?? .system
+                for e in plan.events { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
+            case .background:
+                if let pid = plan.bgPID { for e in plan.events { try? poster.post(e, to: .process(pid)) } }
+            }
+            return plan.names
+        }
     }
 }

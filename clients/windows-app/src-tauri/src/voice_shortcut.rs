@@ -605,7 +605,19 @@ where
                 return;
             };
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            loop {
+                let ret = GetMessageW(&mut msg, None, 0, 0);
+                if ret.0 <= 0 {
+                    if ret.0 < 0 {
+                        crate::log_bridge_error(
+                            "voice_shortcut_getmessage",
+                            None,
+                            std::io::Error::last_os_error().raw_os_error(),
+                            None,
+                        );
+                    }
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

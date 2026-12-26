@@ -432,7 +432,7 @@ class AccountTests(unittest.TestCase):
         import io
         from freefall import raixis_auth
 
-        def wait(*, cancel):
+        def wait(*, cancel, **_):
             self.assertTrue(cancel.wait(1))
             raise raixis_auth.RaixisAuthError("canceled")
 

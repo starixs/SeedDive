@@ -1193,6 +1193,28 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::LiveActivity(activity) => {
+                if activity.manual_input == Some(true) {
+                    return Ok(());
+                }
+                // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
+                // must only clear audio playback without fencing pending desktop actions.
+                let cancels_actions = activity.cancel_actions == Some(true)
+                    || (activity.interrupted == Some(true) && activity.cancel_actions != Some(false));
+                if cancels_actions {
+                    let at = self.now();
+                    self.final_gate.record_interrupt(at, false);
+                    if let Some(ep) = activity.epoch.filter(|&e| e < u64::MAX) {
+                        let _ = self.final_gate.check_temporal_and_epoch(None, None, Some(ep), true);
+                    }
+                    self.queue.clear();
+                    self.wake = None;
+                    self.release_input();
+                    if let Some(overlay) = self.b.overlay.as_mut() {
+                        overlay.clear();
+                    }
+                }
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -4437,5 +4459,277 @@ mod tests {
             json!([{"cmd_id": "slow_click", "line": "click 640 360", "frame_seq": 1, "mode": "drive"}]),
         );
         assert_eq!(results[0]["ok"], true, "{results:?}");
+    }
+
+    #[test]
+    fn live_activity_interrupt_clears_queue_releases_held_and_fences_gate() {
+        let (end, mut peer) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Hold shift, then queue wait 5000 + click so queue is non-empty and shift is held.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            10,
+            &json!({"cmds": [
+                {"cmd_id": "h1", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1},
+                {"cmd_id": "w1", "line": "wait 5000", "mode": "drive", "seq": 1, "frame_seq": 1},
+                {"cmd_id": "c1", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1}
+            ]}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        assert_eq!(h.held.borrow().names(), vec!["shift"]);
+        assert_eq!(c.queue.len(), 2);
+
+        // Playback-only interruption (interrupted=true, cancel_actions=false) must NOT clear queue,
+        // release held keys, or fence FinalReviewGate.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.1,
+            11,
+            &json!({"who": "agent", "active": false, "interrupted": true, "cancel_actions": false}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(h.held.borrow().names(), vec!["shift"]);
+        assert_eq!(c.queue.len(), 2);
+        assert_eq!(c.final_gate().last_interrupt_ts(), 0.0);
+
+        // manual_input acknowledgement must NOT fence or cancel queued actions either.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.15,
+            12,
+            &json!({"who": "user", "active": false, "manual_input": true, "cancel_actions": true}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(h.held.borrow().names(), vec!["shift"]);
+        assert_eq!(c.queue.len(), 2);
+        assert_eq!(c.final_gate().last_interrupt_ts(), 0.0);
+
+        // Full interrupt (interrupted=true, cancel_actions=true + epoch) clears queue, releases shift,
+        // and advances FinalReviewGate interrupt watermark and epoch floor.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.2,
+            13,
+            &json!({"who": "agent", "active": false, "interrupted": true, "cancel_actions": true, "epoch": 4}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert!(
+            h.held.borrow().is_empty(),
+            "held modifier must be released on live.activity interrupt"
+        );
+        assert!(
+            c.queue.is_empty(),
+            "queued commands must be cleared on live.activity interrupt"
+        );
+        assert!(c.wake.is_none());
+        let fence_ts = c.final_gate().last_interrupt_ts();
+        assert!(fence_ts > 0.0);
+        assert_eq!(c.final_gate().min_accepted_epoch(), 4);
+
+        // A stale command referencing pre-interrupt frame_ts or older epoch is vetoed with zero delivery.
+        drain(&mut peer);
+        let posted_before = h.posted.borrow().len();
+        let res = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([
+                {"cmd_id": "stale_ts", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": (fence_ts - 0.001).max(0.0), "epoch": 4},
+                {"cmd_id": "stale_ep", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": fence_ts + 1.0, "epoch": 3}
+            ]),
+        );
+        assert_eq!(res[0]["ok"], false);
+        assert_eq!(res[0]["error"], "stale_context");
+        assert_eq!(res[0]["observed"]["posted"], "0");
+        assert_eq!(res[1]["ok"], false);
+        assert_eq!(res[1]["error"], "stale_context");
+        assert_eq!(res[1]["observed"]["posted"], "0");
+        assert_eq!(h.posted.borrow().len(), posted_before);
+
+        // Capture a fresh post-interrupt frame, then hold ctrl; default cancel_actions (omitted)
+        // with interrupted=true also cancels actions & releases held keys.
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        let r_hold = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{"cmd_id": "h2", "line": "hold ctrl", "mode": "drive", "seq": 2, "frame_seq": 2, "frame_ts": fence_ts + 1.0, "epoch": 4}]),
+        );
+        assert_eq!(r_hold[0]["ok"], true);
+        assert_eq!(h.held.borrow().names(), vec!["ctrl"]);
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s1"),
+            1.3,
+            14,
+            &json!({"who": "agent", "active": false, "interrupted": true}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert!(h.held.borrow().is_empty());
+    }
+
+    #[test]
+    fn batch_readonly_blocks_regular_override_private_click_after_click_and_single_window() {
+        // 1. Regular command attempting readonly_mode: false inside readonly_mode: true batch.
+        let (end, mut peer) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [
+                    {"cmd_id": "override_try", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "readonly_mode": false}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert!(h.posted.borrow().is_empty());
+
+        // 2. Guarded private_click_seq inside readonly_mode: true batch.
+        let (mut c, mut peer, h, _) = private_click_client(true);
+        c.start_seed_live("Raixis-Qwen").unwrap();
+        assert!(c.capture_once().unwrap()); // seq 1
+        assert!(c.capture_once().unwrap()); // seq 2
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            2,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [
+                    {"cmd_id": "pc1", "line": "click 10 20", "mode": "background", "seq": 1, "frame_seq": 1, "private_click_seq": 2}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert!(h.posted.borrow().is_empty());
+
+        // 3. Bound after_click inside readonly_mode: true batch.
+        let (mut c, mut peer, _h, _, handle) = bind_at_seq1();
+        assert!(c.capture_once().unwrap()); // seq 2
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            3,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [btype("bt1", "hello", 2, "c1")]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert!(handle.inserted.borrow().is_empty());
+
+        // 4. single_window: true arrow inside readonly_mode: true batch.
+        struct SwInput(Box<dyn crate::backend::Input>, std::rc::Rc<std::cell::Cell<usize>>);
+        impl crate::backend::Input for SwInput {
+            fn supports_guarded_keys(&self) -> bool {
+                true
+            }
+            fn guarded_arrow(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _target: TargetBinding,
+            ) -> Result<&'static str, String> {
+                self.1.set(self.1.get() + 1);
+                Ok("guarded-arrow")
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[plan::PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+        }
+        let (mut backends, handles) = fakes::backends(Some(APP));
+        handles.tree.borrow_mut().push(save(Some(0xA0)));
+        let arrows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        backends.input = Box::new(SwInput(backends.input, arrows.clone()));
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            4,
+            &json!({
+                "readonly_mode": true,
+                "cmds": [
+                    {"cmd_id": "sw_ro", "line": "press left", "seq": 1, "frame_seq": 1, "mode": "background", "single_window": true}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let results = drain(&mut peer);
+        let r = &results[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "readonly_mode");
+        assert_eq!(r["observed"]["posted"], "0");
+        assert_eq!(arrows.get(), 0);
     }
 }

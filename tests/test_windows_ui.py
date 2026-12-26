@@ -1,6 +1,8 @@
 """Private process-pipe tests. No hardware, microphone or paid calls."""
 
 import asyncio
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from freefall.server import windows_ui as ui
@@ -188,3 +190,14 @@ def test_windows_ui_receive_forwards_live_text_only_for_open_owner_session(monke
     monkeypatch.setattr(ui, "_session", SimpleNamespace(_closed=True, owner=True, live=live))
     ui._receive({"live_text": "浏览器"})
     assert submitted == ["微信"]
+
+
+def test_windows_tauri_settings_window_is_capturable():
+    conf_path = Path(__file__).resolve().parents[1] / "clients" / "windows-app" / "src-tauri" / "tauri.conf.json"
+    conf = json.loads(conf_path.read_text(encoding="utf-8"))
+    windows = {w["label"]: w for w in conf["app"]["windows"]}
+    # Settings (`main`) must stay capturable so remote streaming / screenshot users
+    # can open Settings and toggle floating overlay visibility (#286).
+    assert windows["main"]["contentProtected"] is False
+    assert windows["island"]["contentProtected"] is True
+    assert windows["ink"]["contentProtected"] is True

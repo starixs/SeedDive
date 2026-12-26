@@ -1782,6 +1782,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="allow listening on a non-loopback host (requires FREEFALL_OWNER_TOKEN)",
+    )
     serve.add_argument("--provider", help=provider_help)
     key_env(serve)
     for key in ("decider", "stt", "config"):
@@ -2189,7 +2194,8 @@ async def until_terminated(coro):
 
 
 def cmd_serve(args):
-    from freefall.server import serve
+    from freefall.config import _is_loopback
+    from freefall.server import OWNER_TOKEN_ENV, serve
 
     cfg = _command_config(args)
     # A port outside 0-65535 reaches bind() as an OverflowError traceback, and
@@ -2199,10 +2205,28 @@ def cmd_serve(args):
         print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
         return 2
     try:
-        socket.getaddrinfo(args.host, args.port, type=socket.SOCK_STREAM)
+        addr_infos = socket.getaddrinfo(args.host, args.port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
         return 2
+    resolved_hosts = [info[4][0] for info in (addr_infos or ()) if info and len(info) >= 5 and info[4]]
+    is_loopback_target = _is_loopback(args.host) and (
+        not resolved_hosts or all(_is_loopback(addr) for addr in resolved_hosts)
+    )
+    if not is_loopback_target:
+        if not getattr(args, "allow_remote", False):
+            print(
+                f"error: refusing to listen on non-loopback host {args.host!r} without --allow-remote",
+                file=sys.stderr,
+            )
+            return 2
+        owner_token = os.environ.get(OWNER_TOKEN_ENV, "").strip()
+        if not owner_token or len(owner_token) < 32:
+            print(
+                f"error: --allow-remote requires {OWNER_TOKEN_ENV} (at least 32 characters)",
+                file=sys.stderr,
+            )
+            return 2
     if _is_raixis_spec(cfg.provider) and not _require_cli_login():
         return 3
     if getattr(args, "runs_dir", None):

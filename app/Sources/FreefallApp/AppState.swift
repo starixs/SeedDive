@@ -755,6 +755,7 @@ final class AppState: ObservableObject {
     var confirmationWait: Double { Double(live ? Self.liveConfirmationSeconds : countdown) }
     @Published var live = false {
         didSet {
+            audioWatchLock.withLock { audioLiveActive = live }
             session?.confirmCountdown = confirmationWait
             if live { pausedByIdleSilence = false }
             refreshIdleSilenceTimer()
@@ -1466,16 +1467,25 @@ final class AppState: ObservableObject {
     }
     var session: ClientSession? {
         didSet {
+            if let prev = oldValue, prev !== session {
+                lastSessionMediaStats = DiagnosticReport.MediaStats(
+                    sentFrames: prev.connection.sentFrames,
+                    droppedFrames: prev.connection.droppedFrames,
+                    sentEvents: prev.connection.sentEvents
+                )
+                lastSessionFinalReviewStats = prev.finalReviewGate.stats
+            }
+            audioWatchLock.withLock {
+                audioSessionRef = session
+                if oldValue !== session, live, usesSkydive, oldValue != nil {
+                    audioTarget = nil
+                    qwenOpeningAudio = nil
+                }
+            }
             if oldValue !== session, oldValue != nil { replay.disconnected() }
             if oldValue !== session && drainingLiveTask { drainingLiveTask = false }
             if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
             if oldValue !== session, live, usesSkydive {
-                if oldValue != nil {
-                    audioWatchLock.withLock {
-                        audioTarget = nil
-                        qwenOpeningAudio = nil
-                    }
-                }
                 // Keep a cold start's first words. A replacement session gets
                 // a clean packet boundary even when the mic never stopped.
                 if session != nil, audioWatchLock.withLock({ qwenOpeningAudio == nil }) {
@@ -1485,8 +1495,19 @@ final class AppState: ObservableObject {
             }
         }
     }
+    var clientLogs: ClientLogStore = .shared
+    var lastSessionMediaStats: DiagnosticReport.MediaStats?
+    var lastSessionFinalReviewStats: FinalReviewStats?
     let mic: any MicrophoneStreaming
-    var audioSeq: UInt32 = 0
+    private var _audioSeq: UInt32 = 0
+    var audioSeq: UInt32 {
+        get { audioWatchLock.withLock { _audioSeq } }
+        set { audioWatchLock.withLock { _audioSeq = newValue } }
+    }
+    private func nextAudioSeqLocked() -> UInt32 {
+        _audioSeq &+= 1
+        return _audioSeq
+    }
     /// Monotonic clock for the microphone arrival watchdog; replaced in tests.
     var audioClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// Runs repeated audio arrival checks while capture is active; returns a
@@ -1504,6 +1525,9 @@ final class AppState: ObservableObject {
     private var voiceRetryCount = 0
     private var connectedSince: TimeInterval?
     var reconnectingVoice: Bool { live && !liveReady && voiceRetryCount > 0 }
+    /// Synchronized mirrors of `session` and `live` for background audio callbacks.
+    private weak var audioSessionRef: ClientSession?
+    private var audioLiveActive = false
     /// Set only by a fresh Live acknowledgement for the current capture.
     /// The mic callback reads it under audioWatchLock.
     private weak var doubaoAudioSession: ClientSession?
@@ -2574,8 +2598,8 @@ final class AppState: ObservableObject {
                     if matched {
                         self.audioTarget = s
                         if let start = self.qwenOpeningAudio, !start.isEmpty {
-                            self.audioSeq &+= 1
-                            s.sendAudio(start, seq: self.audioSeq)
+                            let seq = self.nextAudioSeqLocked()
+                            s.sendAudio(start, seq: seq)
                         }
                     } else {
                         self.audioTarget = nil
@@ -3061,6 +3085,8 @@ final class AppState: ObservableObject {
         audioWatchLock.lock()
         audioGeneration &+= 1
         let gen = audioGeneration
+        audioSessionRef = session
+        audioLiveActive = live
         doubaoAudioSession = nil
         audioTarget = isSeedPTT ? session : nil
         qwenOpeningAudio = waitForQwen ? Data() : nil
@@ -3068,7 +3094,7 @@ final class AppState: ObservableObject {
         audioWatchLock.unlock()
         mic.onLevel = { [weak self] lv in
             let apply = {
-                guard let self, self.audioGeneration == gen else { return }
+                guard let self, self.audioWatchLock.withLock({ self.audioGeneration == gen }) else { return }
                 self.overlay.model.setMicLevel(lv)
                 let bars = min(5, max(0, Int(ceil((lv.isFinite ? min(1, max(0, lv)) : 0) * 7))))
                 if self.micBars != bars { self.micBars = bars }
@@ -3093,10 +3119,17 @@ final class AppState: ObservableObject {
                 self.noteAudio(gen, at: self.audioClock())
                 guard let accepted else { return }
                 DispatchQueue.main.async { [weak self, weak accepted] in
-                    guard let self, let accepted, self.live, self.audioGeneration == gen,
-                          self.streamGeneration == stream, self.session === accepted, self.doubaoAudioSession === accepted else { return }
-                    self.audioSeq &+= 1
-                    accepted.sendLiveMicrophone(c, seq: self.audioSeq, capturedAt: capturedAt)
+                    guard let self, let accepted else { return }
+                    let seq: UInt32? = self.audioWatchLock.withLock {
+                        guard self.audioLiveActive,
+                              self.audioGeneration == gen,
+                              self.streamGeneration == stream,
+                              self.audioSessionRef === accepted,
+                              self.doubaoAudioSession === accepted else { return nil }
+                        return self.nextAudioSeqLocked()
+                    }
+                    guard let seq, self.live, self.session === accepted else { return }
+                    accepted.sendLiveMicrophone(c, seq: seq, capturedAt: capturedAt)
                 }
                 return
             }
@@ -3105,15 +3138,15 @@ final class AppState: ObservableObject {
                 self.audioWatchLock.withLock {
                     guard self.audioGeneration == gen else { return }
                     if let target = self.audioTarget {
-                        self.audioSeq &+= 1
-                        target.sendAudio(c, seq: self.audioSeq)
+                        let seq = self.nextAudioSeqLocked()
+                        target.sendAudio(c, seq: seq)
                     } else if let count = self.qwenOpeningAudio?.count {
                         if count + c.count <= SpeechFallback.maxBytes {
                             self.qwenOpeningAudio?.append(c)
                         } else {
                             self.qwenOpeningAudio = nil
                             DispatchQueue.main.async { [weak self] in
-                                guard let self, self.audioGeneration == gen, self.live else { return }
+                                guard let self, self.audioWatchLock.withLock({ self.audioGeneration == gen }), self.live else { return }
                                 self.endLive(notify: true)
                                 self.overlay.model.showError(tr("语音连接超时，请重试", "Voice connection timed out. Try again."))
                             }
@@ -3121,9 +3154,13 @@ final class AppState: ObservableObject {
                     }
                 }
             } else {
-                if requiresLive && !self.live { return }
-                self.audioSeq &+= 1
-                self.session?.sendAudio(c, seq: self.audioSeq)
+                self.audioWatchLock.withLock {
+                    guard self.audioGeneration == gen else { return }
+                    if requiresLive && !self.audioLiveActive { return }
+                    guard let target = self.audioTarget ?? self.audioSessionRef else { return }
+                    let seq = self.nextAudioSeqLocked()
+                    target.sendAudio(c, seq: seq)
+                }
             }
             self.noteAudio(gen, at: self.audioClock())
         }
@@ -3555,10 +3592,10 @@ final class AppState: ObservableObject {
         let delay = Double(1 << (voiceRetryCount - 1))
         liveDetail = tr("语音连接中断，正在重连", "Reconnecting voice")
         overlay.model.set(state: .idle)
-        let ticket = streamGeneration
+        let ticket = audioWatchLock.withLock { streamGeneration }
         let work = DispatchWorkItem { [weak self, weak client] in
             guard let self, let client, self.session === client, self.live,
-                  !self.liveReady, self.streamGeneration == ticket else { return }
+                  !self.liveReady, self.audioWatchLock.withLock({ self.streamGeneration == ticket }) else { return }
             self.voiceRetry = nil
             guard self.status == .connected, self.usesSeedRealtime || self.usesSkydive,
                   self.disclosureAccepted, self.doubaoLiveRefusal == nil, !self.needsTarget,
