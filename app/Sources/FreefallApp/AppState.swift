@@ -724,6 +724,10 @@ final class AppState: ObservableObject {
     }
     @Published var answerNote: String?
     @Published var questionOptions: [String] = []
+    /// Declarative A2UI-style micro-surfaces (ephemeral island card + top-right pinned widgets).
+    let surfaceStore = SurfaceStore()
+    var onSurfaceActionForTesting: ((UIAction) -> Void)?
+    var onSurfaceInsertForTesting: ((String) -> Void)?
     /// The card holds what went wrong (an error, a lost connection), not an
     /// answer: it says so and offers no Insert.
     @Published var answerIsProblem = false
@@ -1305,6 +1309,7 @@ final class AppState: ObservableObject {
         }
         brainSession = nil
         brainReportsTranscriptionOff = false
+        surfaceStore.handleScopeChange()
     }
 
     private var canRestoreDraft: Bool {
@@ -1407,11 +1412,28 @@ final class AppState: ObservableObject {
     func handleEscapePause() {
         let wasVoiceActive = live || awaitingLiveStart || wantsLive
         cancelCaptureInput()
+        surfaceStore.handleEscapeStop()
         if label == .thinking || label == .working { label = .paused }
         if usesUnifiedIsland && wasVoiceActive {
             listeningPaused = true
         }
         onEscapePause()
+    }
+
+    func sendSurfaceAction(_ action: UIAction) {
+        if let hook = onSurfaceActionForTesting {
+            hook(action)
+            return
+        }
+        session?.sendUIAction(action)
+    }
+
+    func sendSurfaceInsert(_ text: String) {
+        if let hook = onSurfaceInsertForTesting {
+            hook(text)
+            return
+        }
+        _ = session?.insertAnswer(text)
     }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
@@ -1730,6 +1752,12 @@ final class AppState: ObservableObject {
             }
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        surfaceStore.onAction = { [weak self] action in
+            self?.sendSurfaceAction(action)
+        }
+        surfaceStore.onInsertText = { [weak self] text in
+            self?.sendSurfaceInsert(text)
+        }
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -2754,6 +2782,14 @@ final class AppState: ObservableObject {
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
         }
+        s.events.uiSurface = { [weak self, weak s] surface in
+            guard let self, let s, self.session === s else { return }
+            self.surfaceStore.apply(surface)
+        }
+        s.events.uiSurfaceClose = { [weak self, weak s] close in
+            guard let self, let s, self.session === s else { return }
+            self.surfaceStore.close(close)
+        }
         // Live text is cumulative. Keep it visible on the island even when
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
@@ -2770,6 +2806,7 @@ final class AppState: ObservableObject {
                     if line.acting != true { self.clearTaskFeedback() }
                     self.answer = nil
                     self.questionOptions = []
+                    self.surfaceStore.dismissEphemeral()
                     if self.turnProgress == .question { self.progress(.thinking) }
                 }
                 return

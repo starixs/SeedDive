@@ -24,7 +24,7 @@
   },
   "x-modes": ["drive", "background"],
   "x-default-mode": "drive",
-  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "frame.inspect", "vision.tile_grid", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "input.open_app", "audio.fallback_id"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "frame.inspect", "vision.tile_grid", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "input.open_app", "audio.fallback_id", "ui.surface.v1", "ui.pinned.v1"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "local_ax_guard_cancelled", "local_ax_guard_timeout", "local_ax_guard_confirm", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -76,10 +76,10 @@
         "type": {"enum": [
           "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
-          "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
+          "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set", "ui.action",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
-          "live.state", "live.transcript", "live.activity", "ax.query", "frame.request"
+          "live.state", "live.transcript", "live.activity", "ax.query", "frame.request", "ui.surface", "ui.surface.close"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
         "session": {"type": ["string", "null"], "maxLength": 128},
@@ -104,6 +104,7 @@
         {"if": {"properties": {"type": {"const": "routines.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/RoutinesSet"}}}},
         {"if": {"properties": {"type": {"const": "answer.insert"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AnswerInsert"}}}},
         {"if": {"properties": {"type": {"const": "draw.event"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/DrawEvent"}}}},
+        {"if": {"properties": {"type": {"const": "ui.action"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/UIAction"}}}},
         {"if": {"properties": {"type": {"const": "session.created"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SessionCreated"}}}},
         {"if": {"properties": {"type": {"const": "computer.label.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LabelUpdated"}}}},
         {"if": {"properties": {"type": {"const": "computer.commands"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Commands"}}}},
@@ -118,7 +119,9 @@
         {"if": {"properties": {"type": {"const": "live.transcript"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveTranscript"}}}},
         {"if": {"properties": {"type": {"const": "live.activity"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveActivity"}}}},
         {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}},
-        {"if": {"properties": {"type": {"const": "frame.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FrameRequest"}}}}
+        {"if": {"properties": {"type": {"const": "frame.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FrameRequest"}}}},
+        {"if": {"properties": {"type": {"const": "ui.surface"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/UISurface"}}}},
+        {"if": {"properties": {"type": {"const": "ui.surface.close"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/UISurfaceClose"}}}}
       ]
     },
     "BrainEnvelope": {
@@ -740,6 +743,135 @@
         "max_edge": {"type": "integer", "minimum": 1280, "maximum": 4096}
       },
       "examples": [{"max_edge": 2048}]
+    },
+    "UIAction": {
+      "x-events": ["ui.action"], "x-direction": "client-to-brain", "x-swift": "UIAction",
+      "description": "Structured user interaction event emitted from a declared micro-surface button or timer finish hook. Treated by the brain as structured user input and never bypasses safety gates or confirmations.",
+      "type": "object", "required": ["surface_id", "action"], "additionalProperties": false,
+      "properties": {
+        "surface_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+        "action": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+        "epoch": {"type": "integer", "minimum": 0},
+        "context": {"type": "object"}
+      },
+      "examples": [
+        {"surface_id": "countdown_1", "action": "timer_done", "epoch": 3},
+        {"surface_id": "choice_1", "action": "select_item", "epoch": 5, "context": {"choice": "微信"}}
+      ]
+    },
+    "UISurface": {
+      "x-events": ["ui.surface"], "x-direction": "brain-to-client", "x-swift": "UISurface",
+      "description": "Declarative A2UI-style micro-surface rendered natively by clients advertising ui.surface.v1 (and ui.pinned.v1 for corner_pill/pinned widgets). Carries only whitelisted component data, never executable code, and never replaces confirm.request or OS permission dialogs.",
+      "type": "object", "required": ["surface_id", "op", "placement", "lifecycle", "fallback_text"], "additionalProperties": false,
+      "properties": {
+        "surface_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+        "op": {"enum": ["upsert", "patch_data"]},
+        "placement": {"enum": ["island", "corner_pill"]},
+        "lifecycle": {"enum": ["ephemeral", "pinned"]},
+        "epoch": {"type": "integer", "minimum": 0},
+        "ttl_ms": {"type": "integer", "minimum": 0, "maximum": 86400000},
+        "fallback_text": {"type": "string", "minLength": 1, "maxLength": 500},
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": ["id", "type"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1, "maxLength": 64},
+              "type": {"type": "string", "minLength": 1, "maxLength": 32}
+            }
+          }
+        },
+        "data": {"type": "object"}
+      },
+      "examples": [
+        {
+          "surface_id": "countdown_1",
+          "op": "upsert",
+          "placement": "corner_pill",
+          "lifecycle": "pinned",
+          "epoch": 3,
+          "fallback_text": "已开始 10 秒倒计时。",
+          "components": [
+            {"id": "root", "type": "Row", "gap": "sm", "justify": "between", "children": ["timer", "controls"]},
+            {"id": "timer", "type": "Countdown", "duration_ms": 10000, "label": "倒计时", "sound_on_end": true},
+            {"id": "controls", "type": "Row", "gap": "sm", "children": ["pause", "close"]},
+            {"id": "pause", "type": "Button", "label": "暂停", "tone": "secondary", "local_op": {"target": "timer", "op": "toggle_pause"}},
+            {"id": "close", "type": "Button", "label": "关闭", "tone": "secondary", "local_op": {"target": "surface", "op": "dismiss"}}
+          ]
+        },
+        {
+          "surface_id": "status_1",
+          "op": "upsert",
+          "placement": "island",
+          "lifecycle": "ephemeral",
+          "epoch": 4,
+          "ttl_ms": 15000,
+          "fallback_text": "准备就绪。",
+          "data": {"summary": "准备就绪"},
+          "components": [
+            {"id": "root", "type": "Column", "gap": "sm", "children": ["title", "ok"]},
+            {"id": "title", "type": "Text", "text": {"@path": "/summary"}, "style": "title"},
+            {"id": "ok", "type": "Button", "label": "继续", "tone": "primary", "action": {"name": "continue"}}
+          ]
+        },
+        {
+          "surface_id": "status_1",
+          "op": "patch_data",
+          "placement": "island",
+          "lifecycle": "ephemeral",
+          "epoch": 4,
+          "fallback_text": "已完成。",
+          "data": {"summary": "已完成"}
+        },
+        {
+          "surface_id": "checklist_1",
+          "op": "upsert",
+          "placement": "corner_pill",
+          "lifecycle": "pinned",
+          "epoch": 5,
+          "fallback_text": "待办清单：发周报、回邮件",
+          "components": [
+            {"id": "root", "type": "Column", "gap": "sm", "children": ["list"]},
+            {"id": "list", "type": "Checklist", "title": "今日待办", "items": [
+              {"id": "t1", "text": "发周报", "checked": false},
+              {"id": "t2", "text": "回邮件", "checked": true}
+            ]}
+          ]
+        },
+        {
+          "surface_id": "choices_1",
+          "op": "upsert",
+          "placement": "island",
+          "lifecycle": "ephemeral",
+          "epoch": 6,
+          "fallback_text": "请选择联系人：张明 / 张铭",
+          "components": [
+            {"id": "root", "type": "Column", "gap": "sm", "children": ["kv", "choices"]},
+            {"id": "kv", "type": "KeyValue", "items": [{"label": "邮箱", "value": "ming@example.com", "copyable": true, "insertable": true}]},
+            {"id": "choices", "type": "ChoiceList", "action": "select_contact", "items": [
+              {"id": "c1", "title": "张明", "subtitle": "产品组 · 刚刚活跃", "badge": "微信"},
+              {"id": "c2", "title": "张铭", "subtitle": "研发组 · 昨天", "badge": "飞书"}
+            ]}
+          ]
+        }
+      ]
+    },
+    "UISurfaceClose": {
+      "x-events": ["ui.surface.close"], "x-direction": "brain-to-client", "x-swift": "UISurfaceClose",
+      "description": "Explicitly closes one surface by id, or all ephemeral surfaces when surface_id is \"*\". Set include_pinned=true only when explicitly dismissing pinned widgets too.",
+      "type": "object", "required": ["surface_id"], "additionalProperties": false,
+      "properties": {
+        "surface_id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "include_pinned": {"type": "boolean"},
+        "reason": {"type": "string", "maxLength": 120}
+      },
+      "examples": [
+        {"surface_id": "countdown_1"},
+        {"surface_id": "*", "include_pinned": false, "reason": "turn_superseded"}
+      ]
     }
   }
 }

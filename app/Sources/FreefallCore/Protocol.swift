@@ -25,6 +25,8 @@ public enum EventType {
     public static let answerInsert = "answer.insert"
     /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
     public static let drawEvent = "draw.event"
+    /// User interaction or timer callback emitted from an active micro-surface.
+    public static let uiAction = "ui.action"
     // brain -> client
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
@@ -42,6 +44,8 @@ public enum EventType {
     public static let taskUpdated = "task.updated"
     public static let clockReport = "clock.report"
     public static let error = "error"
+    public static let uiSurface = "ui.surface"
+    public static let uiSurfaceClose = "ui.surface.close"
 }
 
 /// `{"type", "id", "session", "ts", "data"}`.
@@ -941,6 +945,58 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
         self.message = message
         self.speech_fallback = speech_fallback
         self.audio_end_id = audio_end_id
+    }
+}
+
+public struct UIAction: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var action: String
+    public var epoch: Int?
+    public var context: JSONValue?
+
+    public init(surfaceID: String, action: String, epoch: Int? = nil, context: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.action = action
+        self.epoch = epoch
+        self.context = context
+    }
+}
+
+public struct UISurface: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var op: String          // upsert | patch_data
+    public var placement: String   // island | corner_pill
+    public var lifecycle: String   // ephemeral | pinned
+    public var epoch: Int?
+    public var ttl_ms: Int?
+    public var fallback_text: String
+    public var components: [JSONValue]?
+    public var data: JSONValue?
+
+    public init(surfaceID: String, op: String = "upsert", placement: String, lifecycle: String,
+                epoch: Int? = nil, ttlMs: Int? = nil, fallbackText: String,
+                components: [JSONValue]? = nil, data: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.op = op
+        self.placement = placement
+        self.lifecycle = lifecycle
+        self.epoch = epoch
+        self.ttl_ms = ttlMs
+        self.fallback_text = fallbackText
+        self.components = components
+        self.data = data
+    }
+}
+
+public struct UISurfaceClose: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var include_pinned: Bool?
+    public var reason: String?
+
+    public init(surfaceID: String, includePinned: Bool? = nil, reason: String? = nil) {
+        self.surface_id = surfaceID
+        self.include_pinned = includePinned
+        self.reason = reason
     }
 }
 

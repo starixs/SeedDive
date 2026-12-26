@@ -2004,6 +2004,42 @@ function island(){
     return true;
   }
   let activeConfirmId="", confirmTick=null;
+  const surfaceSlot=$("surfaceSlot");
+  const islandSurfaceStore=globalThis.StarDiveSurface?globalThis.StarDiveSurface.createStore({
+    onAction(payload){
+      Promise.resolve(invoke("ui_action",{
+        surfaceId:payload.surface_id,
+        action:payload.action,
+        epoch:payload.epoch??null,
+        context:payload.context??null,
+      })).catch(()=>{});
+    },
+    onInsert(text){
+      Promise.resolve(invoke("answer_insert",{text})).catch(()=>{});
+    },
+    onChange(){renderIslandSurface();},
+  }):null;
+  function renderIslandSurface(){
+    if(!surfaceSlot||!islandSurfaceStore)return;
+    const entry=islandSurfaceStore.ephemeral;
+    surfaceSlot.replaceChildren();
+    if(!entry){
+      surfaceSlot.hidden=true;
+      pill.classList?.toggle("has-surface",false);
+      Promise.resolve(invoke("island_resize",{height:82})).catch(()=>{});
+      return;
+    }
+    clearChoices();
+    surfaceSlot.appendChild(globalThis.StarDiveSurface.renderEntryDom(document,entry,islandSurfaceStore,{compact:false}));
+    surfaceSlot.hidden=false;
+    clearTimeout(collapse);
+    pill.dataset.reply="true";
+    pill.classList?.toggle("has-surface",true);
+    requestAnimationFrame?.(()=>{
+      const h=Math.max(150,Math.min(350,Math.ceil(pill.scrollHeight)+14));
+      Promise.resolve(invoke("island_resize",{height:h})).catch(()=>{});
+    });
+  }
   function clearConfirm(matchId=""){
     if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
     activeConfirmId="";
@@ -2597,8 +2633,11 @@ function island(){
   });
   listen("confirm_request",({payload:m})=>showConfirm(m));
   listen("confirm_dismiss",({payload:m})=>clearConfirm(String(m?.confirmId||"")));
+  listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
+  listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
+  listen("ui_surface_escape",()=>{islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",()=>{
-    generation++;clearChoices();clearConfirm();stopSpeech();
+    generation++;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);

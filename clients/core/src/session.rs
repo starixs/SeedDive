@@ -41,6 +41,10 @@ pub struct ClientConfig {
     pub confirmations: Option<bool>,
     /// Advertise `"live"` and `"voice.out"` capabilities in `session.create`.
     pub advertise_live: bool,
+    /// Advertise `"ui.surface.v1"` (ephemeral island micro-surfaces) in `session.create`.
+    pub advertise_ui_surface: bool,
+    /// Advertise `"ui.pinned.v1"` (top-right pinned desktop widgets) in `session.create`.
+    pub advertise_ui_pinned: bool,
     /// Render native overlay pointer/glass-cursor/ripple feedback for pointer actions.
     pub pointer_visual: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
@@ -62,6 +66,8 @@ impl ClientConfig {
             confirm_risky: true,
             confirmations: None,
             advertise_live: false,
+            advertise_ui_surface: false,
+            advertise_ui_pinned: false,
             pointer_visual: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
@@ -646,6 +652,12 @@ impl<T: Transport> Client<T> {
             capabilities.push(CAPABILITIES[2].to_string()); // "live"
             capabilities.push(CAPABILITIES[3].to_string()); // "voice.out"
         }
+        if self.cfg.advertise_ui_surface {
+            capabilities.push("ui.surface.v1".into());
+            if self.cfg.advertise_ui_pinned {
+                capabilities.push("ui.pinned.v1".into());
+            }
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -815,6 +827,20 @@ impl<T: Transport> Client<T> {
                 approved,
             },
         )
+    }
+
+    /// Forward a structured `ui.action` emitted from a declarative micro-surface.
+    pub fn send_ui_action(&mut self, action: &UiAction) -> Result<(), String> {
+        self.send(ev::UI_ACTION, action)
+    }
+
+    /// Ask the brain to insert `text` into the focused field through the safety gate (`answer.insert`).
+    pub fn send_answer_insert(&mut self, text: &str) -> Result<(), String> {
+        let trimmed: String = text.trim().chars().take(2000).collect();
+        if trimmed.is_empty() {
+            return Err("empty answer insert".into());
+        }
+        self.send(ev::ANSWER_INSERT, &brain::AnswerInsert { text: trimmed })
     }
 
     /// Start live voice mode over the persistent WebSocket connection.
@@ -1520,7 +1546,11 @@ impl<T: Transport> Client<T> {
                     self.flush_voice();
                 }
             }
-            BrainEvent::LiveTranscript(_) | BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::LiveTranscript(_)
+            | BrainEvent::TaskUpdated(_)
+            | BrainEvent::UiSurface(_)
+            | BrainEvent::UiSurfaceClose(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
