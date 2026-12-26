@@ -86,7 +86,7 @@ from ..skydive.dsl import (
     plain_reply,
     resolve_overlay_color,
 )
-from ..skydive.fast_lane import FastLanePlan, match_fast_lane, plan_fast_lane
+from ..skydive.fast_lane import match_fast_lane, plan_fast_lane
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
 from ..skydive.memory_policy import (
@@ -130,7 +130,9 @@ from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
 
 if TYPE_CHECKING:
+    from ..server.dispatch import LiveStep
     from ..server.windows_click import WindowsField
+    from ..skydive.fast_lane import FastLanePlan
 
 _log = logging.getLogger(__name__)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
@@ -2296,6 +2298,7 @@ class QwenDirectLiveAgent:
                     self.stats["roi_blocks"] += 1
                     return False
 
+        memory_revision = self.context.revoke_generation
         # Retire pre-streamed audio via LazyTransport ONLY after fast-lane has confirmed takeover.
         if prestreamed_audio:
             await self._retire_prestreamed_audio("local_fast_lane")
@@ -2352,13 +2355,31 @@ class QwenDirectLiveAgent:
         # The Windows text host stops capture and returns the answer at Listening.
         # Keep that boundary after foreground verification and the final reply.
         try:
-            return await self._settle_fast_lane(planned, step, cleaned, results, text_input, windows_open)
+            return await self._settle_fast_lane(
+                planned,
+                step,
+                cleaned,
+                results,
+                text_input,
+                windows_open,
+                turn_authority=turn_authority,
+                memory_revision=memory_revision,
+            )
         finally:
             if defer_idle and not self._closed and not self.s.stopping:
                 await self.s.label("Listening")
 
     async def _settle_fast_lane(
-        self, planned: FastLanePlan, step: Any, cleaned: str, results: list[str], text_input: bool, windows_open: bool
+        self,
+        planned: FastLanePlan,
+        step: LiveStep,
+        cleaned: str,
+        results: list[str],
+        text_input: bool,
+        windows_open: bool,
+        *,
+        turn_authority: _TurnAuthority,
+        memory_revision: int,
     ) -> bool:
         intent, raw_frame = planned.intent, step.source
         acknowledged = step.acknowledged_at is not None
@@ -2371,6 +2392,8 @@ class QwenDirectLiveAgent:
                 acknowledged = False
                 step.error = "effect_unknown"
         if not acknowledged and step.error == "local_ax_guard_confirm" and step.confirm_pending is not None:
+            if self._turn_block_reason(turn_authority):
+                return True
             tok, summary = step.confirm_pending
             cmd0 = planned.commands[0]
             line0 = planned.lines[0]
@@ -2430,8 +2453,9 @@ class QwenDirectLiveAgent:
             self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
             self._unconfirmed = ""
             # Record action in ContextManager so subsequent cloud turns remain coherent.
-            for line in planned.lines:
-                self.context.remember_action(line, "ok")
+            if self.context.revoke_generation == memory_revision:
+                for line in planned.lines:
+                    self.context.remember_action(line, "ok")
             if windows_fg is not None:
                 self._opened, self._opened_windows_fg = step.opened, windows_fg
             elif intent.kind == "open" and step.opened and planned.commands:

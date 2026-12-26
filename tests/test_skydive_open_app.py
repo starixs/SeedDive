@@ -687,3 +687,44 @@ def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("clear", ["memory", "permission", "neither"])
+def test_windows_fast_lane_finishes_under_the_original_turn(monkeypatch, clear):
+    from unittest.mock import Mock
+
+    async def run():
+        s, _, peer = setup(monkeypatch)
+        s.platform = "windows"
+        s.capabilities.update({"input.open_app", "ax.query"})
+        s.media(HEADER.pack(1, 1.0, 1) + _jpeg(640, 400, (20, 40, 60)))
+        s.ring.newest().meta.update(meta_received=True, captured=1.0)
+        agent = QwenDirectLiveAgent(s)
+        remember = Mock()
+        monkeypatch.setattr(agent.context, "remember_action", remember)
+        sent = []
+
+        async def dispatch(lines, *, step):
+            sent.extend(lines)
+            step.sent = True
+            if clear == "memory":
+                step.acknowledged_at, step.client_at, step.error = s.clock.now(), 1.0, ""
+                agent.context.revoke_all(writer_active=True)
+                return ["ok"]
+            step.error = "local_ax_guard_confirm"
+            step.confirm_pending = ("one", "确认这一步")
+            if clear == "permission":
+                s._frame_generation += 1
+            return ["denied"]
+
+        monkeypatch.setattr(s, "live_act", dispatch)
+        try:
+            assert await agent._try_local_fast_lane("往下滑", text_input=True)
+            assert len(sent) == 1 and not peer.sent
+            assert (agent._pending_confirm is not None) == (clear == "neither")
+            remember.assert_not_called()
+            assert s.status == "Listening"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
