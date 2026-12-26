@@ -79,12 +79,12 @@ def test_unverified_type_keeps_followup_question(monkeypatch):
     assert client.answers == ["输入框里显示 7 吗？"]
 
 
-def test_a_changed_frame_does_not_authorize_retyping_the_same_text(monkeypatch):
+def test_repeated_type_is_dispatched_but_not_verified_by_a_changed_frame(monkeypatch):
     replies = ["type 7", "wait 0", 'type "7"', "done ok"]
     client, requests = asyncio.run(exercise(monkeypatch, replies))
-    assert client.commands == ['type "7"']
-    assert len(requests) == 3
-    assert client.answers == ["无法核实上一步是否生效，为防重复执行已停止。"]
+    assert client.commands == ['type "7"'] * 2
+    assert len(requests) == 4
+    assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
 
 
 def test_new_utterance_can_request_the_same_text_again(monkeypatch):
@@ -188,10 +188,12 @@ def test_visible_change_resets_waits_but_compression_noise_does_not():
 def test_unconfirmed_input_takes_priority_over_progress_hints(monkeypatch, outcome):
     client, requests = asyncio.run(exercise(monkeypatch, ["scroll 500 500 0 5"] * 6, limit=1, outcome=outcome))
     assert client.commands == ["scroll 320 200 0 5"] and len(requests) == 1
+    if outcome == "frozen":
+        assert len(client.answers) == 1 and "步数上限" in client.answers[0]
+        return
     expected = {
         "refused": "操作前目标画面发生变化，未执行该动作，已停止。",
         "missing": "未收到客户端执行回执，无法核实动作是否生效，为防误操作已停止。",
-        "frozen": "无法核实上一步是否生效，为防重复执行已停止。",
     }[outcome]
     assert client.answers == [expected]
 

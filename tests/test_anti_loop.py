@@ -1,4 +1,4 @@
-"""Behavior tests for structured failure memory and 16px anti-loop protection."""
+"""Behavior tests for structured failure memory and 16px click feedback."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from test_qwen_live_control import Client
 
 
 def test_task_progress_16px_pixel_boundary_and_screen_change_reset():
-    """Clicks <=16px apart on an unchanged frame trigger inspect on hit 2 and block hit 3; 17px or changed screen allowed."""
+    """Clicks <=16px apart on an unchanged frame trigger full-screen inspection. Changed screens reset the hint."""
     progress = TaskProgress()
     frame_a = _jpeg(1000, 1000, (120, 120, 120))
     frame_b = _jpeg(1000, 1000, (20, 220, 40))
@@ -27,25 +27,24 @@ def test_task_progress_16px_pixel_boundary_and_screen_change_reset():
 
     progress.observe_click(c1, frame_jpeg=frame_a, frame_w=1000, frame_h=1000, receipt="effect_unknown", failed=True)
     assert not progress.consume_inspect_flag()
-    assert progress.should_block_click(c2_inside, frame_jpeg=frame_a, frame_w=1000, frame_h=1000) is None
 
     # 2nd hit within 16px triggers inspect and anti-loop hint (model hint uses 0..1000 only, no px units).
     progress.observe_click(
         c2_inside, frame_jpeg=frame_a, frame_w=1000, frame_h=1000, receipt="effect_unknown", failed=True
     )
-    assert progress.consume_inspect_flag() == ("click_loop", (500, 500))
     hint = progress.next_hint(frame_a)
     assert "(500, 500)" in hint and "effect_unknown" in hint and "px" not in hint
 
-    # 3rd hit within 16px (even with double_click variant) is blocked; 17px adjacent control stays allowed.
-    assert progress.should_block_click(c3_dbl, frame_jpeg=frame_a, frame_w=1000, frame_h=1000) is not None
-    assert progress.should_block_click(c_outside, frame_jpeg=frame_a, frame_w=1000, frame_h=1000) is None
+    assert "全屏高清" in hint and progress.consume_inspect_flag() == ("click_loop", None)
+    progress.observe_click(c3_dbl, frame_jpeg=frame_a, frame_w=1000, frame_h=1000, receipt="ok", failed=False)
+    assert "连续 3 次" in progress.next_hint(frame_a)
+    assert progress.consume_inspect_flag() == ("click_loop", None)
+    progress.observe_click(c_outside, frame_jpeg=frame_a, frame_w=1000, frame_h=1000, receipt="ok", failed=False)
+    assert progress.next_hint(frame_a) == ""
+    assert progress.next_hint(frame_b) == "" and not progress.click_zones
 
-    # Genuine screen progression clears the stale dead zone.
-    assert progress.should_block_click(c3_dbl, frame_jpeg=frame_b, frame_w=1000, frame_h=1000) is None
 
-
-def test_dead_button_hits_same_16px_zone_at_most_twice_and_triggers_inspect():
+def test_repeated_button_clicks_trigger_inspect_and_allow_further_clicks():
     """Simulates a stubborn popup / unresponsive button where the model jitters coordinates by 2-8px."""
 
     class StubbornPopupClient:
@@ -100,7 +99,7 @@ def test_dead_button_hits_same_16px_zone_at_most_twice_and_triggers_inspect():
         replies = [
             "click 500 500\n",
             "click 505 504\n",  # 2nd hit within 16px -> triggers inspect + anti-loop hint
-            "click 496 502\n",  # 3rd hit within 16px -> MUST be blocked before desktop dispatch!
+            "click 496 502\n",
             "click 502 498\n",
         ]
         adapter = _StubAdapter(replies)
@@ -109,40 +108,37 @@ def test_dead_button_hits_same_16px_zone_at_most_twice_and_triggers_inspect():
         client.frame(1)
         try:
             await agent._run_utterance(bytes(640))
-            # Strictly <= 2 desktop clicks in the same 16px region (never spins to 16 steps!).
-            assert len(client.commands) == 2
-            assert agent.stats["steps"] == 3
+            assert len(client.commands) == 4
+            assert agent.stats["auto_inspect_steps"] >= 1
             assert "(500, 500)" in adapter.turn_texts[2] and "px" not in adapter.turn_texts[2]
             assert "局部高清放大视图" not in adapter.turn_texts[2]
-            assert any(f.reason == "loop_blocked_same_zone" for f in agent.context.failures)
-            assert any("同一区域连续点击无进展" in ans for ans in client.answers)
+            assert not agent.context.failures and client.answers == ["ok"]
 
-            # Follow-up "继续" on the SAME stubborn popup must STILL block a 3rd desktop click!
             adapter._replies = ["click 501 501\n"]
             await agent._run_utterance(None, "继续", text_input=True)
-            assert len(client.commands) == 2
+            assert len(client.commands) == 5
 
             # Switching to a genuinely different screen clears the stale avoid zone (zero false block!).
             s.media(HEADER.pack(1, 99.0, 99) + _jpeg(1000, 1000, (15, 220, 40)))
             adapter._replies = ["click 500 500\n", "done 新画面成功\n"]
             await agent._run_utterance(None, "点新页面按钮", text_input=True)
-            assert len(client.commands) == 3
+            assert len(client.commands) == 6
 
-            # Cross-utterance single clicks ("关闭新弹窗" 1 click -> "继续" 1 click -> "继续" 1 click) also cap at 2!
+            # New turns may request the same control again.
             client.commands.clear()
             client.frame(101)
             for prompt in ("关闭新弹窗", "继续", "继续"):
                 adapter._replies = ["click 500 500\n", "ask 继续吗\n"]
                 await agent._run_utterance(None, prompt, text_input=True)
-            assert len(client.commands) == 2
+            assert len(client.commands) == 3
         finally:
             await agent.close()
 
     asyncio.run(run())
 
 
-def test_structured_failures_recorded_for_roi_stale_and_effect_unknown():
-    """effect_unknown, stale_target, and skipped_roi_mutated all write structured avoid zones into ContextManager."""
+def test_uncertain_refusal_is_recorded_but_frozen_ack_is_not_a_failure():
+    """Only an ambiguous refusal without zero-delivery evidence remains a failure."""
 
     async def run():
         # 1. stale_target refusal
@@ -161,7 +157,7 @@ def test_structured_failures_recorded_for_roi_stale_and_effect_unknown():
         finally:
             await a1.close()
 
-        # 2. effect_unknown (frozen screen)
+        # 2. ACK with frozen screen
         c_frozen = Client("frozen")
         s2 = c_frozen.session
         a2 = s2.live = QwenDirectLiveAgent(
@@ -171,14 +167,14 @@ def test_structured_failures_recorded_for_roi_stale_and_effect_unknown():
         c_frozen.frame(1)
         try:
             await a2._run_utterance(bytes(640))
-            assert any(f.reason == "effect_unknown" and (f.x_norm, f.y_norm) == (250, 750) for f in a2.context.failures)
+            assert not a2.context.failures
             # A non-Qwen adapter must still receive full-screen coordinates on later turns.
             a2.adapter._replies.append("click 252 751\n")
             await a2._run_utterance(bytes(640))
             a2.adapter._replies.append("click 251 749\n")
             await a2._run_utterance(bytes(640))
-            assert c_frozen.commands == ["click 160 300", "click 161 300"]
-            assert a2.stats["last_error"] == "loop_blocked_same_zone"
+            assert c_frozen.commands == ["click 160 300", "click 161 300", "click 161 300"]
+            assert c_frozen.answers == ["ok"] * 3
         finally:
             await a2.close()
 
