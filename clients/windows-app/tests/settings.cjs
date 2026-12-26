@@ -82,6 +82,11 @@ const assets=path.resolve(__dirname,"../ui");
       }
       if(req.op==="notes"){
         const notes=window.notes??={};
+        const version=()=>String(window.noteRevision??0).padStart(64,"0");
+        if(["update","remove_line","remove"].includes(req.action)){
+          (window.noteWrites??=[]).push(JSON.parse(JSON.stringify(req)));
+          if(req.ifVersion!==version())return {conflict:true};
+        }
         if(req.action==="add")(notes[req.app]??=[]).push(req.text);
         if(req.action==="update"&&notes[req.app])notes[req.app][req.index]=req.text;
         if(req.action==="remove_line"&&notes[req.app]){
@@ -89,7 +94,8 @@ const assets=path.resolve(__dirname,"../ui");
           if(!notes[req.app].length)delete notes[req.app];
         }
         if(req.action==="remove")delete notes[req.app];
-        return {choices:["Sample"],notes};
+        if(req.action!=="read")window.noteRevision=(window.noteRevision??0)+1;
+        return {choices:["Sample"],notes:structuredClone(notes),versions:{Sample:version()}};
       }
       if(req.op==="funnel")return {ok:true,stage:req.stage};
       if(req.op==="whoami"){
@@ -415,8 +421,30 @@ const assets=path.resolve(__dirname,"../ui");
   await page.fill("#noteList .inlineEdit","只在这个应用里改过一次");
   await page.press("#noteList .inlineEdit","Enter");
   assert.match(await page.innerText("#noteList"),/只在这个应用里改过一次/);
-  await page.click('#noteList button[aria-label="删除这条备注"]');
-  await page.click('#noteList button[aria-label="删除这条备注"]');
+  const removeNote='#noteList button[aria-label="删除这条备注"]';
+  await page.click('#noteList button[aria-label="编辑这条备注"]');
+  await page.fill("#noteList .inlineEdit","未保存的草稿");
+  await page.evaluate(()=>{window.notes.Sample[0]="其他窗口的新内容";window.noteRevision++;});
+  await page.press("#noteList .inlineEdit","Enter");
+  assert.match(await page.innerText("#noteStatus"),/刷新会丢弃.*未保存的编辑/);
+  assert.equal(await page.inputValue("#noteList .inlineEdit"),"未保存的草稿");
+  assert.equal(await page.evaluate(()=>window.noteWrites.length),2);
+  await page.click("#noteStatus button");
+  assert.match(await page.innerText("#noteList"),/其他窗口的新内容/);
+  await page.click(removeNote);
+  await page.evaluate(()=>{window.notes.Sample.push("另一条");window.noteRevision++;});
+  await page.click(removeNote);
+  assert.match(await page.innerText("#noteStatus"),/重新选择/);
+  const attempts=await page.evaluate(()=>window.noteWrites);
+  assert.equal(attempts.length,3);
+  assert.equal(attempts[2].action,"remove_line");
+  assert.equal(attempts[2].index,0);
+  assert.doesNotMatch(JSON.stringify(attempts),/其他窗口的新内容|另一条|只在这个应用里生效/);
+  await page.click("#noteStatus button");
+  assert.deepEqual(await page.evaluate(()=>window.notes.Sample),["其他窗口的新内容","另一条"]);
+  await page.locator(removeNote).first().click();
+  await page.click(removeNote);
+  await page.click(removeNote);
   assert.equal(await page.innerText("#noteList"),"");
   await page.uncheck("#memoryOn");
   await page.fill("#memoryText","尚未添加");

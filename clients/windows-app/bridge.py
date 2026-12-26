@@ -2192,12 +2192,15 @@ def run(req, extra=b""):
             raise Failure("当前版本不支持此 API 密钥。")
         return key_settings(req)
     if op == "notes":
-        from freefall.app_notes import AppNotes
+        from freefall.app_notes import AppNotes, AppNotesConflict, notes_version
         from freefall.server.windows_memory import clean
 
         notes = AppNotes.in_data_dir(Path.home() / ".stardive")
         action, name, text, index = req.get("action"), req.get("app"), req.get("text"), req.get("index")
+        version = req.get("ifVersion")
         try:
+            if "ifVersion" in req and not isinstance(version, str):
+                raise ValueError
             current = apps()
             valid_names = (
                 {a.get("exec") or a["label"] for a in current}
@@ -2207,14 +2210,21 @@ def run(req, extra=b""):
             if action == "add" and name in valid_names and isinstance(text, str) and clean(text) == text.strip():
                 notes.add(name, text)
             elif action == "update" and isinstance(name, str) and isinstance(text, str) and clean(text) == text.strip():
-                notes.update_line(name, index, text)
+                notes.update_line(name, index, text, if_version=version)
             elif action == "remove_line" and isinstance(name, str):
-                notes.remove_line(name, index)
+                notes.remove_line(name, index, if_version=version)
             elif action == "remove":
-                notes.remove(name)
+                notes.remove(name, if_version=version)
             elif action != "read":
                 raise ValueError
-            return dict(notes=notes.all(), choices=[a.get("display_name") or a["label"] for a in current])
+            snapshot = notes.all()
+            return dict(
+                notes=snapshot,
+                versions={app: notes_version(lines) for app, lines in snapshot.items()},
+                choices=[a.get("display_name") or a["label"] for a in current],
+            )
+        except AppNotesConflict:
+            return dict(conflict=True)
         except (OSError, ValueError):
             raise Failure("请检查应用是否仍在运行，备注需为单行且不含敏感信息，每个应用最多 5 条。") from None
     if op == "memory":
