@@ -687,7 +687,10 @@ def test_login_via_browser_loopback_callback_validates_state_and_exchanges(monke
     account_calls: list[bool] = []
     store = FileCredentialStore(tmp_path / "raixis_session.json")
 
+    client: threading.Thread | None = None
+
     def fake_browser_open(url: str) -> bool:
+        nonlocal client
         captured["auth_url"] = url
         parts = urlsplit(url)
         qs = parse_qs(parts.query)
@@ -719,7 +722,9 @@ def test_login_via_browser_loopback_callback_validates_state_and_exchanges(monke
             captured["status_ok"] = status_ok
             captured["body_ok"] = body_ok
 
-        threading.Thread(target=drive_callback, daemon=True).start()
+        reader = threading.Thread(target=drive_callback, daemon=True)
+        reader.start()
+        client = reader
         return True
 
     def fake_exchange(code: str, verifier: str, **kwargs):
@@ -734,7 +739,13 @@ def test_login_via_browser_loopback_callback_validates_state_and_exchanges(monke
     monkeypatch.setattr(raixis_auth, "exchange_code", fake_exchange)
     monkeypatch.setattr(raixis_auth, "fetch_account", fake_fetch)
 
-    result = login_via_browser(store=store, timeout_s=5.0)
+    try:
+        result = login_via_browser(store=store, timeout_s=5.0)
+    finally:
+        # The server can finish before the client records the last response.
+        if client is not None:
+            client.join(timeout=5.0)
+    assert client is not None and not client.is_alive()
     assert result["email"] == "user@example.com"
     assert captured["status_404"] == 404
     assert "leakme" not in str(captured["body_404"])

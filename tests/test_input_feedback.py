@@ -479,9 +479,48 @@ def test_drive_binds_physical_double_but_background_requires_result_intent(monke
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["drive", "background"])
+def test_rejected_folder_selection_still_replans_on_new_evidence(monkeypatch, mode):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session(mode)
+        try:
+            s.platform = "macos"
+            start = s.ring.push(Frame(b"before", 1280, 831, s.clock.now()))
+            s.elements.put(listing(start.seq, "Home", ["Archive"]))
+            model = FakeProvider(script=['click 170 118\ndone "opened"\n', "double 170 118\n"])
+            brain = s.brain(model=model, planning=True)
+            sent = []
+
+            async def request(*args, cmds):
+                sent.append(cmds[0]["line"])
+                if len(sent) == 1:
+                    fresh = s.ring.push(Frame(b"updated", 1280, 831, s.clock.now()))
+                    s.elements.put(listing(fresh.seq, "Home", ["Archive"]))
+                    return {"ok": False, "error": "stale_target"}
+                opened = s.ring.push(Frame(b"opened", 1280, 831, s.clock.now()))
+                s.elements.put(listing(opened.seq, "Archive", []))
+                return {"ok": True, "observed": {"via": "pid-events"}}
+
+            s.request = request
+            result = await brain.run("打开Archive文件夹")
+            assert result.status == "done" and len(model.calls) == 2
+            assert sent == ["click 170 118", "double 170 118"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("mode", ["background", "drive"])
 @pytest.mark.parametrize("line", ["", "click 170 118\n", "press #4\n"])
-def test_visible_folder_requires_transition_even_when_model_approves_selection(monkeypatch, mode, line):
+@pytest.mark.parametrize("takeover", [False, True])
+def test_visible_folder_requires_transition_even_when_model_approves_selection(monkeypatch, mode, line, takeover):
     from brain_host import as_brain_host
     from freefall.decide.fake import FakeDecider
     from freefall.types import Frame
@@ -499,13 +538,18 @@ def test_visible_folder_requires_transition_even_when_model_approves_selection(m
             brain.decider = FakeDecider({"step_done": 1.0})
 
             async def request(*args, cmds):
+                if cmds[0]["line"].startswith("done "):
+                    if takeover:
+                        brain.interrupt("user input")
+                    return dict(ok=True, observed={"via": "noop"})
                 changed = s.ring.push(Frame(b"selected", 1280, 831, s.clock.now()))
                 s.elements.put(listing(changed.seq, "Home", ["Archive"]))
                 return dict(ok=True, observed={"via": "ax-value", "ax_result": "selected"})
 
             s.request = request
             result = await brain.run("打开Archive文件夹")
-            assert result.status == "unverified"
+            assert result.status == ("stopped" if takeover else "unverified")
+            assert not brain.decider.calls
         finally:
             await s.close()
 

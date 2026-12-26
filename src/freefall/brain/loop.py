@@ -3257,6 +3257,13 @@ class Brain:
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
+    def _folder_stopped(self, result: RunResult) -> bool:
+        """A stop during folder verification ends the turn, even if the planner already said done."""
+        if not self._stopping():
+            return False
+        result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+        return True
+
     async def _folder_result(self, result: RunResult) -> bool:
         """Prefer a bound folder row. A screen-only gesture gets one visual check."""
         goal = self._folder_goal
@@ -3264,8 +3271,8 @@ class Brain:
             # Whole-screen sharing has no Finder row table. After an ACK,
             # Recheck a newer view without giving the planner another click.
             # A lost ACK is never treated as success from visual guesses.
-            if self._stopping():
-                return False
+            if self._folder_stopped(result):
+                return True
             score = None
             if not self._verify_only and self._navigation_changed() and self.decider is not None:
                 for attempt in (1, 2):
@@ -3279,8 +3286,8 @@ class Brain:
                     if not any(f.changed and f.seq > self._last_check_seq for f in self.ring.latest(16)):
                         break
                     score = None
-            if self._stopping():
-                return False
+            if self._folder_stopped(result):
+                return True
             threshold = self.cfg.early_done_threshold
             if score is not None and threshold is not None and score >= max(threshold, self.cfg.done_threshold):
                 result.status, result.summary = "done", "已打开目标文件夹"
@@ -3290,8 +3297,7 @@ class Brain:
             return True
         if not (goal and self._observing and self.elements and self._seq_at_mutation is not None):
             return False
-        if self._stopping():
-            result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+        if self._folder_stopped(result):
             return True
         if self._frames_held_now() or self._refused_turn:
             return False
@@ -3356,8 +3362,7 @@ class Brain:
             )
             if frame is None:
                 break
-        if self._stopping():
-            result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+        if self._folder_stopped(result):
             return True
         if self._frames_held_now():
             return False
@@ -3477,14 +3482,18 @@ class Brain:
                 # Count finished lines even if a turn never returned its count.
                 # A pointer line and its substeps share the same turn and index.
                 count = len({(t.turn, t.index) for t in self.timings if t.turn > 0 and not t.extra.get("skipped")})
+                # Discard any unverified outcome, but keep the budget already used.
+                result = RunResult(
+                    "timeout",
+                    turns=result.turns,
+                    commands=count,
+                    base_max_turns=self.cfg.max_turns,
+                    extensions=result.extensions,
+                )
                 # A stop can precede the deadline even if the reader is still
                 # closing when the timer fires. Keep the original stop reason.
                 if self.killswitch.stopped:
-                    result = RunResult(
-                        "stopped", self.killswitch.reason or "stopped", turns=result.turns, commands=count
-                    )
-                else:
-                    result = RunResult("timeout", turns=result.turns, commands=count)
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
             self._progress(status=result.status)
             result.timings = self.timings
             result.progress_actions = list(self._progress_actions[-12:])
@@ -3755,7 +3764,10 @@ class Brain:
                 break
             if await self._turn_outcome(result):
                 break
-            if self._navigation and self._planned_folder and not self._observing and not self._stopping():
+            # A recoverable refusal also interrupts dispatch. Let the next turn use a fresh view.
+            if self._navigation and self._planned_folder and not self._observing and not self._refused_turn:
+                if self._folder_stopped(result):
+                    break
                 # A preliminary click can select a row without entering it.
                 # Check any actual effect at the end of the batch so a following
                 # Command-O in the same turn is still allowed.
