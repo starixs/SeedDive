@@ -156,6 +156,7 @@ struct AgentIsland: View {
     }
 
     private var signalDescription: String {
+        if let label = session.textWaitLabel { return label }
         switch session.signal {
         case .idle:
             return (phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart)
@@ -411,7 +412,7 @@ struct AgentIsland: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Text(state.waitingForDecision ? tr("等待确认", "Waiting for confirmation")
-                            : session.signal == .error || session.signal == .done ? signalDescription
+                            : session.textWaitLabel != nil || session.signal == .error || session.signal == .done ? signalDescription
                             : session.signal == .waiting ? tr("等待就绪", "Waiting")
                             : session.signal == .thinking ? tr("正在理解", "Processing")
                             : tr("正在执行", "Working")).font(T.title)

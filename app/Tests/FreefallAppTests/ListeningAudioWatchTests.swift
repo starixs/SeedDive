@@ -1327,6 +1327,197 @@ private func deliverWakeFrame(_ client: ClientSession) {
 }
 
 @MainActor @Test
+func queuedTextStartsReplyWaitAfterTheFirstFrameOnly() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    var submitted = 0
+    var timers: [DispatchWorkItem] = []
+    island.scheduleReplyTimeout = { timers.append($0) }
+    client.connection.sentTap = { if $0.type == EventType.inputTextAppend { submitted += 1 } }
+
+    state.arkFrameReady = false
+    state.draft = "synthetic"
+    island.submit()
+    #expect(island.phase == .processing && island.signal == .waiting)
+    #expect(submitted == 0 && timers.isEmpty)
+    #expect(island.textWaitLabel == tr("等待画面", "Waiting for the screen"))
+    deliverWakeFrame(client)
+    deliverWakeFrame(client)
+    island.refresh()
+    #expect(submitted == 1 && timers.count == 1 && mic.starts == 0)
+    #expect(island.textWaitLabel == tr("等待回复", "Waiting for a reply"))
+    #expect(island.phase == .processing && island.signal == .thinking)
+
+    let timeout = try #require(timers.first)
+    timeout.perform()
+    #expect(island.phase == .problem && !state.answerIsProblem && state.answer == nil)
+    client.events.label(LabelUpdated(label: "Thinking"))
+    island.refresh()
+    #expect(island.phase == .processing && island.textWaitLabel == nil)
+    client.events.label(LabelUpdated(label: "Listening"))
+    state.showAnswer("ready")
+    island.refresh()
+    #expect(island.phase == .reply && island.content == .text("ready"))
+    #expect(submitted == 1 && timers.count == 1)
+}
+
+@MainActor @Test
+func sameTextFromTwoIslandsHasOneCurrentReplyTimer() throws {
+    let first = doubaoIsland(FakeMic())
+    let state = first.state
+    let second = IslandSession(state: state)
+    var timers: [DispatchWorkItem] = []
+    first.scheduleReplyTimeout = { timers.append($0) }
+    second.scheduleReplyTimeout = first.scheduleReplyTimeout
+    state.live = true
+    state.liveReady = true
+    state.draft = "same"
+    first.submit()
+    #expect(first.phase == .processing && state.live)
+    state.draft = "same"
+    second.submit()
+    first.refresh()
+    try #require(timers.count == 2)
+    #expect(timers[0].isCancelled && !timers[1].isCancelled)
+    #expect(first.phase == .listening && second.phase == .processing)
+    state.showAnswer("reply")
+    second.refresh()
+    #expect(timers[1].isCancelled && second.phase == .reply)
+}
+
+@MainActor @Test(arguments: ["cancel", "replace", "answer"])
+func textReplyWaitRetiresWithItsRequest(reason: String) throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    let client = try #require(state.session)
+    var scheduled: DispatchWorkItem?
+    island.scheduleReplyTimeout = { scheduled = $0 }
+    state.draft = "synthetic"
+    island.submit()
+    let timeout = try #require(scheduled)
+    switch reason {
+    case "cancel": state.cancelCaptureInput()
+    case "replace":
+        state.session = ClientSession(config: SessionConfig())
+        client.events.disconnected("old session")
+    default: state.showAnswer("reply")
+    }
+    island.refresh()
+    #expect(timeout.isCancelled && island.phase != .problem && !state.answerIsProblem)
+}
+
+@MainActor @Test
+func choosingPrivateAppDoesNotStartTheTextReplyTimerUntilSent() throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    let client = try #require(state.session)
+    state.session = nil
+    state.quietSessions = true
+    state.status = .connecting
+    state.captureMode = .app
+    state.privateApp = ""
+    state.showSettings = { _ in }
+    state.arkFrameReady = false
+    var timers: [DispatchWorkItem] = []
+    var submitted = 0
+    island.scheduleReplyTimeout = { timers.append($0) }
+    client.connection.sentTap = { if $0.type == EventType.inputTextAppend { submitted += 1 } }
+
+    state.draft = "synthetic"
+    island.submit()
+    #expect(state.awaitingTargetRequest != nil && island.phase == .problem && timers.isEmpty)
+    state.privateApp = "Fixture"
+    island.refresh()
+    #expect(state.pendingText.count == 1 && timers.isEmpty && submitted == 0)
+
+    state.quietSessions = false
+    state.session = client
+    state.status = .connected
+    deliverWakeFrame(client)
+    island.refresh()
+    #expect(timers.count == 1 && submitted == 1 && island.phase == .processing)
+}
+
+@MainActor @Test(arguments: [false, true])
+func aClearedResponseDoesNotReviveTheOriginalTextTimer(problem: Bool) throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    var scheduled: DispatchWorkItem?
+    island.scheduleReplyTimeout = { scheduled = $0 }
+    state.draft = "synthetic"
+    island.submit()
+    let timeout = try #require(scheduled)
+    if problem { state.showProblem("rejected") } else { state.showAnswer("reply") }
+    state.answer = nil
+    state.answerIsProblem = false
+    island.refresh()
+    #expect(timeout.isCancelled && island.phase != .problem)
+}
+
+@MainActor @Test(arguments: ["Working", "Thinking", "task", "Listening"])
+func progressSupersedesAReplyWaitBeforeTheNextRefresh(event: String) throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    let client = try #require(state.session)
+    var scheduled: DispatchWorkItem?
+    island.scheduleReplyTimeout = { scheduled = $0 }
+    state.live = true
+    state.liveReady = true
+    state.draft = "synthetic"
+    island.submit()
+    let timeout = try #require(scheduled)
+
+    // The island merges published changes, including a fast return to listening.
+    if event == "task" {
+        client.events.task(TaskUpdated(taskID: "fixture", state: "active", title: "synthetic"))
+        client.events.task(TaskUpdated(taskID: "fixture", state: "done", title: "synthetic"))
+    } else if event != "Listening" {
+        client.events.label(LabelUpdated(label: event))
+    }
+    client.events.label(LabelUpdated(label: "Listening"))
+    island.refresh()
+    if event == "Listening" {
+        #expect(!timeout.isCancelled && island.phase == .processing)
+    } else {
+        #expect(timeout.isCancelled)
+        timeout.perform()
+        #expect(island.phase != .problem)
+    }
+}
+
+@MainActor @Test
+func retryAfterAFrameTimeoutStartsItsOwnWaitOnlyOnDelivery() throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    let client = try #require(state.session)
+    var timers: [DispatchWorkItem] = []
+    var sent = 0
+    island.scheduleReplyTimeout = { timers.append($0) }
+    client.connection.sentTap = { if $0.type == EventType.inputTextAppend { sent += 1 } }
+    state.arkFrameReady = false
+    state.draft = "retry"
+    island.submit()
+    let first = state.pendingTicket
+    state.expirePending(first)
+    island.refresh()
+    #expect(state.draft == "retry" && state.arkCaptureIssue != nil && timers.isEmpty && sent == 0)
+
+    island.submit()
+    state.expirePending(first)
+    island.refresh()
+    #expect(state.pendingText.count == 1 && timers.isEmpty && sent == 0)
+    deliverWakeFrame(client)
+    island.refresh()
+    #expect(sent == 1 && timers.count == 1)
+    #expect(island.textWaitLabel == tr("等待回复", "Waiting for a reply"))
+    state.showAnswer("done")
+    island.refresh()
+    #expect(timers.first?.isCancelled == true && island.phase == .reply)
+}
+
+@MainActor @Test
 func islandWakeWaitsForConnectionAndFrameOnlyOnce() throws {
     let mic = FakeMic()
     let island = doubaoIsland(mic)
