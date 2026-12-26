@@ -169,17 +169,25 @@ class KeychainProfileBackend:
             ct.POINTER(ct.c_void_p),
             ct.POINTER(ct.c_void_p),
         ]
+        self._sec.SecKeychainFindGenericPassword.restype = ct.c_int32
         self._sec.SecKeychainAddGenericPassword.argtypes = key + [
             ct.c_uint32,
             ct.c_char_p,
             ct.POINTER(ct.c_void_p),
         ]
+        self._sec.SecKeychainAddGenericPassword.restype = ct.c_int32
         self._sec.SecKeychainItemModifyAttributesAndData.argtypes = [
             ct.c_void_p,
             ct.c_void_p,
             ct.c_uint32,
             ct.c_char_p,
         ]
+        self._sec.SecKeychainItemModifyAttributesAndData.restype = ct.c_int32
+        self._sec.SecKeychainItemDelete.argtypes = [ct.c_void_p]
+        self._sec.SecKeychainItemDelete.restype = ct.c_int32
+        self._sec.SecKeychainItemFreeContent.argtypes = [ct.c_void_p, ct.c_void_p]
+        self._sec.SecKeychainItemFreeContent.restype = ct.c_int32
+        self._cf.CFRelease.argtypes = [ct.c_void_p]
         self._cf.CFRelease.restype = None
 
     @staticmethod

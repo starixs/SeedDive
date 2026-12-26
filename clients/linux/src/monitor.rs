@@ -130,6 +130,9 @@ pub struct ChannelMonitor {
     /// Keep the extension binding alive only while the session is running.
     #[cfg(target_os = "linux")]
     pub(crate) gnome: Option<crate::gnome_stop::Binding>,
+    /// Keep the GlobalShortcuts portal session alive only while the session is running.
+    #[cfg(target_os = "linux")]
+    pub(crate) portal_shortcut: Option<crate::portal_dbus::ShortcutBinding>,
 }
 
 impl ChannelMonitor {
@@ -143,6 +146,8 @@ impl ChannelMonitor {
                 _keep: None,
                 #[cfg(target_os = "linux")]
                 gnome: None,
+                #[cfg(target_os = "linux")]
+                portal_shortcut: None,
             },
             tx,
         )
@@ -159,6 +164,8 @@ impl ChannelMonitor {
             _keep: Some(tx),
             #[cfg(target_os = "linux")]
             gnome: None,
+            #[cfg(target_os = "linux")]
+            portal_shortcut: None,
         }
     }
 

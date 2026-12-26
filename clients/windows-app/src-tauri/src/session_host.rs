@@ -1342,7 +1342,7 @@ fn execute_live(
                 BrainEvent::LiveActivity(act) => {
                     if act.interrupted == Some(true) {
                         let _ = app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
-                    } else if act.who == Speaker::User && !act.active {
+                    } else if act.who.as_deref() == Some("user") && act.active == Some(false) {
                         let _ = app.emit_to("island", "live", json!({"stream": stream_id, "kind": "user_turn"}));
                     }
                 }

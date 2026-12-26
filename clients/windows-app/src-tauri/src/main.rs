@@ -12,18 +12,259 @@ use freefall_windows::win::overlay as native_overlay;
 
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Write},
+    os::windows::io::AsRawHandle,
     os::windows::process::CommandExt,
     path::PathBuf,
-    process::{ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Default)]
 struct Running(Mutex<Option<ChildStdin>>);
+
+#[derive(Default)]
+struct ActiveChild(Mutex<Option<u32>>);
+
+impl ActiveChild {
+    fn set(&self, pid: u32) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(pid);
+    }
+
+    fn clear_if(&self, pid: u32) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(pid) {
+            *guard = None;
+        }
+    }
+
+    /// Last-resort kill used only when `Running.0` is stuck behind a full 4 KB pipe
+    /// on a hung child during `stop()`, breaking the pipe so the audio writer unblocks.
+    fn terminate_if_running(&self) {
+        let pid = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(pid) = pid else { return };
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+        };
+        // SAFETY: terminates only the bridge child PID spawned by this process.
+        unsafe {
+            if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(proc_h, 2);
+                let _ = CloseHandle(proc_h);
+            }
+        }
+    }
+}
+
+/// Process-lifetime Windows Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK` so
+/// managed bridge/service/client child trees exit automatically if
+/// `StarDiveDesktop.exe` crashes or exits, while third-party user apps,
+/// browsers, and installers can break away via `CREATE_BREAKAWAY_FROM_JOB`.
+struct ChildJob(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 Job Object HANDLEs are thread-safe kernel objects.
+unsafe impl Send for ChildJob {}
+unsafe impl Sync for ChildJob {}
+
+impl ChildJob {
+    fn create() -> Option<Self> {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::JobObjects::{
+                CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
+        };
+        use windows::core::PCWSTR;
+        // SAFETY: creates an unnamed kernel job object owned by `ChildJob`.
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn assign(&self, child: &Child) -> Result<(), i32> {
+        use windows::Win32::{Foundation::HANDLE, System::JobObjects::AssignProcessToJobObject};
+        let proc_handle = HANDLE(child.as_raw_handle());
+        // SAFETY: `self.0` is a valid job handle and `proc_handle` is alive for `child`.
+        unsafe { AssignProcessToJobObject(self.0, proc_handle).map_err(|e| e.code().0) }
+    }
+}
+
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: owns the handle created in `create()`.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct ChildJobState(Option<ChildJob>);
+
+/// Bounded audio PCM forwarding queue decoupled from `Running.0` so WASAPI's
+/// `on_packet` callback never blocks on a 4 KB stdin pipe or deadlocks `stop()`.
+const AUDIO_QUEUE_CAP: usize = 12;
+
+#[derive(Default)]
+struct AudioQueue {
+    frames: VecDeque<(u64, String)>,
+    dropped: u64,
+    generation: u64,
+    closed: bool,
+}
+
+impl AudioQueue {
+    fn push(&mut self, line: String) {
+        if self.closed {
+            return;
+        }
+        while self.frames.len() >= AUDIO_QUEUE_CAP {
+            self.frames.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        let gen_id = self.generation;
+        self.frames.push_back((gen_id, line));
+    }
+
+    fn clear_and_take_dropped(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.frames.clear();
+        std::mem::replace(&mut self.dropped, 0)
+    }
+}
+
+struct AudioPipeForwarder {
+    queue: Arc<(Mutex<AudioQueue>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Default for AudioPipeForwarder {
+    fn default() -> Self {
+        Self {
+            queue: Arc::new((Mutex::new(AudioQueue::default()), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+}
+
+impl AudioPipeForwarder {
+    fn ensure_worker(&self, app: &AppHandle) {
+        let mut w = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if w.is_some() {
+            return;
+        }
+        let queue = Arc::clone(&self.queue);
+        let app = app.clone();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("stardive-audio-pipe-writer".into())
+            .spawn(move || {
+                let (lock, cv) = &*queue;
+                loop {
+                    let item = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.frames.is_empty() && !q.closed {
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if q.closed {
+                            return;
+                        }
+                        q.frames.pop_front().map(|(gen_id, line)| (gen_id, q.generation, line))
+                    };
+                    let Some((frame_gen, cur_gen, line)) = item else {
+                        continue;
+                    };
+                    if frame_gen != cur_gen || !app.state::<NativeMicGate>().open.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    write_line_to_running(&app, &line, true);
+                }
+            })
+        {
+            *w = Some(handle);
+        }
+    }
+
+    /// Non-blocking enqueue from `on_packet` (drops oldest frame when full).
+    fn enqueue(&self, app: &AppHandle, line: String) {
+        self.ensure_worker(app);
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(line);
+        cv.notify_one();
+    }
+
+    /// Discard queued PCM frames immediately and log any drops.
+    fn clear(&self) {
+        let (lock, cv) = &*self.queue;
+        let dropped = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let d = q.clear_and_take_dropped();
+            cv.notify_all();
+            d
+        };
+        if dropped > 0 {
+            log_bridge_note("WARNING", "audio_pipe_dropped", None, None, Some(dropped as i64));
+        }
+    }
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            q.frames.clear();
+            cv.notify_all();
+        }
+    }
+}
+
+impl Drop for AudioPipeForwarder {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// RAII guard ensuring `Running.0` and `ActiveChild` are always cleared even if
+/// `execute()` returns early or unwinds via panic.
+struct RunningSlotGuard<'a> {
+    runtime: &'a Running,
+    active_child: &'a ActiveChild,
+    pid: Option<u32>,
+}
+
+impl Drop for RunningSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            self.runtime.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.active_child.clear_if(pid);
+        }
+    }
+}
 
 #[derive(Default)]
 struct NativeMicGate {
@@ -74,13 +315,17 @@ fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) {
 }
 
 /// Apply capture visibility to StarDive's floating island and native DirectComposition overlay.
-/// The Settings (`main`) window intentionally remains capturable for feedback screenshots.
+/// The Settings (`main`) window intentionally remains capturable for feedback screenshots
+/// and remote desktop / streaming sessions.
 fn sync_overlay_visibility(app: &AppHandle) -> bool {
     let Some(overlay) = app.try_state::<native_overlay::NativeOverlayService>() else {
         return false;
     };
     let exclude = !app.state::<OverlayVisibility>().0.load(Ordering::Acquire);
     let mut ok = true;
+    if let Some(main) = app.get_webview_window("main") {
+        ok &= set_window_capture_excluded(&main, false);
+    }
     if let Some(island) = app.get_webview_window("island") {
         ok &= set_window_capture_excluded(&island, exclude);
     }
@@ -132,26 +377,168 @@ fn show(app: &AppHandle, label: &str) {
     }
 }
 
+static BRIDGE_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn service_home_dir() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("StarDiveIslandTest007")
+            .join("Service"),
+    )
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const ERROR_ACCESS_DENIED: i32 = 5;
+
+fn spawn_breakaway_with<T, F>(base_flags: u32, mut attempt: F) -> std::io::Result<T>
+where
+    F: FnMut(u32) -> std::io::Result<T>,
+{
+    match attempt(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
+        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => attempt(base_flags),
+        other => other,
+    }
+}
+
+fn spawn_breakaway(cmd: &mut Command, base_flags: u32) -> std::io::Result<Child> {
+    spawn_breakaway_with(base_flags, |flags| cmd.creation_flags(flags).spawn())
+}
+
+fn system32_exe(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32")
+        .join(name)
+}
+
+fn sanitize_log_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(40)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".into()
+    } else {
+        cleaned
+    }
+}
+
+fn append_bridge_log_line(line: &str) {
+    let Some(home) = service_home_dir() else { return };
+    let _guard = BRIDGE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = home.join(".stardive").join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let log = dir.join("desktop-bridge.log");
+    if let Ok(meta) = std::fs::metadata(&log)
+        && meta.len() > 262_144
+    {
+        let backup = dir.join("desktop-bridge.1.log");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&log, &backup);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn log_bridge_note(level: &str, stage: &str, op: Option<&str>, os_err: Option<i32>, code: Option<i64>) {
+    let mut parts = vec![format!("{level} stardive {}", sanitize_log_token(stage))];
+    if let Some(op) = op {
+        parts.push(format!("op={}", sanitize_log_token(op)));
+    }
+    if let Some(err) = os_err {
+        parts.push(format!("os_err={err}"));
+    }
+    if let Some(c) = code {
+        parts.push(format!("code={c}"));
+    }
+    append_bridge_log_line(&parts.join(" "));
+}
+
+pub(crate) fn log_bridge_error(stage: &str, op: Option<&str>, os_err: Option<i32>, exit_code: Option<i32>) {
+    log_bridge_note(
+        "ERROR",
+        stage,
+        op,
+        os_err,
+        exit_code.map(i64::from),
+    );
+}
+
+fn write_line_to_running(app: &AppHandle, line: &str, is_audio: bool) {
+    let running = app.state::<Running>();
+    let mut lock = running.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pipe) = lock.as_mut() {
+        if let Err(err) = writeln!(pipe, "{line}").and_then(|()| pipe.flush()) {
+            log_bridge_note(
+                "WARNING",
+                if is_audio { "audio_pipe_write" } else { "control_pipe_write" },
+                None,
+                err.raw_os_error(),
+                None,
+            );
+        }
+    }
+}
+
 fn notify(app: &AppHandle, msg: Value) {
-    if let Ok(mut lock) = app.state::<Running>().0.lock() {
-        if let Some(pipe) = lock.as_mut() {
-            let _ = writeln!(pipe, "{msg}");
+    write_line_to_running(app, &msg.to_string(), false);
+}
+
+fn notify_stop(app: &AppHandle) {
+    let payload = json!({"stop": true}).to_string();
+    let running = app.state::<Running>();
+    let deadline = std::time::Instant::now() + Duration::from_millis(150);
+    loop {
+        match running.0.try_lock() {
+            Ok(mut lock) => {
+                if let Some(pipe) = lock.as_mut() {
+                    if let Err(err) = writeln!(pipe, "{payload}").and_then(|()| pipe.flush()) {
+                        log_bridge_note("WARNING", "stop_pipe_write", None, err.raw_os_error(), None);
+                    }
+                }
+                return;
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let mut lock = e.into_inner();
+                if let Some(pipe) = lock.as_mut() {
+                    let _ = writeln!(pipe, "{payload}").and_then(|()| pipe.flush());
+                }
+                return;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    // The audio writer thread is blocked on a full 4 KB pipe to a hung child.
+                    // Terminate the child so the pipe breaks immediately without freezing the UI thread.
+                    log_bridge_note("WARNING", "stop_pipe_stalled_kill", None, None, None);
+                    app.state::<ActiveChild>().terminate_if_running();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
 
 fn stop(app: &AppHandle) {
+    // Stop order breaks any UI <-> capture-thread pipe deadlock:
+    // 1) close mic gate and clear/wake the bounded audio forwarder first;
+    // 2) join WASAPI capture & loopback threads (on_packet never blocks on Running.0);
+    // 3) stop resident WS session and deliver {"stop": true} (with stalled-pipe fallback kill if bridge froze).
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+    app.state::<AudioPipeForwarder>().clear();
     app.state::<native_audio::NativeAudioService>().stop(None);
     app.state::<session_host::SessionHost>().stop_active();
-    notify(app, json!({"stop": true}));
+    notify_stop(app);
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit("cancel", ());
     clear_overlay(app);
 }
 
-#[tauri::command]
-fn panel(app: AppHandle, action: &str) -> Result<(), String> {
+fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
     match action {
         "stop" => stop(&app),
         "cancel-login" => notify(&app, json!({"cancel_login":true})),
@@ -174,7 +561,9 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
         }
         "hide" => {
             let _ = app.emit_to("main", "cancel-recording", ());
-            let _ = app.get_webview_window("main").unwrap().hide();
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.hide();
+            }
             app.state::<island::FocusTracker>().restore_external_focus(None);
         }
         "clear" | "dismiss-ink" | "fade" => {
@@ -189,11 +578,20 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
             stop(&app);
             app.state::<session_host::SessionHost>().shutdown();
             app.state::<brain_manager::BrainManager>().shutdown();
+            app.state::<AudioPipeForwarder>().shutdown();
             app.exit(0);
         }
         _ => return Err("未知命令".into()),
     }
     Ok(())
+}
+
+#[tauri::command]
+fn panel(app: AppHandle, window: WebviewWindow, action: &str) -> Result<(), String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    panel_inner(app, action)
 }
 
 #[tauri::command]
@@ -206,6 +604,7 @@ fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, appr
 }
 
 fn open_bridge_stderr(home: &std::path::Path) -> Stdio {
+    let _guard = BRIDGE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = home.join(".stardive").join("logs");
     if std::fs::create_dir_all(&dir).is_err() {
         return Stdio::null();
@@ -382,47 +781,101 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     if job && (lock.is_some() || app.state::<session_host::SessionHost>().is_busy()) {
         return Err("请先停止当前任务".into());
     }
-    let mut child = cmd.spawn().map_err(|_| "找不到内置 Python 服务")?;
-    let mut pipe = child.stdin.take().unwrap();
-    writeln!(pipe, "{req}").map_err(|_| "无法提交指令")?;
-    if job {
-        *lock = Some(pipe);
+    let mut child = cmd.spawn().map_err(|err| {
+        log_bridge_error("bridge_spawn", Some(op), err.raw_os_error(), None);
+        "找不到内置 Python 服务".to_string()
+    })?;
+    let job_state = app.state::<ChildJobState>();
+    if let Some(job_obj) = job_state.0.as_ref()
+        && let Err(hr) = job_obj.assign(&child)
+    {
+        log_bridge_note("WARNING", "job_assign_failed", Some(op), Some(hr), None);
     }
+    let mut pipe = child.stdin.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        log_bridge_error("bridge_stdin_missing", Some(op), None, None);
+        "无法提交指令".to_string()
+    })?;
+    if let Err(err) = writeln!(pipe, "{req}").and_then(|()| pipe.flush()) {
+        log_bridge_error("bridge_stdin_write", Some(op), err.raw_os_error(), None);
+        drop(pipe);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("无法提交指令".into());
+    }
+    let active_child = app.state::<ActiveChild>();
+    let child_pid = child.id();
+    let _running_guard = if job {
+        *lock = Some(pipe);
+        active_child.set(child_pid);
+        RunningSlotGuard {
+            runtime: &runtime,
+            active_child: &active_child,
+            pid: Some(child_pid),
+        }
+    } else {
+        drop(pipe);
+        RunningSlotGuard {
+            runtime: &runtime,
+            active_child: &active_child,
+            pid: None,
+        }
+    };
     drop(lock);
     let mut result = Err("操作已停止或本机服务意外退出".to_string());
-    for line in BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .map_while(Result::ok)
-    {
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        match msg["event"].as_str() {
-            Some("journal") => {
-                journal::append(&journal_id, msg["row"].clone());
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&raw_line);
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    match msg["event"].as_str() {
+                        Some("journal") => {
+                            journal::append(&journal_id, msg["row"].clone());
+                        }
+                        Some("asr_progress") if op == "asr_model" => {
+                            let _ = app.emit_to("main", "asr-progress", &msg);
+                        }
+                        Some("update_progress") if op == "update_download" => {
+                            let _ = app.emit_to("main", "update-progress", &msg);
+                        }
+                        Some("result") => result = Ok(msg["value"].clone()),
+                        Some("failure") => result = Err(msg["text"].as_str().unwrap_or("操作失败").to_string()),
+                        Some("status") => {
+                            let _ = app.emit("progress", msg);
+                        }
+                        _ => {}
+                    }
+                }
+                Err(err) => {
+                    log_bridge_error("bridge_stdout_read", Some(op), err.raw_os_error(), None);
+                    break;
+                }
             }
-            Some("asr_progress") if op == "asr_model" => {
-                let _ = app.emit_to("main", "asr-progress", &msg);
-            }
-            Some("update_progress") if op == "update_download" => {
-                let _ = app.emit_to("main", "update-progress", &msg);
-            }
-            Some("result") => result = Ok(msg["value"].clone()),
-            Some("failure") => result = Err(msg["text"].as_str().unwrap_or("操作失败").to_string()),
-            Some("status") => {
-                let _ = app.emit("progress", msg);
-            }
-            _ => {}
         }
     }
     let status = child.wait().ok().and_then(|s| s.code());
+    // Clear the tracked child PID immediately after wait() reaps it so a recycled
+    // OS PID can never be targeted while writing logs or journal rows below.
+    if job {
+        active_child.clear_if(child_pid);
+    }
+    if status != Some(0) || result.is_err() {
+        log_bridge_note("WARNING", "bridge_exit", Some(op), None, status.map(i64::from));
+    }
     journal::append(
         &journal_id,
         json!({"event":"bridge_exit","exit_code":status,"ok":result.is_ok()}),
     );
-    if job {
-        runtime.0.lock().map_err(|_| "任务状态异常")?.take();
-    }
+    drop(_running_guard);
     if op == "memory"
         && !read_memory
         && let Ok(ref snapshot) = result
@@ -598,6 +1051,7 @@ async fn native_mic_start(
     tauri::async_runtime::spawn_blocking(move || {
         let gate_state = app.state::<NativeMicGate>();
         gate_state.open.store(false, Ordering::Release);
+        app.state::<AudioPipeForwarder>().clear();
         if let Ok(mut s) = gate_state.stream.lock() {
             *s = Some(stream.clone());
         }
@@ -669,6 +1123,9 @@ fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: 
     let gate = app.state::<NativeMicGate>();
     if gate.stream.lock().ok().and_then(|s| s.clone()).as_deref() == Some(stream.as_str()) {
         gate.open.store(open, Ordering::Release);
+        if !open {
+            app.state::<AudioPipeForwarder>().clear();
+        }
     }
 }
 
@@ -689,6 +1146,7 @@ async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<S
             if let Ok(mut s) = gate.stream.lock() {
                 *s = None;
             }
+            app.state::<AudioPipeForwarder>().clear();
         }
         app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
     })
@@ -704,31 +1162,39 @@ fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>)
     const RUN_NAME: &str = "StarDiveIslandTest007";
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let expected = format!("\"{}\"", exe.display());
+    let reg_exe = system32_exe("reg.exe");
     if action == "set" {
         let on = enabled.unwrap_or(false);
         let status = if on {
-            Command::new("reg.exe")
+            Command::new(&reg_exe)
                 .args(["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/d", &expected, "/f"])
                 .creation_flags(0x08000000)
                 .status()
-                .map_err(|_| "无法更新登录启动设置")?
+                .map_err(|err| {
+                    log_bridge_error("launch_at_login_set", None, err.raw_os_error(), None);
+                    "无法更新登录启动设置".to_string()
+                })?
         } else {
-            let _ = Command::new("reg.exe")
+            let _ = Command::new(&reg_exe)
                 .args(["delete", RUN_KEY, "/v", RUN_NAME, "/f"])
                 .creation_flags(0x08000000)
                 .status();
             return Ok(false);
         };
         if !status.success() {
+            log_bridge_error("launch_at_login_set", None, None, status.code());
             return Err("无法写入登录启动设置".into());
         }
         return Ok(true);
     }
-    let out = Command::new("reg.exe")
+    let out = Command::new(&reg_exe)
         .args(["query", RUN_KEY, "/v", RUN_NAME])
         .creation_flags(0x08000000)
         .output()
-        .map_err(|_| "无法读取登录启动设置")?;
+        .map_err(|err| {
+            log_bridge_error("launch_at_login_query", None, err.raw_os_error(), None);
+            "无法读取登录启动设置".to_string()
+        })?;
     if !out.status.success() {
         return Ok(false);
     }
@@ -754,11 +1220,12 @@ fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
     if !allowed {
         return Err("拒绝打开未授权链接".into());
     }
-    Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", &url])
-        .creation_flags(0x08000000)
-        .spawn()
-        .map_err(|_| "无法打开浏览器")?;
+    let mut cmd = Command::new(system32_exe("rundll32.exe"));
+    cmd.args(["url.dll,FileProtocolHandler", &url]);
+    spawn_breakaway(&mut cmd, CREATE_NO_WINDOW).map_err(|err| {
+        log_bridge_error("open_external_spawn", None, err.raw_os_error(), None);
+        "无法打开浏览器".to_string()
+    })?;
     Ok(())
 }
 
@@ -818,18 +1285,24 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
             .env("STARDIVE_VERSION", &ver)
             .creation_flags(0x08000000)
             .status()
-            .map_err(|_| "无法验证安装包签名")?;
+            .map_err(|err| {
+                log_bridge_error("update_verify_spawn", None, err.raw_os_error(), None);
+                "无法验证安装包签名".to_string()
+            })?;
         if !status.success() {
+            log_bridge_error("update_verify_failed", None, None, status.code());
             return Err("安装包签名或完整性复验失败，已取消安装".into());
         }
         Ok(exe)
     })
     .await
     .map_err(|_| "验证安装包时发生异常")??;
-    Command::new(&installer)
-        .current_dir(installer.parent().ok_or("无法定位更新目录")?)
-        .spawn()
-        .map_err(|_| "无法启动安装向导")?;
+    let mut installer_cmd = Command::new(&installer);
+    installer_cmd.current_dir(installer.parent().ok_or("无法定位更新目录")?);
+    spawn_breakaway(&mut installer_cmd, 0).map_err(|err| {
+        log_bridge_error("update_installer_spawn", None, err.raw_os_error(), None);
+        "无法启动安装向导".to_string()
+    })?;
     stop(&app);
     app.state::<session_host::SessionHost>().shutdown();
     app.state::<brain_manager::BrainManager>().shutdown();
@@ -880,6 +1353,9 @@ fn main() {
     let overlay_service = native_overlay::NativeOverlayService::spawn(true, 0);
     let app = tauri::Builder::default()
         .manage(Running::default())
+        .manage(ActiveChild::default())
+        .manage(ChildJobState(ChildJob::create()))
+        .manage(AudioPipeForwarder::default())
         .manage(brain_manager::BrainManager::for_desktop(official_build()))
         .manage(OverlayVisibility::default())
         .manage(overlay_service.clone())
@@ -893,7 +1369,7 @@ fn main() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, event| {
                     if event.state() == ShortcutState::Pressed {
-                        let _ = panel(app.clone(), "input");
+                        let _ = panel_inner(app.clone(), "input");
                     }
                 })
                 .build(),
@@ -944,14 +1420,13 @@ fn main() {
                 .menu(&menu)
                 .icon(app.default_window_icon().unwrap().clone())
                 .on_menu_event(|app, e| {
-                    let _ = panel(app.clone(), e.id().as_ref());
+                    let _ = panel_inner(app.clone(), e.id().as_ref());
                 })
                 .build(app)?;
-            if handle.global_shortcut().register("Ctrl+Shift+Space").is_err() {
-                let _ = handle
-                    .get_webview_window("main")
-                    .unwrap()
-                    .set_title("StarDive · 指令快捷键已占用");
+            if handle.global_shortcut().register("Ctrl+Shift+Space").is_err()
+                && let Some(main_win) = handle.get_webview_window("main")
+            {
+                let _ = main_win.set_title("StarDive · 指令快捷键已占用");
             }
             let voice_handle = handle.clone();
             voice_shortcut::start(move || {
@@ -1022,5 +1497,73 @@ mod overlay_tests {
         assert!(visible());
         apply_overlay_visibility(handle, false);
         assert!(!visible());
+    }
+
+    #[test]
+    fn settings_window_is_not_content_protected_in_tauri_config() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = conf["app"]["windows"].as_array().unwrap();
+        let protected = |label: &str| {
+            windows
+                .iter()
+                .find(|w| w["label"].as_str() == Some(label))
+                .and_then(|w| w["contentProtected"].as_bool())
+        };
+        assert_eq!(protected("main"), Some(false));
+        assert_eq!(protected("island"), Some(true));
+        assert_eq!(protected("ink"), None);
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn audio_queue_bounds_frames_drops_oldest_and_resets_generation() {
+        let mut q = AudioQueue::default();
+        for i in 0..(AUDIO_QUEUE_CAP + 5) {
+            q.push(format!("frame-{i}"));
+        }
+        assert_eq!(q.frames.len(), AUDIO_QUEUE_CAP);
+        assert_eq!(q.dropped, 5);
+        assert_eq!(q.frames.front().unwrap().1, "frame-5");
+        assert_eq!(q.frames.back().unwrap().1, format!("frame-{}", AUDIO_QUEUE_CAP + 4));
+        let prev_gen = q.generation;
+        assert_eq!(q.clear_and_take_dropped(), 5);
+        assert_eq!(q.frames.len(), 0);
+        assert_eq!(q.dropped, 0);
+        assert_eq!(q.generation, prev_gen + 1);
+    }
+
+    #[test]
+    fn spawn_breakaway_adds_flag_and_retries_only_on_access_denied() {
+        let mut seen = Vec::new();
+        let ok = spawn_breakaway_with(CREATE_NO_WINDOW, |flags| {
+            seen.push(flags);
+            Ok("launched")
+        });
+        assert_eq!(ok.unwrap(), "launched");
+        assert_eq!(seen, vec![CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB]);
+
+        let mut seen = Vec::new();
+        let fallback = spawn_breakaway_with(CREATE_NO_WINDOW, |flags| {
+            seen.push(flags);
+            if flags & CREATE_BREAKAWAY_FROM_JOB != 0 {
+                Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            } else {
+                Ok("fallback")
+            }
+        });
+        assert_eq!(fallback.unwrap(), "fallback");
+        assert_eq!(seen, vec![CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW]);
+
+        let mut seen = Vec::new();
+        let other_err = spawn_breakaway_with(0, |flags| -> std::io::Result<()> {
+            seen.push(flags);
+            Err(std::io::Error::from_raw_os_error(2))
+        });
+        assert_eq!(other_err.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(seen, vec![CREATE_BREAKAWAY_FROM_JOB]);
     }
 }

@@ -1,20 +1,23 @@
 """Per-input acoustic settings and text-free paired observations."""
 
+import asyncio
 import hashlib
 import json
 import math
 import os
 import stat
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 from typing import Literal, get_args
 
-from ..skydive.audio import pcm_rms, pcm_zcr
+from freefall.skydive.audio import pcm_rms, pcm_zcr
 
 SensitivityMode = Literal["quiet", "auto", "nearfield"]
 IsolationGrade = Literal["high_nearfield", "moderate", "farfield_overlap"]
@@ -151,13 +154,17 @@ def gate_profile_for(
 
 def _replace(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        try:
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp_name = f.name
             f.write(data)
             f.flush()
-            os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 
 class MicProfileStore:
@@ -291,6 +298,16 @@ class AudioEvalLog:
         self.path = path
         self.session_id = uuid.uuid4().hex
         self.meta = meta
+        self._write_lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._closed = False
+
+    def _get_executor(self) -> ThreadPoolExecutor | None:
+        if self._closed:
+            return None
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="audio-eval")
+        return self._executor
 
     def write(self, kind, metrics):
         m = self.meta
@@ -331,22 +348,70 @@ class AudioEvalLog:
         row.update({k: values[k] for k in fields if isinstance(values.get(k), (float, int))})
         try:
             line = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode()
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if self.path.is_symlink():
-                return
-            nofollow = getattr(os, "O_NOFOLLOW", 0)
-            with open(self.path, "ab", opener=lambda p, f: os.open(p, f | nofollow, 0o600)) as f:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(f.fileno(), 0o600)
-                f.write(line)
-                size = f.tell()
-            if size > 2 * 1024**2:
-                with self.path.open("rb") as f:
-                    f.seek(size // 2)
-                    f.readline()
-                    _replace(self.path, f.read())
+            with self._write_lock:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if self.path.is_symlink():
+                    return
+                nofollow = getattr(os, "O_NOFOLLOW", 0)
+                with open(self.path, "ab", opener=lambda p, f: os.open(p, f | nofollow, 0o600)) as f:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(f.fileno(), 0o600)
+                    f.write(line)
+                    size = f.tell()
+                if size > 2 * 1024**2:
+                    with self.path.open("rb") as f:
+                        f.seek(size // 2)
+                        f.readline()
+                        _replace(self.path, f.read())
         except (OSError, ValueError):
             pass
+
+    async def write_async(self, kind, metrics) -> None:
+        """Write one eval record serially on a dedicated background thread (never blocks event loop)."""
+        executor = self._get_executor()
+        if executor is None:
+            return
+        snapshot = dict(metrics)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(executor, self.write, kind, snapshot)
+
+    def write_background(self, kind, metrics) -> None:
+        """Schedule a non-blocking serialized background write without stalling the audio callback."""
+        if self._closed:
+            return
+        snapshot = dict(metrics)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self.write(kind, snapshot)
+            return
+        executor = self._get_executor()
+        if executor is None:
+            return
+        try:
+            executor.submit(self.write, kind, snapshot)
+        except RuntimeError:
+            pass
+
+    async def flush_async(self) -> None:
+        """Wait for all queued background eval writes to hit disk in FIFO order."""
+        executor = self._executor
+        if executor is None:
+            return
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(executor, lambda: None)
+
+    async def aclose(self) -> None:
+        """Drain pending background writes and release the dedicated worker thread."""
+        self._closed = True
+        executor, self._executor = self._executor, None
+        if executor is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(executor, lambda: None)
+        finally:
+            executor.shutdown(wait=False)
 
 
 def summarize_eval_log(path, *, days=7):

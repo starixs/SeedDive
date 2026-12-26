@@ -87,7 +87,7 @@ class PrivateReplay(FlywheelRecorder):
 
     def detail(self, kind: str, **data) -> None:
         if not self._closed and not self._damage:
-            self._queue.put_nowait(("detail", (time.monotonic(), kind, self._turn, self._step, data)))
+            self._enqueue(("detail", (time.monotonic(), kind, self._turn, self._step, data)))
 
     def wire(self, socket: int, direction: str, raw: str | bytes) -> None:
         self.detail("wire", socket=socket, direction=direction, raw=raw)
