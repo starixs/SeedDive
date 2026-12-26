@@ -629,6 +629,49 @@ impl RawDrawEvent {
             height: obj.get("height").and_then(Value::as_f64),
         })
     }
+
+    /// Convert a wire `ink.draw` event into a local [`RawDrawEvent`], supporting
+    /// `coord_space = "norm_1000"` (`ink.norm1000` capability) by mapping `0..1000`
+    /// directly onto the target monitor's physical geometry `region`.
+    pub fn from_ink_draw(
+        ink: &freefall_client_core::protocol::InkDraw,
+        region: [f64; 4],
+        frame: Option<[u32; 2]>,
+    ) -> Result<Self, String> {
+        let mut args = match &ink.params {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        if let Some(color) = &ink.color {
+            args.entry("color").or_insert_with(|| Value::String(color.clone()));
+        }
+        if let Some(ttl_ms) = ink.ttl_ms {
+            args.entry("ttl_ms").or_insert_with(|| Value::from(ttl_ms));
+            args.entry("life")
+                .or_insert_with(|| Value::from((ttl_ms as f64 / 1000.0).max(0.2)));
+        }
+        if let Some(id) = &ink.id {
+            args.entry("id").or_insert_with(|| Value::String(id.clone()));
+        }
+        let is_norm1000 = ink.coord_space.as_deref() == Some("norm_1000");
+        let (width, height) = if is_norm1000 {
+            (1000.0, 1000.0)
+        } else if let Some([fw, fh]) = frame {
+            (f64::from(fw.max(1)), f64::from(fh.max(1)))
+        } else {
+            (region[2].max(1.0), region[3].max(1.0))
+        };
+        let payload = serde_json::json!({
+            "event": "draw",
+            "id": ink.id,
+            "shape": ink.shape,
+            "args": Value::Object(args),
+            "region": region,
+            "width": width,
+            "height": height,
+        });
+        Self::from_desktop(&payload)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1230,5 +1273,33 @@ mod tests {
             0.1,
         );
         assert!(board.items.is_empty());
+    }
+
+    #[test]
+    fn norm1000_maps_directly_to_monitor_physical_pixels() {
+        let ink = freefall_client_core::protocol::InkDraw {
+            shape: "rect".into(),
+            params: json!({"x": 250, "y": 500, "w": 500, "h": 250, "label": "Save"}),
+            frame_seq: Some(7),
+            coord_space: Some("norm_1000".into()),
+            frame_ts: Some(12.5),
+            epoch: Some(3),
+            color: Some("#16a34a".into()),
+            ttl_ms: Some(4000),
+            id: Some("n1".into()),
+        };
+        let ev = RawDrawEvent::from_ink_draw(&ink, [1920.0, 0.0, 2560.0, 1440.0], Some([1280, 720])).unwrap();
+        assert_eq!(ev.width, Some(1000.0));
+        assert_eq!(ev.height, Some(1000.0));
+        let mut board = DrawBoard::new([1920.0, 0.0, 2560.0, 1440.0]);
+        board.apply_at(&ev, 1.0);
+        assert_eq!(board.items.len(), 1);
+        let r = board.items[0].rect;
+        // 250/1000 * 2560 = 640 (minus 0.5*sx corner alignment = 638.72),
+        // 500/1000 * 1440 = 720 (minus 0.5*sy corner alignment = 719.28), w = 1280, h = 360.
+        assert!((r.x - (640.0 - 1.28)).abs() < 0.05);
+        assert!((r.y - (720.0 - 0.72)).abs() < 0.05);
+        assert!((r.w - 1280.0).abs() < 0.05);
+        assert!((r.h - 360.0).abs() < 0.05);
     }
 }

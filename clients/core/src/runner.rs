@@ -296,6 +296,7 @@ pub fn run_with_output(
         return Err("no task submitted: --seconds must be positive with --text".into());
     }
     let mut cfg = ClientConfig::new(client_name);
+    cfg.confirm_risky = std::env::var("STARDIVE_CONFIRM_RISKY").as_deref() != Ok("0");
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));

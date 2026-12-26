@@ -3,9 +3,11 @@
 
 use std::time::Instant;
 
+use crate::ax_guard::AxReadOutcome;
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, DisplayInfo, InkDraw, Mode};
+use crate::tile_diff::TileDiffSummary;
 
 /// Conservative capture timestamp reported by a backend for its last
 /// single-window frame.
@@ -100,6 +102,23 @@ pub trait Capture {
     fn commit_sent_frame(&mut self) {}
     /// Reset any local change-detection baseline (e.g. on scope/layout reset).
     fn reset_sampling(&mut self) {}
+    /// True when this backend produces privacy-masked `32x32` RGB tile grids
+    /// (`vision.tile_grid` capability).
+    fn supports_tile_grid(&self) -> bool {
+        false
+    }
+    /// Latest `32x32` tile grid & diff summary computed during `grab`/`sample_change`.
+    fn last_tile_diff(&self) -> Option<TileDiffSummary> {
+        None
+    }
+    /// Associate the most recently grabbed uncompressed frame with wire `seq`
+    /// so Gate 3 can run `<0.5 ms` local `64x64` ROI mutation checks before clicks.
+    fn record_sent_frame(&mut self, _seq: u32) {}
+    /// Gate 3 (`<0.5 ms`): compare a `64x64` (`radius`) patch around `(x, y)` in
+    /// frame pixels between `source_seq` and the latest live captured frame.
+    fn check_roi_mutated(&mut self, _source_seq: u32, _x: i32, _y: i32, _radius: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +198,16 @@ pub trait Accessibility {
     /// dispatch, clearing it so it cannot be reused by a later command.
     fn take_posted_at(&mut self) -> Option<Instant> {
         None
+    }
+    /// Gate 4 local-only 50 ms single-point accessibility read under screen
+    /// point `(x, y)` (never scans the desktop tree, never sent to the model).
+    fn review_point(&mut self, _x: f64, _y: f64, _target: Option<TargetBinding>) -> AxReadOutcome {
+        AxReadOutcome::Empty
+    }
+    /// Gate 4 local-only 50 ms focused-element accessibility read (never sent
+    /// to the model).
+    fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
+        AxReadOutcome::Empty
     }
 }
 
@@ -282,10 +311,28 @@ pub trait Input {
     }
 }
 
+/// Optional client-side screen annotation overlay (`ink.draw` / `ink.norm1000`).
+pub trait Overlay {
+    /// Advertise `"ink.norm1000"` in `session.create` when the overlay maps
+    /// `0..1000` normalized coordinates directly against physical display geometry.
+    fn supports_norm1000(&self) -> bool {
+        false
+    }
+    /// Attach the session's live [`FinalReviewGate`] and monotonic clock epoch
+    /// so the overlay and native input hooks share Gate 1 synchronously.
+    fn attach_final_gate(&mut self, _gate: std::sync::Arc<crate::final_gate::FinalReviewGate>, _started: Instant) {}
+    /// Render one validated annotation (`region` is `[x, y, w, h]` in display pixels,
+    /// `frame` is `[w, h]` of the source screenshot if known).
+    fn draw(&mut self, ink: &InkDraw, region: [f64; 4], frame: Option<[u32; 2]>);
+    /// Clear all active annotations (e.g. on interrupt or `shape == "clear"`).
+    fn clear(&mut self);
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    pub overlay: Option<Box<dyn Overlay>>,
 }

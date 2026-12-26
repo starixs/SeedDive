@@ -1911,3 +1911,185 @@ fn wait_deducts_elapsed_credit_ms() {
     assert_eq!(r[0]["ok"], true);
     assert!(t0.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_risky() {
+    use freefall_client_core::ax_guard::{AxReadOutcome, AxTargetSnapshot};
+    use freefall_client_core::backend::{Accessibility, Backends, Capture, Overlay};
+    use freefall_client_core::privacy::{AxNode, CapturePlan, TargetBinding, WindowInfo};
+    use freefall_client_core::protocol::{AxElement, DisplayInfo, InkDraw};
+    use freefall_client_core::tile_diff::{TileDiffBackendKind, TileDiffSummary};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TestOverlay {
+        drawn: Rc<RefCell<Vec<String>>>,
+        cleared: Rc<RefCell<u32>>,
+    }
+    impl Overlay for TestOverlay {
+        fn supports_norm1000(&self) -> bool {
+            true
+        }
+        fn draw(&mut self, ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {
+            self.drawn.borrow_mut().push(ink.shape.clone());
+        }
+        fn clear(&mut self) {
+            *self.cleared.borrow_mut() += 1;
+        }
+    }
+
+    struct TileRoiCapture {
+        inner: Box<dyn Capture>,
+        mutated: Rc<RefCell<bool>>,
+    }
+    impl Capture for TileRoiCapture {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.inner.displays()
+        }
+        fn display_bounds(&self, d: u32) -> Option<[f64; 4]> {
+            self.inner.display_bounds(d)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            self.inner.windows()
+        }
+        fn grab(&mut self, d: u32, p: &CapturePlan) -> Result<freefall_client_core::backend::Frame, String> {
+            self.inner.grab(d, p)
+        }
+        fn supports_tile_grid(&self) -> bool {
+            true
+        }
+        fn last_tile_diff(&self) -> Option<TileDiffSummary> {
+            Some(TileDiffSummary {
+                rgb: vec![64u8; 3072],
+                luma: vec![64u8; 1024],
+                tile_max_delta: vec![20u8; 1024],
+                luma_change_ratio: 0.125,
+                rgb_change_ratio: 0.125,
+                max_delta: 20,
+                fine_changed_tiles: 1,
+                changed: true,
+                changed_rect: Some([10, 20, 60, 34]),
+                backend: TileDiffBackendKind::Cpu,
+            })
+        }
+        fn check_roi_mutated(&mut self, _source_seq: u32, _x: i32, _y: i32, _radius: u32) -> bool {
+            *self.mutated.borrow()
+        }
+    }
+
+    struct RiskyAx {
+        inner: Box<dyn Accessibility>,
+        outcome: Rc<RefCell<AxReadOutcome>>,
+    }
+    impl Accessibility for RiskyAx {
+        fn tree(&mut self, t: TargetBinding, r: [f64; 4], f: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            self.inner.tree(t, r, f)
+        }
+        fn act(
+            &mut self,
+            t: TargetBinding,
+            e: &AxElement,
+            a: &freefall_client_core::backend::AxAction,
+        ) -> Result<&'static str, String> {
+            self.inner.act(t, e, a)
+        }
+        fn review_point(&mut self, _x: f64, _y: f64, _t: Option<TargetBinding>) -> AxReadOutcome {
+            self.outcome.borrow().clone()
+        }
+    }
+
+    let (mut b, h) = fakes::backends(None);
+    let drawn = Rc::new(RefCell::new(Vec::new()));
+    let cleared = Rc::new(RefCell::new(0));
+    let mutated = Rc::new(RefCell::new(false));
+    let risk_outcome = Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "立即支付".into(),
+        ..Default::default()
+    })));
+    b = Backends {
+        capture: Box::new(TileRoiCapture {
+            inner: b.capture,
+            mutated: mutated.clone(),
+        }),
+        ax: Box::new(RiskyAx {
+            inner: b.ax,
+            outcome: risk_outcome.clone(),
+        }),
+        input: b.input,
+        probe: b.probe,
+        overlay: Some(Box::new(TestOverlay {
+            drawn: drawn.clone(),
+            cleared: cleared.clone(),
+        })),
+    };
+
+    let mut cfg = ClientConfig::new("stardive-windows/0.2");
+    cfg.mode = Mode::Drive;
+    cfg.confirm_risky = true;
+    let (mut c, mut brain, create) = start_with_owner(cfg, b);
+    let caps = create["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("vision.tile_grid")));
+    assert!(caps.contains(&json!("ink.norm1000")));
+
+    // Capture populates FrameMeta.tile_grid (4096 base64 chars = 3072 RGB bytes), ratios & changed_rect.
+    assert!(c.capture_once().unwrap());
+    let _jpeg = brain.0.recv(std::time::Duration::from_secs(1)).unwrap();
+    let meta_raw = match brain.0.recv(std::time::Duration::from_secs(1)).unwrap().unwrap() {
+        freefall_client_core::transport::Incoming::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+        other => panic!("expected frame meta, got {other:?}"),
+    };
+    assert_eq!(meta_raw["type"], "media.frame.meta");
+    assert_eq!(meta_raw["data"]["tile_grid"].as_str().unwrap().len(), 4096);
+    assert_eq!(meta_raw["data"]["tile_diff_ratio"], 0.125);
+    assert_eq!(meta_raw["data"]["changed_rect"], json!([10, 20, 60, 34]));
+
+    // Gate 4 with confirm_risky = true blocks click on "立即支付" (epoch present -> direct review).
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "pay1", "line": "click 100 100", "frame_seq": 1, "mode": "drive", "epoch": 1}]),
+    );
+    assert_eq!(r[0]["ok"], false);
+    assert_eq!(r[0]["error"], "local_ax_guard_cancelled");
+    assert!(h.posted.borrow().is_empty());
+
+    // Gate 3 blocks click when 64x64 ROI mutated.
+    *risk_outcome.borrow_mut() = AxReadOutcome::Empty;
+    *mutated.borrow_mut() = true;
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "roi1", "line": "click 100 100", "frame_seq": 1, "mode": "drive", "epoch": 1}]),
+    );
+    assert_eq!(r[0]["ok"], false);
+    assert_eq!(r[0]["error"], "stale_target");
+    *mutated.borrow_mut() = false;
+
+    // Gate 1: interrupt advances epoch floor to 2 and watermarks ts -> stale command & ink vetoed.
+    c.final_gate().record_interrupt(50.0, true);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "old1", "line": "click 100 100", "frame_seq": 1, "mode": "drive", "frame_ts": 49.0, "epoch": 1}]),
+    );
+    assert_eq!(r[0]["ok"], false);
+    assert_eq!(r[0]["error"], "stale_context");
+
+    // Stale ink.draw is dropped; fresh ink.norm1000 renders.
+    let stale_ink = json!({
+        "type": "ink.draw",
+        "data": {"shape": "rect", "params": {"x": 100, "y": 100, "w": 200, "h": 100}, "coord_space": "norm_1000", "frame_ts": 49.0, "epoch": 1}
+    });
+    brain.0.send_text(stale_ink.to_string()).unwrap();
+    c.pump(std::time::Duration::from_millis(50)).unwrap();
+    assert!(drawn.borrow().is_empty());
+
+    let fresh_ink = json!({
+        "type": "ink.draw",
+        "data": {"shape": "rect", "params": {"x": 100, "y": 100, "w": 200, "h": 100}, "coord_space": "norm_1000", "frame_ts": 55.0, "epoch": 2}
+    });
+    brain.0.send_text(fresh_ink.to_string()).unwrap();
+    c.pump(std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(*drawn.borrow(), vec!["rect".to_string()]);
+}

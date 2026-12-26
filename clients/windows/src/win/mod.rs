@@ -3,9 +3,11 @@
 
 pub mod audio;
 pub mod ax;
+pub mod ax_guard;
 mod bound_text;
 pub mod capture;
 pub(crate) mod catalog;
+pub mod d3d_tile_diff;
 mod explorer;
 pub mod input;
 pub mod jpeg;
@@ -446,11 +448,13 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
+        overlay: Some(Box::new(overlay::WinOverlay::new(exclude_capture))),
     })
 }
 
