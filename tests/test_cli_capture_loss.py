@@ -68,8 +68,11 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
         yield 'click 10 10\ndone "ok"\n'
 
     provider.stream = stream
+    from test_voice_local import _NoopInputMonitor
+
     monkeypatch.setattr(providers, "get_provider", lambda *_: provider)
     monkeypatch.setattr(backend, "make_input_backend", lambda live: recorder)
+    monkeypatch.setattr("freefall.act.interrupt.UserInputMonitor", _NoopInputMonitor)
     monkeypatch.setattr(displays, "pick_display", lambda _: display)
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fake", grab=grab))
@@ -78,7 +81,7 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
     # image a second frame number before the first planner turn.
     cfg.heartbeat_s = cfg.max_seconds
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    rc = cli.main(["run", "--yes-live", "--text", "test", "--no-tap"])
+    rc = cli.main(["run", "--yes-live", "--text", "test"])
     output = capsys.readouterr().out
     assert turns == [1]
     if when == "startup":

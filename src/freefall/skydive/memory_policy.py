@@ -15,7 +15,8 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from .context import ColdMemoryStore
+from freefall.raixis_auth import _while_shared
+from freefall.skydive.context import ColdMemoryStore
 
 MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
 
@@ -26,7 +27,7 @@ def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
         candidate = Path(str(disk_path) + suffix)
         with suppress(OSError):
             if candidate.exists() and not candidate.is_symlink():
-                candidate.unlink()
+                _while_shared(candidate.unlink)
 
 
 def open_managed_cold_store(

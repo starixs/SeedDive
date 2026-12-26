@@ -84,6 +84,7 @@ def _task(store, model):
                 res = await orig_exec(cmd, frame)
                 if cmd.verb == "click":
                     from freefall.types import Frame
+
                     s.ring.push(Frame(b"changed", frame.width, frame.height, s.clock.now()))
                 return res
 
@@ -242,7 +243,9 @@ def test_the_cli_keeps_its_exit_code_when_the_log_cannot_close(monkeypatch, tmp_
     _fake_capture(monkeypatch)
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: model)
     monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
-    cfg = cli.Config(provider="ollama:scripted", decider="fake", data_dir=str(tmp_path), runs_dir=str(tmp_path / "runs"))
+    cfg = cli.Config(
+        provider="ollama:scripted", decider="fake", data_dir=str(tmp_path), runs_dir=str(tmp_path / "runs")
+    )
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
     opened = Telemetry.__init__
 
@@ -251,7 +254,7 @@ def test_the_cli_keeps_its_exit_code_when_the_log_cannot_close(monkeypatch, tmp_
         self._fh = CloseFails(self._fh)
 
     monkeypatch.setattr(Telemetry, "__init__", on_a_network_drive)
-    assert cli.main(["run", "--yes-live", "--text", "open Notepad", "--no-tap"]) == code  # on main: OSError, exit 1
+    assert cli.main(["run", "--yes-live", "--text", "open Notepad"]) == code  # on main: OSError, exit 1
     out, err = capsys.readouterr()
     assert result in out
     assert err.count("run log may be incomplete: cannot close ") == 1

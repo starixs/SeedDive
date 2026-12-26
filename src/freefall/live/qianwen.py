@@ -79,7 +79,7 @@ def _error(event: dict) -> str:
         return "Qwen rejected the API key or its permissions"
     if any(k in code for k in ("arrearage", "insufficient", "balance", "limit", "quota", "throttl")):
         return "Qwen rate limit or quota exceeded"
-    if any(k in code for k in ("datainspection", "content_filter", "safety", "inappropriate")):
+    if any(k in code for k in ("data_inspection", "datainspection", "content_filter", "safety", "inappropriate")):
         return "Qwen safety filter blocked the request"
     if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found")):
         return "Qwen model is unavailable"

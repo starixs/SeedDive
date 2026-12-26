@@ -209,10 +209,18 @@ fn xvfb_end_to_end() {
         let fixture = PathBuf::from(std::env::var_os("FREEFALL_FIXTURE_STATUS").unwrap());
         let data = fixture.parent().unwrap().join("brain");
         std::fs::create_dir_all(&data).unwrap();
+        let press_btn_n = el("Press me").n.expect("Press me button has an element number");
+        let script = data.join("linux-e2e-script.txt");
+        std::fs::write(
+            &script,
+            format!("say \"Pressing fixture button via AT-SPI.\"\npress #{press_btn_n}\ndone \"pressed\"\n"),
+        )
+        .unwrap();
         let mut brain = Command::new(python)
             .arg(root.join("clients/scripts/fake_brain.py"))
-            .arg("--data-dir")
+            .args(["--provider", "fake:scripted", "--data-dir"])
             .arg(&data)
+            .env("FREEFALL_FAKE_SCRIPT_FILE", &script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -230,7 +238,7 @@ fn xvfb_end_to_end() {
         assert_eq!(real.target, Some(target), "--private resolved to the fixture");
         let args = Args {
             brain: format!("ws://127.0.0.1:{port}/v1/session"),
-            text: Some("find the search button".into()),
+            text: Some("press the fixture button".into()),
             mode: Mode::Background,
             private: Some("stardive-fixture".into()),
             fake: false,
@@ -252,5 +260,13 @@ fn xvfb_end_to_end() {
         let _ = brain.wait();
         assert!(out[0].starts_with("session "), "{out:?}");
         assert!(!out.iter().any(|l| l.contains("timed out")), "{out:?}");
+        wait_for("the scripted AT-SPI press", || {
+            status("FREEFALL_FIXTURE_STATUS")["pressed"] == 2
+        });
+        assert_eq!(
+            x.pointer().unwrap(),
+            pointer_before,
+            "Background mode acted via AT-SPI without moving the pointer"
+        );
     }
 }
