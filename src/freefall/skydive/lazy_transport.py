@@ -33,9 +33,7 @@ class _Turn:
     end: int
     deadline: float
     ws: object | None = None
-    queue: asyncio.Queue[bytes | _Commit] = field(
-        default_factory=lambda: asyncio.Queue(maxsize=MAX_TURN_QUEUE_ITEMS)
-    )
+    queue: asyncio.Queue[bytes | _Commit] = field(default_factory=lambda: asyncio.Queue(maxsize=MAX_TURN_QUEUE_ITEMS))
     size: int = 0
     pending_bytes: int = 0
     drained: asyncio.Event = field(default_factory=asyncio.Event)

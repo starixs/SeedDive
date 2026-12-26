@@ -174,8 +174,9 @@ import Testing
     // MARK: - BrainLaunch.childEnvironment allowlist across all providers & extended redaction
 
     @Test func childEnvironmentAppliesAllowlistToAllProviders() {
+        let fixtureHome = "/tmp/stardive-fixture-home"
         let baseEnv: [String: String] = [
-            "HOME": "/Users/test",
+            "HOME": fixtureHome,
             "PATH": "/usr/bin:/bin",
             "HTTPS_PROXY": "http://127.0.0.1:7890",
             "NO_PROXY": "127.0.0.1,localhost",
@@ -198,7 +199,7 @@ import Testing
             providerSpec: "openai:gpt-6-luna",
             edition: .openSource
         )
-        #expect(openAI["HOME"] == "/Users/test")
+        #expect(openAI["HOME"] == fixtureHome)
         #expect(openAI["HTTPS_PROXY"] == "http://127.0.0.1:7890")
         #expect(openAI["FREEFALL_DEXTER_KEY"] == "own-server")
         #expect(openAI["FREEFALL_PROVIDER"] == "openai:gpt-6-luna")
@@ -217,7 +218,7 @@ import Testing
             providerSpec: "ark:doubao-seed-2-2-turbo",
             edition: .openSource
         )
-        #expect(ark["HOME"] == "/Users/test")
+        #expect(ark["HOME"] == fixtureHome)
         #expect(ark["ARK_API_KEY"] == "ark-key")
         #expect(ark["HTTPS_PROXY"] == nil)
         #expect(ark["FREEFALL_DEXTER_KEY"] == nil)

@@ -30,7 +30,14 @@ from freefall.audio.speaker_profile import DIM, KeychainProfileBackend, SpeakerP
 from freefall.brain.loop import Brain, BrainConfig
 from freefall.commands import parse_line
 from freefall.config import Config
-from freefall.live import base as live_base, interactions, openai as live_openai, qwen_direct, qwen_duplex, seed_realtime
+from freefall.live import (
+    base as live_base,
+    interactions,
+    openai as live_openai,
+    qwen_direct,
+    qwen_duplex,
+    seed_realtime,
+)
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.providers import _http, gemini_live, openai_realtime
 from freefall.providers.base import ProviderError
@@ -245,7 +252,9 @@ def test_dispatch_patch_changed_imagechops_and_stale_async_offload():
             return orig_stale(cmd, frame, latest, now)
 
         f1 = Frame(seq=1, t=1.0, width=100, height=100, jpeg=_make_jpeg((100, 100), (20, 20, 20)), meta={"display": 0})
-        f2 = Frame(seq=2, t=1.1, width=100, height=100, jpeg=_make_jpeg((100, 100), (220, 220, 220)), meta={"display": 0})
+        f2 = Frame(
+            seq=2, t=1.1, width=100, height=100, jpeg=_make_jpeg((100, 100), (220, 220, 220)), meta={"display": 0}
+        )
         cmd = parse_line("click 50 50")
         prev = dispatch.stale
         dispatch.stale = spy_stale
@@ -420,6 +429,7 @@ def test_openai_realtime_rejects_cleartext_non_loopback_base_url():
         openai_realtime._validated_ws_url("http://evil.example.com/v1", "gpt-realtime")
     with pytest.raises(ProviderError, match="https://|wss://|encrypted|loopback"):
         openai_realtime._validated_ws_url("ws://evil.example.com/v1", "gpt-realtime")
+
     # Also verify stream() enforces it end-to-end before touching the network.
     async def run():
         prov = openai_realtime.OpenAIRealtime("gpt-realtime", api_key="sk-test", base_url="http://evil.example.com/v1")
@@ -1691,4 +1701,3 @@ def test_review_non_blocking_hardening_invariants(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr("socket.getaddrinfo", lambda *a, **kw: [])
     assert cli.main(["serve", "--host", "0.0.0.0", "--port", "8765", "--allow-remote"]) == 2
     assert "FREEFALL_OWNER_TOKEN" in capsys.readouterr().err
-
