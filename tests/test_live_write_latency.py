@@ -334,6 +334,28 @@ def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, mo
     asyncio.run(run())
 
 
+def test_purge_counts_cannot_be_used_as_frame_row_ids(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+
+            def counts():
+                return {"history_items": 1}
+
+            await ctx.persist(ctx.generation, None, counts)
+            with pytest.raises(TypeError, match="row id"):
+                await ctx.persist(ctx.generation, 7, counts)
+            assert 7 not in ctx._archive_ids
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_blocked_disk_write_cannot_starve_confirmation_preparation(tmp_path, monkeypatch):
     """Model the last available default worker on a busy host."""
     monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")

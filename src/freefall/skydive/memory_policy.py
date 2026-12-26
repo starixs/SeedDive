@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 from typing import Any
 
 from freefall.raixis_auth import _while_shared
@@ -89,7 +90,7 @@ def clear_managed_workspace(store: ColdMemoryStore, *, vacuum: bool, resume: boo
     fd = os.open(marker, flags, 0o600)
     try:
         store._managed_clear_recorded = True
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -100,11 +101,11 @@ def clear_managed_workspace(store: ColdMemoryStore, *, vacuum: bool, resume: boo
         if not _has_clear_marker(marker) or not os.path.samestat(os.fstat(fd), marker.lstat()):
             raise OSError("managed clear already retired")
         store.purge_scope("", vacuum=vacuum)
-        if os.name != "nt":
+        if sys.platform != "win32":
             marker.unlink()
     finally:
         os.close(fd)
-    if os.name == "nt":  # Windows requires the handle to be closed before unlink.
+    if sys.platform == "win32":  # Windows requires the handle to be closed before unlink.
         marker.unlink(missing_ok=True)
 
 

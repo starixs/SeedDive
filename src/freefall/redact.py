@@ -163,10 +163,19 @@ def remember_env(name: str) -> None:
 
 # On POSIX the native string and byte views are synchronized. Do not use
 # the byte view after a caller has replaced os.environ with a custom mapping.
-try:
-    _native_views = weakref.ref(os.environ), weakref.ref(os.environb)
-except (AttributeError, TypeError):
-    _native_views = None
+def _native_environment_views() -> (
+    tuple[weakref.ReferenceType[Iterable[str]], weakref.ReferenceType[Iterable[bytes]]] | None
+):
+    binary = getattr(os, "environb", None)
+    if binary is None:
+        return None
+    try:
+        return weakref.ref(os.environ), weakref.ref(binary)
+    except TypeError:
+        return None
+
+
+_native_views = _native_environment_views()
 
 
 @lru_cache(maxsize=1)
@@ -194,12 +203,13 @@ def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
     # Compare raw names on Unix, decoding only when the set of names
     # changes. Values still come from the current string environment.
     binary = getattr(os, "environb", None)
-    if binary is not None and _native_views and _native_views[0]() is os.environ and _native_views[1]() is binary:
+    names: tuple[str | bytes, ...]
+    if _native_views and _native_views[0]() is os.environ and _native_views[1]() is binary and binary is not None:
         # CPython's native POSIX views share one dict. Snapshot its keys
         # directly in C when available, avoiding a Python generator yield
         # per variable per field group. No raw values enter the name cache.
         data = getattr(binary, "_data", None)
-        names = tuple(data) if type(data) is dict and data is getattr(os.environ, "_data", None) else tuple(binary)
+        names = tuple(data) if data is getattr(os.environ, "_data", None) and type(data) is dict else tuple(binary)
     else:
         names = tuple(os.environ)
     keys, proxies = _credential_names(names, frozenset(registered))

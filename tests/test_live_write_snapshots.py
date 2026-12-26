@@ -278,6 +278,24 @@ def test_native_names_snapshot_handles_large_and_replaced_backings(monkeypatch, 
     assert len(raw_iters) == (0 if shared else 3)
 
 
+@pytest.mark.parametrize("with_bytes", [False, True])
+def test_missing_or_non_weakref_environment_uses_current_text_mapping(monkeypatch, with_bytes):
+    from types import SimpleNamespace
+
+    import freefall.redact as redaction
+
+    text = {"ROOM_TOKEN": "sample-one"}
+    platform = SimpleNamespace(name="nt", environ=text)
+    if with_bytes:
+        platform.environb = {b"UNRELATED": b""}
+    monkeypatch.setattr(redaction, "os", platform)
+    monkeypatch.setattr(redaction, "_native_views", redaction._native_environment_views())
+    assert redaction._native_views is None
+    assert redaction.batch_redactor(proxy_snapshot=())("sample-one") == "[redacted]"
+    text["ROOM_TOKEN"] = "sample-two"
+    assert redaction.batch_redactor(proxy_snapshot=())("sample-one sample-two") == "sample-one [redacted]"
+
+
 def test_uncredentialed_proxy_lists_do_not_need_url_parsing(monkeypatch):
     import urllib.parse
 

@@ -395,12 +395,18 @@ def dsl_to_stardive_line(
     return None
 
 
+# Archives return a row id. Scope purges return per-table counts, while
+# other writes and superseded jobs have no result.
+_WriteResult = int | dict[str, int] | None
+_LiveWrite = Callable[[], _WriteResult]
+
+
 class _LiveContext(ContextManager):
     """Async write bridge over the single-owner ContextManager state."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.writes: asyncio.Queue[tuple[int, int | None, Callable[[], int | None]] | None] = asyncio.Queue()
+        self.writes: asyncio.Queue[tuple[int, int | None, _LiveWrite] | None] = asyncio.Queue()
         self._pending: dict[int, ScaledFrame] = {}
         self._voice_goal = ""
         self._rev = 0
@@ -410,7 +416,7 @@ class _LiveContext(ContextManager):
         self._proxy_request = 0
         self._proxy_published = 0
         self._purge_on_exit_prefix: str | None = None
-        self._purge_write: Callable[[], Any] | None = None
+        self._purge_write: Callable[[], dict[str, int] | None] | None = None
 
     previewing = False
     steering = False
@@ -453,7 +459,7 @@ class _LiveContext(ContextManager):
         # of environment credentials at execution, without OS proxy IPC.
         return lambda: method(*args, scrub=self._memory_scrubber())
 
-    def _enqueue_write(self, step: int | None, write: Callable[[], Any], *, generation: int | None = None) -> None:
+    def _enqueue_write(self, step: int | None, write: _LiveWrite, *, generation: int | None = None) -> None:
         if not self._can_write_store(generation):
             return
         rev = self._rev if generation is None else generation
@@ -599,7 +605,7 @@ class _LiveContext(ContextManager):
 
     def queue_purge(self, prefix: str, *, vacuum: bool, archive_ids: tuple[int, ...] = (), retry: bool = False) -> None:
         # Keep the read barrier until this exact write succeeds. A dequeued
-        # write can still be blocked on the other side of asyncio.to_thread.
+        # write can still be blocked on the disk executor.
         self._purge_on_exit_prefix = prefix
         if not prefix and self.store._managed_clear_marker is not None:
             self._purge_write = partial(
@@ -697,7 +703,7 @@ class _LiveContext(ContextManager):
             return None
         return replace(frame, seq=step_id) if frame is not None else None
 
-    def _submit_disk(self, operation: Callable[[], Any]) -> asyncio.Future[Any]:
+    def _submit_disk(self, operation: _LiveWrite) -> asyncio.Future[_WriteResult]:
         # A blocked SQLite operation must not take the last shared worker
         # needed to process an answer, or queue behind unrelated speech I/O.
         # Only the serial queue consumer submits work. A RAM-only session
@@ -728,7 +734,7 @@ class _LiveContext(ContextManager):
             if executor is not None:
                 executor.shutdown(wait=False)
 
-    async def persist(self, rev: int, step: int | None, write: Callable[[], int | None]) -> None:
+    async def persist(self, rev: int, step: int | None, write: _LiveWrite) -> None:
         if rev != self._rev:
             return
         raw_fn = write.func if isinstance(write, partial) else write
@@ -744,7 +750,7 @@ class _LiveContext(ContextManager):
                 pass
             return
 
-        def persist_one() -> int | None:
+        def persist_one() -> _WriteResult:
             with target_store._lock, target_store.db:
                 if rev != self._rev:
                     return None
@@ -759,6 +765,8 @@ class _LiveContext(ContextManager):
                 return
             result = await self._submit_disk(persist_one)
             if step is not None and result is not None and rev == self._rev:
+                if type(result) is not int:
+                    raise TypeError("expected a history row id")
                 self._record_archive_id(step, result)
         finally:
             if step is not None and rev == self._rev:

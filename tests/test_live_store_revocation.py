@@ -27,6 +27,37 @@ async def _seed(agent):
     assert ctx.store.table_counts()["history_items"] == 1
 
 
+def test_windows_clear_lock_refusal_preserves_the_store_and_retry_marker(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from freefall.skydive import memory_policy
+
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    store = ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME, encrypt=True)
+    attempts = []
+
+    def lock(fd, mode, length):
+        attempts.append((mode, length))
+        if len(attempts) == 1:
+            raise PermissionError("busy")
+
+    try:
+        store.upsert_task("live", "fixture")
+        marker = store._managed_clear_marker = memory_policy._clear_marker(store)
+        with monkeypatch.context() as m:
+            m.setattr(memory_policy, "sys", SimpleNamespace(platform="win32"))
+            m.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=lock, LK_NBLCK=2))
+            with pytest.raises(PermissionError, match="busy"):
+                memory_policy.clear_managed_workspace(store, vacuum=False)
+            assert marker.is_file() and store.table_counts()["tasks"] == 1
+            memory_policy.clear_managed_workspace(store, vacuum=False, resume=True)
+        assert attempts == [(2, 1), (2, 1)]
+        assert not marker.exists() and store.table_counts()["tasks"] == 0
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("by_archive_id", [True, False])
 def test_revoke_discards_already_read_frames_before_their_worker_returns(tmp_path, monkeypatch, by_archive_id):
     monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
