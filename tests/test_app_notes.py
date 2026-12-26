@@ -560,3 +560,58 @@ def test_versionless_app_notes_can_still_be_edited(store):
     store.path.write_text(json.dumps({"apps": {"Mail": ["First"]}}), encoding="utf-8")
 
     assert store.add("Mail", "Second") == ("Mail", ["First", "Second"])
+
+
+# ------------------------------------------- stage 3: secret screening & per-line edits
+@pytest.mark.parametrize(
+    "secret_note",
+    [
+        "My password is hunter2",
+        "API key: synthetic-123",
+        "Use sk-abc123def456ghi789",
+        "Token ghp_1234567890abcdef",
+        "登录密码是 884812",
+        "手机验证码 123456",
+        "Bearer a1b2c3d4e5f6g7h8i9j0k1",
+    ],
+)
+def test_notes_reject_passwords_keys_and_secrets(store, secret_note):
+    with pytest.raises(AppNotesError, match="password, key, or secret"):
+        store.add("Mail", secret_note)
+    assert not store.path.exists()
+
+
+def test_update_and_remove_single_note_line(store):
+    store.add("Mail", MAIL_NOTE)
+    store.add("Mail", "Never send without asking")
+    assert store.update_line("mail.app", 1, "Ask before sending") == ("Mail", [MAIL_NOTE, "Ask before sending"])
+    with pytest.raises(AppNotesError, match="already has that note"):
+        store.update_line("Mail", 1, MAIL_NOTE)
+    with pytest.raises(AppNotesError, match="password, key, or secret"):
+        store.update_line("Mail", 1, "密码 123456")
+    with pytest.raises(AppNotesError, match="out of range"):
+        store.update_line("Mail", 5, "Other")
+    assert store.remove_line("Mail", 0) == ("Mail", ["Ask before sending"])
+    assert store.all() == {"Mail": ["Ask before sending"]}
+    assert store.remove_line("Mail", 0) == ("Mail", [])
+    assert store.all() == {}
+    assert not store.path.exists()
+
+
+def test_cli_update_and_remove_line_plain_and_json(cli):
+    assert cli("add", "Mail", MAIL_NOTE)[0] == 0
+    assert cli("add", "Mail", "Reply briefly")[0] == 0
+    code, out, _ = cli("--json", "update", "--", "Mail", "1", "Reply in Chinese")
+    got = json.loads(out)
+    assert code == 0 and got["ok"] and got["apps"] == {"Mail": [MAIL_NOTE, "Reply in Chinese"]}
+
+    code, out, _ = cli("--json", "update", "--", "Mail", "1", "密码 123456")
+    got = json.loads(out)
+    assert code == 1 and not got["ok"] and "secret" in got["error"]
+    assert got["apps"] == {"Mail": [MAIL_NOTE, "Reply in Chinese"]}
+
+    code, out, _ = cli("remove-line", "Mail", "0")
+    assert code == 0 and "1 of 5 notes remaining" in out
+    code, out, _ = cli("--json", "remove-line", "--", "Mail", "0")
+    got = json.loads(out)
+    assert code == 0 and got["ok"] and got["apps"] == {}

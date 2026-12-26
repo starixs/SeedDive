@@ -2033,13 +2033,8 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.desktop_memory is not None:
-            try:
-                self.desktop_memory.record(safe_title)
-            except (OSError, ValueError):
-                pass
-            else:
-                self.memory = self.desktop_memory.context()
+        if self.desktop_memory is not None and outcome == "done":
+            self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
         await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
@@ -2056,15 +2051,19 @@ class Session:
         # A newly enabled Windows store can still be empty on the first voice turn.
         return bool(self.memory) or self.desktop_memory is not None
 
+    def _record_desktop_memory(self, title: str) -> None:
+        if self.desktop_memory is None:
+            return
+        try:
+            self.desktop_memory.record(title)
+        except (OSError, ValueError):
+            if self.desktop is not None:
+                self.desktop.send("status", label="本机记忆写入失败")
+        else:
+            self.memory = self.desktop_memory.context()
+
     def mark_user_task(self, task):
         self.user_tasks.add(task.id)
-        if self.desktop_memory is not None:
-            try:
-                self.desktop_memory.record(task.title)
-            except (OSError, ValueError):
-                self.desktop.send("status", label="本机记忆写入失败")
-            else:
-                self.memory = self.desktop_memory.context()
 
     @property
     def history(self):
@@ -3008,6 +3007,8 @@ class Session:
                     )
             self.remember(t, outcome)
             if self.desktop_memory is not None:
+                if result.status == "done" and t.id in self.user_tasks:
+                    self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -3315,6 +3316,8 @@ class Session:
             outcome = "done" if status == "done" else f"not finished ({status}); {reason}"
             self.remember(t, outcome)
             if self.desktop_memory is not None:
+                if status == "done" and t.id in self.user_tasks:
+                    self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
         self.tasks.done(t.id)
         self.current = None

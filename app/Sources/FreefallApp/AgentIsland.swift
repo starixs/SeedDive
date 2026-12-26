@@ -53,7 +53,7 @@ struct AgentIsland: View {
     private var recording: Bool { state.live || state.listening }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: isCompactPill ? 28 : 22, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: (isCompactPill && !session.showsStarterRow) ? 28 : 22, style: .continuous)
         ZStack {
             if phase == .approval, case .approval(let decision) = session.content {
                 decisionView(decision)
@@ -84,6 +84,9 @@ struct AgentIsland: View {
             } else if phase != .hidden {
                 VStack(alignment: .leading, spacing: 8) {
                     headline
+                    if session.showsStarterRow {
+                        starterRow
+                    }
                     if phase == .reply || phase == .problem { reading }
                     if phase == .reply && !state.questionOptions.isEmpty {
                         questionOptionRow
@@ -107,7 +110,7 @@ struct AgentIsland: View {
                            background: isCompactPill ? P.midnight : P.surface,
                            ink: isCompactPill ? .white : P.ink,
                            still: still)
-                    .offset(x: 16, y: isCompactPill ? session.size.height / 2 - 13 : phase == .approval ? 12 : 15)
+                    .offset(x: 16, y: session.showsStarterRow ? 15 : isCompactPill ? session.size.height / 2 - 13 : phase == .approval ? 12 : 15)
                     .allowsHitTesting(false)
             }
         }
@@ -597,6 +600,47 @@ struct AgentIsland: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    private var starterRow: some View {
+        HStack(spacing: 6) {
+            Text(tr("试试", "Try"))
+                .font(T.caption)
+                .foregroundStyle(Color.white.opacity(0.62))
+                .fixedSize()
+            ForEach(AppState.starterTasks) { item in
+                Button {
+                    session.runStarter(item.prompt)
+                } label: {
+                    Text(item.title)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(item.prompt)
+            }
+            Spacer(minLength: 0)
+            Button {
+                state.dismissStarterCards()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.56))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tr("收起新手建议", "Dismiss starter suggestions"))
+            .help(tr("不再显示新手建议", "Don't show starter suggestions"))
+        }
+        .frame(height: 28)
+        .accessibilityElement(children: .contain)
     }
 
     private var questionOptionRow: some View {

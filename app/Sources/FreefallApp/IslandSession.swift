@@ -106,6 +106,14 @@ final class IslandSession: ObservableObject {
     private var adapter: IslandInputSource?
     private var generation = UUID()
 
+    /// Show Day-1 clickable starter tasks beneath the idle/typing pill until
+    /// the user has completed 3 tasks or dismissed the row.
+    var showsStarterRow: Bool {
+        state.showsStarterCards
+            && !state.needsRaixisSignIn
+            && (phase == .ready || phase == .typing || isPausedListeningPhase)
+    }
+
     /// Reserve space for real controls first, then as many lines as are needed
     /// up to the reading limit. Longer text scrolls without moving the controls.
     var size: CGSize {
@@ -119,6 +127,10 @@ final class IslandSession: ObservableObject {
         } else if (phase == .listening || phase == .typing)
             && (state.live || state.usesUnifiedIsland) {
             result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
+        }
+        if showsStarterRow {
+            result.width = max(result.width, 468)
+            result.height += 40
         }
         let text: String
         switch content {
@@ -374,6 +386,12 @@ final class IslandSession: ObservableObject {
         refresh()
     }
 
+    func runStarter(_ prompt: String) {
+        guard state.pendingDecision == nil else { return }
+        state.draft = prompt
+        submit()
+    }
+
     private func prepareRequest() {
         state.progress(.idle)
         presented = true
@@ -461,7 +479,10 @@ final class IslandSession: ObservableObject {
         let changed = phase != next
         let replaced = content != payload
         guard changed || replaced else {
-            if (next == .ready || next == .reply) && panelSize != size { panelSize = size; didChange(next) }
+            if (next == .ready || next == .reply || next == .typing || next == .listening) && panelSize != size {
+                panelSize = size
+                didChange(next)
+            }
             if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
             return
         }

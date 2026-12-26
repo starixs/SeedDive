@@ -1856,6 +1856,13 @@ def build_parser() -> argparse.ArgumentParser:
     na = nsub.add_parser("add", help='add a note for an app: stardive notes add Mail "Sign emails with Best, Sam"')
     na.add_argument("app")
     na.add_argument("text")
+    nu = nsub.add_parser("update", help="replace one note for an app by 0-based index")
+    nu.add_argument("app")
+    nu.add_argument("index", type=int)
+    nu.add_argument("text")
+    nrl = nsub.add_parser("remove-line", help="forget one note for an app by 0-based index")
+    nrl.add_argument("app")
+    nrl.add_argument("index", type=int)
     nr = nsub.add_parser("remove", help="forget every note for an app")
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
@@ -1883,6 +1890,12 @@ def build_parser() -> argparse.ArgumentParser:
     feedback.add_argument("--image", action="append", default=[], help="optional PNG/JPEG/WebP screenshot path")
     feedback.add_argument("--json", action="store_true", help="machine-readable JSON output")
     feedback.set_defaults(func=cmd_feedback)
+
+    funnel = sub.add_parser("funnel", help="report a privacy-safe desktop activation funnel step to Raixis")
+    funnel.add_argument("stage", choices=["first_command_sent", "permissions_granted", "share_selected"])
+    funnel.add_argument("--mode", choices=["drive", "background"], default=None, help="optional coarse execution mode")
+    funnel.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    funnel.set_defaults(func=cmd_funnel)
     return p
 
 
@@ -1929,6 +1942,12 @@ def cmd_notes(args) -> int:
                         f'so these will not be used. Add them under it: stardive notes add "{shown}" "..."',
                         file=sys.stderr,
                     )
+            case "update":
+                app, lines = store.update_line(args.app, args.index, args.text)
+                print(f"{app}: updated note #{args.index + 1} ({len(lines)} of {MAX_LINES})")
+            case "remove-line":
+                app, lines = store.remove_line(args.app, args.index)
+                print(f"{app}: {len(lines)} of {MAX_LINES} notes remaining")
             case "remove":
                 app = store.remove(args.app)
                 if app is None:
@@ -1973,6 +1992,10 @@ def _notes_json(args, cfg, store) -> int:
         match args.notes_cmd or "list":
             case "add":
                 out["app"], _ = store.add(args.app, args.text)
+            case "update":
+                out["app"], _ = store.update_line(args.app, args.index, args.text)
+            case "remove-line":
+                out["app"], _ = store.remove_line(args.app, args.index)
             case "remove":
                 out["app"] = store.remove(args.app)
                 if out["app"] is None:
@@ -2715,6 +2738,30 @@ def cmd_feedback(args) -> int:
         print(json.dumps({**result, "ok": True}, ensure_ascii=True))
         return 0
     print(f"Feedback submitted (id={result['id']}): {result['message']}")
+    return 0
+
+
+def cmd_funnel(args) -> int:
+    from freefall import raixis_auth
+
+    try:
+        result = raixis_auth.report_activation_funnel(args.stage, mode=args.mode)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps({**result, "ok": True}, ensure_ascii=True))
+        return 0
+    print(f"Funnel reported: {result['stage']}")
     return 0
 
 
